@@ -12,6 +12,8 @@ import {
   sanitizeRepositoryRemote,
 } from "../src/cli";
 
+const FIXTURE_TIME = "2026-10-05T12:00:00.000Z";
+
 interface CliRun {
   exitCode: number;
   stderr: string;
@@ -67,6 +69,7 @@ describe("parseArgs", () => {
         inferMetadata: true,
         json: false,
         review: true,
+        reviewMode: "owner",
         sandbox: "standard",
         ttlSeconds: null,
         verify: false,
@@ -90,6 +93,7 @@ describe("parseArgs", () => {
         inferMetadata: true,
         json: true,
         review: false,
+        reviewMode: "owner",
         sandbox: "strict",
         ttlSeconds: 604800,
         verify: false,
@@ -362,7 +366,7 @@ describe("parseArgs", () => {
       parseArgs(["update", "artifact-id-1234", "--review", "maybe"], {
         PAGEBIN_ENDPOINT: "https://example.com",
       }),
-    ).toThrow("Review must be on or off.");
+    ).toThrow("Review must be off, owner, shared, or on.");
   });
 
   test("rejects metadata options on TTL-only updates", () => {
@@ -409,6 +413,7 @@ describe("parseArgs", () => {
         json: false,
         mode: "publish",
         review: true,
+        reviewMode: "owner",
         sandbox: "standard",
         ttlSeconds: null,
         verify: false,
@@ -432,6 +437,7 @@ describe("parseArgs", () => {
         json: false,
         mode: "publish",
         review: false,
+        reviewMode: "owner",
         sandbox: "strict",
         ttlSeconds: 604800,
         verify: false,
@@ -745,9 +751,18 @@ describe("skill command", () => {
     expect(result.stdout).toContain("pagebin versions /absolute/path/artifact.html");
     expect(result.stdout).toContain("pagebin rollback /absolute/path/artifact.html <version>");
     expect(result.stdout).toContain("pagebin review /absolute/path/artifact.html");
-    expect(result.stdout).toContain(
-      "Publish with `--no-review` when the artifact is meant for people other than the owner.",
-    );
+    expect(result.stdout).toContain("`--review shared`: everyone with the link");
+    expect(result.stdout).toContain("pagebin update <target> --review off|owner|shared|on");
+    expect(result.stdout).toContain("requires `--reissue`");
+    expect(result.stdout).toContain("`--author <name>`");
+    expect(result.stdout).toContain("`--group-by author`");
+    expect(result.stdout).toContain("`--no-reply`");
+    expect(result.stdout).toContain("`--as <name>`");
+    expect(result.stdout).toContain("`review reply <target> <comment-id> --body <text>`");
+    expect(result.stdout).toContain("`review delete <target> <comment-id>`");
+    expect(result.stdout).toContain("## Interactive HTML and comments");
+    expect(result.stdout).toContain("restoring it on `hashchange`");
+    expect(result.stdout).toContain('`role="tab"`/`role="tabpanel"`');
     expect(result.stdout).toContain("After the user says they reviewed an artifact");
     expect(result.stdout).toContain("Decisions without an answer");
     expect(result.stdout).toContain("per-artifact origin");
@@ -884,6 +899,7 @@ describe("publish command", () => {
         expiresAt: "2026-06-07T00:00:00.000Z",
         sandbox: "strict",
         review: false,
+        reviewMode: "owner",
       });
     } finally {
       server.stop(true);
@@ -1930,6 +1946,7 @@ describe("list command", () => {
             expiresAt: null,
             sandbox: "standard",
             review: false,
+            reviewMode: "owner",
             size: 1536,
           },
         ],
@@ -2687,6 +2704,7 @@ describe("update command", () => {
         expiresAt: null,
         sandbox: "standard",
         review: true,
+        reviewMode: "owner",
         size: 31,
         url: null,
       });
@@ -3645,7 +3663,7 @@ describe("review commands", () => {
       expect(markdown.stdout).toContain("## Review: Review plan (plan.html, v2)");
       expect(markdown.stdout).toContain("theme → dark");
       expect(markdown.stdout).not.toContain("density →");
-      expect(markdown.stdout).toContain('> "selected text"');
+      expect(markdown.stdout).toContain('- [open-comment] "selected text"');
       expect(markdown.stdout).toContain("Clarify this point.");
       expect(markdown.stdout).not.toContain("Already fixed.");
       expect(markdown.stdout).toContain("1 addressed comment omitted");
@@ -3677,9 +3695,18 @@ describe("review commands", () => {
     const now = "2026-10-05T12:00:00.000Z";
     const bodies: Array<{ commentIds: string[]; status?: string }> = [];
 
+    let detailRequests = 0;
+
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (request.method === "GET") {
+          expect(new URL(request.url).pathname).toBe("/api/artifacts/artifact-id-1234");
+          detailRequests += 1;
+
+          return Response.json(artifactDetail({ reviewMode: "owner" }));
+        }
+
         expect(request.method).toBe("POST");
         expect(new URL(request.url).pathname).toBe(
           "/api/artifacts/artifact-id-1234/review/resolve",
@@ -3751,11 +3778,1077 @@ describe("review commands", () => {
         { commentIds: ["comment-one", "comment-two"] },
         { commentIds: ["comment-one"], status: "open" },
       ]);
+      expect(detailRequests).toBe(1);
     } finally {
       server.stop(true);
     }
   });
 });
+
+describe("review mode arguments", () => {
+  const env = { PAGEBIN_ENDPOINT: "https://example.com" };
+
+  test("maps publish --review values and --no-review", () => {
+    const cases = [
+      { flags: ["--review", "off"], expected: { review: false, reviewMode: "owner" } },
+      { flags: ["--review", "owner"], expected: { review: true, reviewMode: "owner" } },
+      { flags: ["--review", "on"], expected: { review: true, reviewMode: "owner" } },
+      { flags: ["--review", "shared"], expected: { review: true, reviewMode: "shared" } },
+      { flags: ["--no-review"], expected: { review: false, reviewMode: "owner" } },
+      {
+        flags: ["--no-review", "--review", "off"],
+        expected: { review: false, reviewMode: "owner" },
+      },
+    ];
+
+    for (const { flags, expected } of cases) {
+      expect(parseArgs(["publish", "plan.html", ...flags], env)).toMatchObject({
+        command: "publish",
+        options: expected,
+      });
+    }
+  });
+
+  test("rejects conflicting and unsupported publish review settings", () => {
+    expect(() =>
+      parseArgs(["publish", "plan.html", "--review", "shared", "--no-review"], env),
+    ).toThrow("--no-review conflicts with --review shared.");
+    expect(() =>
+      parseArgs(["publish", "plan.html", "--review", "shared", "--sandbox", "strict"], env),
+    ).toThrow("--review shared requires --sandbox standard");
+    expect(() => parseArgs(["publish", "plan.html", "--review", "maybe"], env)).toThrow(
+      "Review must be off, owner, shared, or on.",
+    );
+    expect(
+      parseArgs(["publish", "plan.html", "--review", "off", "--sandbox", "strict"], env),
+    ).toMatchObject({ options: { review: false, sandbox: "strict" } });
+  });
+
+  test("maps update --review values and --reissue", () => {
+    const off = parseArgs(["update", "artifact-id-1234", "--review", "off"], env);
+    expect(off).toMatchObject({ options: { review: false } });
+    expect(off).not.toHaveProperty(["options", "reviewMode"]);
+    expect(off).not.toHaveProperty(["options", "reissue"]);
+
+    const on = parseArgs(["update", "artifact-id-1234", "--review", "on"], env);
+    expect(on).toMatchObject({ options: { review: true } });
+    expect(on).not.toHaveProperty(["options", "reviewMode"]);
+
+    expect(parseArgs(["update", "artifact-id-1234", "--review", "shared"], env)).toMatchObject({
+      options: { review: true, reviewMode: "shared" },
+    });
+    expect(
+      parseArgs(["update", "artifact-id-1234", "--review", "owner", "--reissue"], env),
+    ).toMatchObject({ options: { review: true, reviewMode: "owner", reissue: true } });
+    expect(parseArgs(["update", "plan.html", "--review", "owner", "--reissue"], env)).toMatchObject(
+      {
+        options: { filePath: "plan.html", receiptLookup: true, reviewMode: "owner", reissue: true },
+      },
+    );
+    expect(parseArgs(["update", "artifact-id-1234", "--reissue"], env)).toMatchObject({
+      options: { filePath: null, reissue: true },
+    });
+  });
+
+  test("parses review filters and subcommands", () => {
+    expect(
+      parseArgs(
+        ["review", "abc1234567890123", "--author", " Ada ", "--group-by", "author", "--json"],
+        env,
+      ),
+    ).toEqual({
+      command: "review",
+      options: {
+        action: "show",
+        commentIds: [],
+        endpoint: "https://example.com",
+        filePath: null,
+        filterAuthor: "Ada",
+        groupByAuthor: true,
+        id: "abc1234567890123",
+        json: true,
+        receiptLookup: false,
+        reopen: false,
+        url: null,
+      },
+    });
+
+    expect(
+      parseArgs(
+        ["review", "resolve", "abc1234567890123", "c1", "--reply", "- fixed", "--as", "Tony"],
+        env,
+      ),
+    ).toMatchObject({
+      options: { action: "resolve", commentIds: ["c1"], text: "- fixed", authorName: "Tony" },
+    });
+    expect(
+      parseArgs(["review", "resolve", "abc1234567890123", "c1", "--reply-file", "-"], env),
+    ).toMatchObject({ options: { action: "resolve", textFile: "-" } });
+    expect(
+      parseArgs(["review", "resolve", "abc1234567890123", "c1", "c2", "--no-reply"], env),
+    ).toMatchObject({ options: { action: "resolve", commentIds: ["c1", "c2"], noReply: true } });
+    expect(
+      parseArgs(["review", "reply", "abc1234567890123", "c1", "--body-file", "notes.md"], env),
+    ).toMatchObject({ options: { action: "reply", commentIds: ["c1"], textFile: "notes.md" } });
+    expect(parseArgs(["review", "delete", "abc1234567890123", "c1", "--json"], env)).toMatchObject({
+      options: { action: "delete", commentIds: ["c1"], json: true },
+    });
+  });
+
+  test("rejects invalid review option combinations", () => {
+    const target = "abc1234567890123";
+
+    const cases = [
+      {
+        args: ["resolve", target, "c1", "--reply", "Done", "--no-reply"],
+        error: "Use only one of --reply, --reply-file, and --no-reply.",
+      },
+      {
+        args: ["resolve", target, "c1", "--reply", "Done", "--reply-file", "notes.md"],
+        error: "Use only one of --reply, --reply-file, and --no-reply.",
+      },
+      {
+        args: ["resolve", target, "c1", "--reply", "Done", "--as", " "],
+        error: "--as must be a single line of 1 to 64 characters.",
+      },
+      {
+        args: ["resolve", target, "c1", "--reply", "Done", "--as", "Two\nLines"],
+        error: "--as must be a single line of 1 to 64 characters.",
+      },
+      {
+        args: ["resolve", target, "c1", "--as", "Tony"],
+        error: "--as names the author of a reply",
+      },
+      { args: ["resolve", target, "c1", "--reply", " "], error: "--reply must not be empty." },
+      { args: ["resolve", target, "c1", "--reply", "--json"], error: "--reply requires a value." },
+      {
+        args: ["resolve", target, "c1", "--author", "Ada"],
+        error: "--author is not valid with pagebin review resolve.",
+      },
+      { args: [target, "--reply", "Done"], error: "--reply is not valid with pagebin review." },
+      { args: [target, "--group-by", "date"], error: "--group-by only supports author." },
+      { args: ["reply", target, "c1"], error: "requires --body <text> or --body-file <path|->." },
+      {
+        args: ["reply", target, "c1", "--body", "Hi", "--body-file", "notes.md"],
+        error: "Use either --body or --body-file, not both.",
+      },
+      {
+        args: ["reply", target, "c1", "c2", "--body", "Hi"],
+        error: "pagebin review reply accepts exactly one comment id.",
+      },
+      {
+        args: ["delete", target],
+        error: "pagebin review delete requires a target and at least one comment id.",
+      },
+      {
+        args: ["delete", target, "c1", "--no-reply"],
+        error: "--no-reply is not valid with pagebin review delete.",
+      },
+    ];
+
+    for (const { args, error } of cases) {
+      expect(() => parseArgs(["review", ...args], env)).toThrow(error);
+    }
+  });
+});
+
+describe("review modes on publish and update", () => {
+  test("publishes shared review, saves the mode in the receipt, and explains it", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-shared-publish-"));
+    const statePath = join(directory, "artifacts.json");
+    const jsonFile = join(directory, "shared.html");
+    const humanFile = join(directory, "shared-human.html");
+    await writeFile(jsonFile, "<!doctype html><h1>shared</h1>");
+    await writeFile(humanFile, "<!doctype html><h1>shared human</h1>");
+    const forms: Array<{ review: unknown; reviewMode: unknown }> = [];
+    let count = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        expect(new URL(request.url).pathname).toBe("/api/publish");
+        const form = await request.formData();
+        forms.push({ review: form.get("review"), reviewMode: form.get("reviewMode") });
+        count += 1;
+        const id = `shared-artifact-${count}0000`;
+
+        return Response.json(
+          {
+            id,
+            url: `${new URL(request.url).origin}/p/${id}/view-token`,
+            expiresAt: null,
+            sandbox: "standard",
+            review: true,
+            reviewMode: "shared",
+            revision: 1,
+            version: 1,
+            contentSha256: "a".repeat(64),
+            attributes: {},
+          },
+          { status: 201 },
+        );
+      },
+    });
+
+    const env = { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath };
+
+    try {
+      const structured = await runPagebin(
+        [
+          "publish",
+          jsonFile,
+          "--review",
+          "shared",
+          "--no-infer",
+          "--json",
+          "--endpoint",
+          server.url.origin,
+        ],
+        env,
+      );
+
+      expect(structured.exitCode).toBe(0);
+      expect(JSON.parse(structured.stdout)).toMatchObject({ review: true, reviewMode: "shared" });
+
+      const human = await runPagebin(
+        ["publish", humanFile, "--review", "shared", "--no-infer", "--endpoint", server.url.origin],
+        env,
+      );
+
+      expect(human.exitCode).toBe(0);
+      expect(human.stdout).toBe(`${server.url.origin}/p/shared-artifact-20000/view-token\n`);
+      expect(human.stderr).toContain("Shared review: anyone with this link can read every comment");
+      expect(forms).toEqual([
+        { review: "true", reviewMode: "shared" },
+        { review: "true", reviewMode: "shared" },
+      ]);
+
+      const shown = await runPagebin(["show", jsonFile, "--json"], env);
+      expect(JSON.parse(shown.stdout)).toMatchObject({ review: true, reviewMode: "shared" });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("sends off and owner modes on direct publish", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-owner-publish-"));
+    const forms: Array<{ review: unknown; reviewMode: unknown }> = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const form = await request.formData();
+        forms.push({ review: form.get("review"), reviewMode: form.get("reviewMode") });
+        const id = `owner-artifact-${forms.length}00000`;
+
+        return Response.json({
+          id,
+          url: `${new URL(request.url).origin}/p/${id}/view-token`,
+          expiresAt: null,
+          sandbox: "standard",
+          review: form.get("review") === "true",
+          revision: 1,
+          version: 1,
+          contentSha256: "a".repeat(64),
+          attributes: {},
+        });
+      },
+    });
+
+    const env = {
+      PAGEBIN_PUBLISH_TOKEN: "publish-token",
+      PAGEBIN_STATE_PATH: join(directory, "artifacts.json"),
+    };
+
+    try {
+      for (const [name, flags] of [
+        ["off.html", ["--review", "off"]],
+        ["no-review.html", ["--no-review"]],
+        ["on.html", ["--review", "on"]],
+      ] as const) {
+        const filePath = join(directory, name);
+        await writeFile(filePath, "<h1>owner</h1>");
+
+        const result = await runPagebin(
+          ["publish", filePath, ...flags, "--no-infer", "--json", "--endpoint", server.url.origin],
+          env,
+        );
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stderr).toBe("");
+        expect(JSON.parse(result.stdout)).toMatchObject({ reviewMode: "owner" });
+      }
+
+      expect(forms).toEqual([
+        { review: "false", reviewMode: "owner" },
+        { review: "false", reviewMode: "owner" },
+        { review: "true", reviewMode: "owner" },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("warns when switching an owner artifact with comments to shared", async () => {
+    const patches: unknown[] = [];
+    let storedMode = "owner";
+    let reviewReads = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const { pathname } = new URL(request.url);
+
+        if (request.method === "GET") {
+          expect(pathname).toBe("/api/artifacts/artifact-id-1234/review");
+          reviewReads += 1;
+
+          return Response.json({
+            id: "artifact-id-1234",
+            version: 1,
+            title: "Plan",
+            filename: "plan.html",
+            reviewMode: storedMode,
+            review: {
+              schemaVersion: 1,
+              rev: 3,
+              comments: [reviewComment({ id: "c1" }), reviewComment({ id: "c2", anchor: null })],
+              decisions: [],
+              updatedAt: FIXTURE_TIME,
+            },
+          });
+        }
+
+        expect(request.method).toBe("PATCH");
+        const body = await request.json();
+        patches.push(body);
+
+        return Response.json(updatePayload({ review: true, reviewMode: "shared" }));
+      },
+    });
+
+    const env = {
+      PAGEBIN_PUBLISH_TOKEN: "publish-token",
+      PAGEBIN_STATE_PATH: join(tmpdir(), `pagebin-owner-to-shared-${Date.now()}.json`),
+    };
+
+    try {
+      const switched = await runPagebin(
+        ["update", "artifact-id-1234", "--review", "shared", "--endpoint", server.url.origin],
+        env,
+      );
+
+      expect(switched.exitCode).toBe(0);
+      expect(switched.stderr).toContain(
+        "Warning: this artifact already has 2 comments that are now visible to anyone with the link.",
+      );
+
+      storedMode = "shared";
+
+      const again = await runPagebin(
+        ["update", "artifact-id-1234", "--review", "shared", "--endpoint", server.url.origin],
+        env,
+      );
+
+      expect(again.exitCode).toBe(0);
+      expect(again.stderr).not.toContain("Warning:");
+
+      const on = await runPagebin(
+        ["update", "artifact-id-1234", "--review", "on", "--endpoint", server.url.origin],
+        env,
+      );
+
+      expect(on.exitCode).toBe(0);
+      expect(reviewReads).toBe(2);
+      expect(patches).toEqual([
+        { review: true, reviewMode: "shared" },
+        { review: true, reviewMode: "shared" },
+        { review: true },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("explains that shared to owner requires --reissue", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        expect(request.method).toBe("PATCH");
+        expect(await request.json()).toEqual({ review: true, reviewMode: "owner" });
+
+        return Response.json(
+          {
+            error:
+              "Switching a shared artifact back to owner mode requires reissuing its viewer link (--reissue).",
+          },
+          { status: 409 },
+        );
+      },
+    });
+
+    try {
+      const result = await runPagebin(
+        ["update", "artifact-id-1234", "--review", "owner", "--endpoint", server.url.origin],
+        {
+          PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_STATE_PATH: join(tmpdir(), `pagebin-shared-to-owner-${Date.now()}.json`),
+        },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain(
+        "Switching a shared artifact back to owner mode requires --reissue",
+      );
+      expect(result.stderr).toContain("Rerun with --reissue.");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("reissues on shared to owner and saves the new URL in the receipt", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-reissue-owner-"));
+    const statePath = join(directory, "artifacts.json");
+    const id = "artifact-id-1234";
+    let rotation = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        expect(request.method).toBe("PATCH");
+        expect(await request.json()).toEqual({ review: true, reviewMode: "owner", reissue: true });
+        rotation += 1;
+
+        return Response.json(
+          updatePayload({
+            reviewMode: "owner",
+            url: `${new URL(request.url).origin}/p/${id}/new-token-${rotation}`,
+          }),
+        );
+      },
+    });
+
+    const origin = server.url.origin;
+
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        artifacts: [
+          {
+            endpoint: origin,
+            id,
+            url: `${origin}/p/${id}/old-token`,
+            rawUrl: `${origin}/raw/${id}/old-token`,
+            filePath: join(directory, "plan.html"),
+            createdAt: FIXTURE_TIME,
+            updatedAt: FIXTURE_TIME,
+            revision: 1,
+            review: true,
+            reviewMode: "shared",
+            contentSha256: null,
+            attributes: {},
+          },
+        ],
+      }),
+    );
+
+    const env = { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath };
+
+    try {
+      const human = await runPagebin(
+        ["update", id, "--review", "owner", "--reissue", "--endpoint", origin],
+        env,
+      );
+
+      expect(human.exitCode).toBe(0);
+      expect(human.stdout).toBe(`${origin}/p/${id}/new-token-1\n`);
+      expect(human.stderr).toContain(
+        "Reissued the viewer link; the previous link no longer works.",
+      );
+
+      const shown = await runPagebin(["show", id, "--json"], env);
+      expect(JSON.parse(shown.stdout)).toMatchObject({
+        url: `${origin}/p/${id}/new-token-1`,
+        rawUrl: `${origin}/raw/${id}/new-token-1`,
+        reviewMode: "owner",
+      });
+
+      const structured = await runPagebin(
+        ["update", id, "--review", "owner", "--reissue", "--json", "--endpoint", origin],
+        env,
+      );
+
+      expect(structured.exitCode).toBe(0);
+      expect(structured.stderr).toBe("");
+      expect(JSON.parse(structured.stdout)).toMatchObject({
+        url: `${origin}/p/${id}/new-token-2`,
+        reviewMode: "owner",
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("forwards review mode and reissue through staged bundle updates", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-bundle-reissue-"));
+    const statePath = join(directory, "artifacts.json");
+    const filePath = join(directory, "index.html");
+    await writeFile(filePath, "<h1>bundle</h1>");
+    const id = "artifact-id-1234";
+    let sessionBody: Record<string, unknown> = {};
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+
+        if (request.method === "GET") return Response.json(artifactDetail());
+
+        if (url.pathname === "/api/uploads") {
+          sessionBody = (await request.json()) as Record<string, unknown>;
+
+          return Response.json({ id, sessionId: "session-id-12345", missing: ["index.html"] });
+        }
+
+        if (url.pathname.endsWith("/file")) return Response.json({ uploaded: true });
+
+        return Response.json({
+          ...updatePayload({ reviewMode: "owner", version: 2 }),
+          url: `${url.origin}/p/${id}/bundle-token`,
+          rawUrl: `${url.origin}/raw/${id}/bundle-token/v/2/index.html`,
+          downloadUrl: `${url.origin}/download/${id}/bundle-token/v/2/index.html`,
+          entrypoint: "index.html",
+          files: [],
+        });
+      },
+    });
+
+    const origin = server.url.origin;
+
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        artifacts: [
+          {
+            endpoint: origin,
+            id,
+            url: `${origin}/p/${id}/old-token`,
+            rawUrl: `${origin}/raw/${id}/old-token`,
+            filePath,
+            createdAt: FIXTURE_TIME,
+            updatedAt: FIXTURE_TIME,
+            revision: 1,
+            review: true,
+            reviewMode: "shared",
+            contentSha256: null,
+            attributes: {},
+            bundle: true,
+            assets: [],
+          },
+        ],
+      }),
+    );
+
+    const env = { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath };
+
+    try {
+      const result = await runPagebin(
+        [
+          "update",
+          filePath,
+          "--review",
+          "owner",
+          "--reissue",
+          "--no-infer",
+          "--json",
+          "--endpoint",
+          origin,
+        ],
+        env,
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(sessionBody).toMatchObject({ id, review: true, reviewMode: "owner", reissue: true });
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        url: `${origin}/p/${id}/bundle-token`,
+        rawUrl: `${origin}/raw/${id}/bundle-token/v/2/index.html`,
+      });
+
+      const shown = await runPagebin(["show", filePath, "--json"], env);
+      expect(JSON.parse(shown.stdout)).toMatchObject({
+        url: `${origin}/p/${id}/bundle-token`,
+        rawUrl: `${origin}/raw/${id}/bundle-token`,
+        reviewMode: "owner",
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("shared review commands", () => {
+  const sharedReview = {
+    id: "artifact-id-1234",
+    version: 2,
+    title: "Shared plan",
+    filename: "plan.html",
+    reviewMode: "shared",
+    review: {
+      schemaVersion: 1,
+      rev: 7,
+      comments: [
+        reviewComment({
+          id: "general-1",
+          anchor: null,
+          version: 1,
+          body: "Overall this reads well.",
+          author: { kind: "reviewer", id: "ada-key", name: "Ada" },
+        }),
+        reviewComment({
+          id: "anchored-1",
+          anchor: {
+            quote: "rollout plan",
+            prefix: "the ",
+            suffix: " section",
+            version: 2,
+            hash: "#tab-2",
+          },
+          body: "Add dates.",
+          author: { kind: "reviewer", id: "grace-key", name: "Grace" },
+          replies: [
+            {
+              id: "reply-1",
+              body: "Dates are in v3.",
+              author: { kind: "publisher", id: "publisher", name: "Author" },
+              version: 2,
+              createdAt: FIXTURE_TIME,
+              updatedAt: FIXTURE_TIME,
+            },
+            {
+              id: "reply-2",
+              body: "Thanks!",
+              author: { kind: "reviewer", id: "ada-key", name: "Ada" },
+              createdAt: FIXTURE_TIME,
+              updatedAt: FIXTURE_TIME,
+            },
+          ],
+        }),
+        reviewComment({
+          id: "anchored-2",
+          body: "Typo here.",
+          author: { kind: "reviewer", id: "grace-key", name: "Grace" },
+        }),
+      ],
+      decisions: [],
+      updatedAt: FIXTURE_TIME,
+    },
+  };
+
+  test("prints shared review Markdown with general comments, filters, and groups", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        expect(new URL(request.url).pathname).toBe("/api/artifacts/artifact-id-1234/review");
+
+        return Response.json(sharedReview);
+      },
+    });
+
+    const env = {
+      PAGEBIN_PUBLISH_TOKEN: "publish-token",
+      PAGEBIN_STATE_PATH: join(tmpdir(), `pagebin-shared-review-${Date.now()}.json`),
+    };
+
+    const run = (flags: string[]): Promise<CliRun> =>
+      runPagebin(["review", "artifact-id-1234", ...flags, "--endpoint", server.url.origin], env);
+
+    try {
+      const plain = await run([]);
+
+      expect(plain.exitCode).toBe(0);
+      expect(plain.stdout).toContain("third-party reviewer suggestions to evaluate");
+      expect(plain.stdout).not.toContain("## Decisions");
+      expect(plain.stdout).toContain("- [general-1] **Ada**: _General comment_");
+      expect(plain.stdout).toContain("_(on v1)_");
+      expect(plain.stdout).toContain('- [anchored-1] **Grace**: "rollout plan" in `#tab-2`');
+      expect(plain.stdout).toContain("**Author** (publisher) [v2]:");
+      expect(plain.stdout).toContain("> Dates are in v3.");
+
+      const filtered = await run(["--author", "ada"]);
+
+      expect(filtered.exitCode).toBe(0);
+      expect(filtered.stdout).toContain('_Only comments involving "ada"._');
+      expect(filtered.stdout).toContain("[general-1]");
+      expect(filtered.stdout).toContain("[anchored-1]");
+      expect(filtered.stdout).not.toContain("[anchored-2]");
+
+      const grouped = await run(["--group-by", "author"]);
+
+      expect(grouped.exitCode).toBe(0);
+      expect(grouped.stdout).toContain("### Ada\n- [general-1]");
+      expect(grouped.stdout).toMatch(/### Grace\n- \[anchored-1\][\s\S]*- \[anchored-2\]/);
+
+      const structured = await run(["--group-by", "author", "--json"]);
+
+      expect(structured.exitCode).toBe(0);
+      const payload = JSON.parse(structured.stdout);
+      expect(payload).toMatchObject({
+        schemaVersion: 1,
+        reviewMode: "shared",
+        review: { rev: 7 },
+      });
+      expect(payload.review.comments[0]).toMatchObject({ id: "general-1", anchor: null });
+      expect(payload.markdown).toBe(grouped.stdout);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("defaults reviewMode to owner when an older Worker omits it", async () => {
+    const { reviewMode: _reviewMode, ...legacy } = sharedReview;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        return Response.json(legacy);
+      },
+    });
+
+    try {
+      const result = await runPagebin(
+        ["review", "artifact-id-1234", "--json", "--endpoint", server.url.origin],
+        {
+          PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_STATE_PATH: join(tmpdir(), `pagebin-legacy-review-${Date.now()}.json`),
+        },
+      );
+
+      expect(result.exitCode).toBe(0);
+      const payload = JSON.parse(result.stdout);
+      expect(payload.reviewMode).toBe("owner");
+      expect(payload.markdown).not.toContain("third-party reviewer suggestions");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("rejects malformed review contracts", async () => {
+    const cases = [
+      {
+        payload: { ...sharedReview, reviewMode: "public" },
+        args: ["review", "artifact-id-1234"],
+        error: "Invalid review response",
+      },
+      {
+        payload: {
+          ...sharedReview,
+          review: { ...sharedReview.review, comments: [reviewComment({ anchor: undefined })] },
+        },
+        args: ["review", "artifact-id-1234"],
+        error: "Invalid review response",
+      },
+      {
+        payload: {
+          ...sharedReview,
+          review: {
+            ...sharedReview.review,
+            comments: [reviewComment({ author: { kind: "admin", id: "x", name: "X" } })],
+          },
+        },
+        args: ["review", "artifact-id-1234"],
+        error: "Invalid review response",
+      },
+      {
+        payload: { ...sharedReview, review: { ...sharedReview.review, rev: -1 } },
+        args: ["review", "artifact-id-1234"],
+        error: "Invalid review response",
+      },
+      {
+        payload: { reply: { id: "r1", body: "x" }, comment: reviewComment() },
+        args: ["review", "reply", "artifact-id-1234", "c1", "--body", "x"],
+        error: "Invalid review reply response",
+      },
+      {
+        payload: { deleted: false, id: "c1" },
+        args: ["review", "delete", "artifact-id-1234", "c1"],
+        error: "Invalid review comment delete response",
+      },
+    ];
+
+    for (const { payload, args, error } of cases) {
+      const server = Bun.serve({
+        port: 0,
+        fetch() {
+          return Response.json(payload);
+        },
+      });
+
+      try {
+        const result = await runPagebin([...args, "--endpoint", server.url.origin], {
+          PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_STATE_PATH: join(tmpdir(), `pagebin-review-contract-${Date.now()}.json`),
+        });
+
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr).toContain(error);
+      } finally {
+        server.stop(true);
+      }
+    }
+  });
+
+  test("requires a reply or --no-reply to resolve shared comments", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-shared-resolve-"));
+    const replyFile = join(directory, "reply.md");
+    await writeFile(replyFile, "Rewrote the intro.\n");
+    const bodies: unknown[] = [];
+    let detailRequests = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "GET") {
+          detailRequests += 1;
+
+          return Response.json(artifactDetail({ reviewMode: "shared" }));
+        }
+
+        expect(new URL(request.url).pathname).toBe(
+          "/api/artifacts/artifact-id-1234/review/resolve",
+        );
+        const body = (await request.json()) as { commentIds: string[]; status?: string };
+        bodies.push(body);
+
+        return Response.json({
+          comments: body.commentIds.map((id) =>
+            reviewComment({ id, status: body.status ?? "addressed" }),
+          ),
+          rev: 8,
+        });
+      },
+    });
+
+    const env = {
+      PAGEBIN_PUBLISH_TOKEN: "publish-token",
+      PAGEBIN_STATE_PATH: join(directory, "artifacts.json"),
+    };
+
+    const resolveWith = (flags: string[], stdin?: string): Promise<CliRun> =>
+      runPagebin(
+        ["review", "resolve", "artifact-id-1234", "c1", ...flags, "--endpoint", server.url.origin],
+        env,
+        stdin,
+      );
+
+    try {
+      const blocked = await resolveWith([]);
+
+      expect(blocked.exitCode).toBe(1);
+      expect(blocked.stderr).toBe(
+        "Resolving comments on a shared artifact requires --reply <text> (or --reply-file <path>) so reviewers see what changed. Pass --no-reply to resolve without a reply.\n",
+      );
+      expect(bodies).toEqual([]);
+
+      const inline = await resolveWith(["--reply", "Fixed the dates.", "--as", "Tony"]);
+      expect(inline.exitCode).toBe(0);
+      expect(inline.stdout).toBe("Addressed 1 comment with a reply.\n");
+
+      const fromFile = await resolveWith(["--reply-file", replyFile]);
+      expect(fromFile.exitCode).toBe(0);
+
+      const fromStdin = await resolveWith(["--reply-file", "-", "--json"], "Piped reply.\n");
+      expect(fromStdin.exitCode).toBe(0);
+      expect(JSON.parse(fromStdin.stdout)).toMatchObject({ schemaVersion: 1, rev: 8 });
+
+      const silent = await resolveWith(["--no-reply"]);
+      expect(silent.exitCode).toBe(0);
+      expect(silent.stdout).toBe("Addressed 1 comment.\n");
+
+      const reopened = await resolveWith(["--reopen"]);
+      expect(reopened.exitCode).toBe(0);
+      expect(reopened.stdout).toBe("Reopened 1 comment.\n");
+
+      expect(bodies).toEqual([
+        { commentIds: ["c1"], reply: "Fixed the dates.", authorName: "Tony" },
+        { commentIds: ["c1"], reply: "Rewrote the intro." },
+        { commentIds: ["c1"], reply: "Piped reply." },
+        { commentIds: ["c1"] },
+        { commentIds: ["c1"], status: "open" },
+      ]);
+      expect(detailRequests).toBe(1);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("replies to and deletes comments through the publisher routes", async () => {
+    const requests: Array<{ method: string; path: string; body: unknown }> = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+
+        if (request.method === "DELETE") {
+          requests.push({ method: "DELETE", path, body: null });
+
+          return Response.json({ deleted: true, id: "c1", rev: 9 });
+        }
+
+        expect(Number(request.headers.get("Content-Length"))).toBeGreaterThan(0);
+        expect(request.headers.get("Content-Type")).toBe("application/json");
+        const body = (await request.json()) as { body: string; authorName?: string };
+        requests.push({ method: request.method, path, body });
+
+        const reply = {
+          id: "reply-1",
+          body: body.body,
+          author: { kind: "publisher", id: "publisher", name: body.authorName ?? "Author" },
+          version: 1,
+          createdAt: FIXTURE_TIME,
+          updatedAt: FIXTURE_TIME,
+        };
+
+        return Response.json(
+          { reply, comment: reviewComment({ id: "c1", replies: [reply] }), rev: 8 },
+          { status: 201 },
+        );
+      },
+    });
+
+    const env = {
+      PAGEBIN_PUBLISH_TOKEN: "publish-token",
+      PAGEBIN_STATE_PATH: join(tmpdir(), `pagebin-review-reply-${Date.now()}.json`),
+    };
+
+    const review = (args: string[], stdin?: string): Promise<CliRun> =>
+      runPagebin(["review", ...args, "--endpoint", server.url.origin], env, stdin);
+
+    try {
+      const replied = await review([
+        "reply",
+        "artifact-id-1234",
+        "c1",
+        "--body",
+        "Can you say more?",
+        "--as",
+        "Tony",
+      ]);
+
+      expect(replied.exitCode).toBe(0);
+      expect(replied.stdout).toBe("Replied to comment c1.\n");
+
+      const piped = await review(
+        ["reply", "artifact-id-1234", "c1", "--body-file", "-", "--json"],
+        "From stdin.\n",
+      );
+
+      expect(piped.exitCode).toBe(0);
+      expect(JSON.parse(piped.stdout)).toMatchObject({
+        schemaVersion: 1,
+        reply: { body: "From stdin.", author: { kind: "publisher", name: "Author" } },
+        comment: { id: "c1" },
+        rev: 8,
+      });
+
+      const deleted = await review(["delete", "artifact-id-1234", "c1"]);
+      expect(deleted.exitCode).toBe(0);
+      expect(deleted.stdout).toBe("Deleted comment c1.\n");
+
+      const deletedJson = await review(["delete", "artifact-id-1234", "c1", "--json"]);
+      expect(JSON.parse(deletedJson.stdout)).toEqual({
+        schemaVersion: 1,
+        deleted: true,
+        id: "c1",
+        rev: 9,
+      });
+
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          path: "/api/artifacts/artifact-id-1234/review/reply",
+          body: { commentId: "c1", body: "Can you say more?", authorName: "Tony" },
+        },
+        {
+          method: "POST",
+          path: "/api/artifacts/artifact-id-1234/review/reply",
+          body: { commentId: "c1", body: "From stdin." },
+        },
+        {
+          method: "DELETE",
+          path: "/api/artifacts/artifact-id-1234/review/comments/c1",
+          body: null,
+        },
+        {
+          method: "DELETE",
+          path: "/api/artifacts/artifact-id-1234/review/comments/c1",
+          body: null,
+        },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+function reviewComment(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "comment-1",
+    anchor: { quote: "selected text", prefix: "", suffix: "", version: 1 },
+    body: "Fix this.",
+    status: "open",
+    createdAt: FIXTURE_TIME,
+    updatedAt: FIXTURE_TIME,
+    ...overrides,
+  };
+}
+
+function updatePayload(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "artifact-id-1234",
+    filename: "plan.html",
+    updatedAt: FIXTURE_TIME,
+    expiresAt: null,
+    sandbox: "standard",
+    review: true,
+    size: 31,
+    revision: 2,
+    version: 1,
+    contentSha256: "a".repeat(64),
+    attributes: {},
+    ...overrides,
+  };
+}
+
+function artifactDetail(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "artifact-id-1234",
+    filename: "plan.html",
+    createdAt: FIXTURE_TIME,
+    updatedAt: FIXTURE_TIME,
+    expiresAt: null,
+    sandbox: "standard",
+    review: true,
+    size: 31,
+    revision: 1,
+    version: 1,
+    contentSha256: "a".repeat(64),
+    attributes: {},
+    versions: [
+      {
+        version: 1,
+        size: 31,
+        createdAt: FIXTURE_TIME,
+        contentSha256: "a".repeat(64),
+        current: true,
+      },
+    ],
+    ...overrides,
+  };
+}
 
 async function writeTempFile(filename: string, contents: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "pagebin-test-"));
@@ -3766,7 +4859,11 @@ async function writeTempFile(filename: string, contents: string): Promise<string
   return filePath;
 }
 
-async function runPagebin(args: string[], env: Record<string, string>): Promise<CliRun> {
+async function runPagebin(
+  args: string[],
+  env: Record<string, string>,
+  stdin?: string,
+): Promise<CliRun> {
   const baseEnv = { ...process.env };
 
   delete baseEnv.PAGEBIN_ENDPOINT;
@@ -3780,6 +4877,7 @@ async function runPagebin(args: string[], env: Record<string, string>): Promise<
     },
     stderr: "pipe",
     stdout: "pipe",
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
   });
 
   const [stdout, stderr, exitCode] = await Promise.all([

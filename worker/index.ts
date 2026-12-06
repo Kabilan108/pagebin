@@ -13,14 +13,20 @@ import {
 } from "../shared/content";
 import { FAVICON_SVG, dashboardHtml } from "./dashboard";
 import { NOT_FOUND_HTML } from "./not-found";
+import { type ReviewMode } from "../shared/review";
 import {
   createViewerComment,
+  createViewerReply,
+  deletePublisherComment,
   deleteViewerComment,
+  deleteViewerReply,
   getPublisherReview,
   getViewerReview,
   isReviewObjectKey,
   patchViewerComment,
+  patchViewerReply,
   putViewerDecision,
+  replyAsPublisher,
   resolvePublisherComments,
   reviewNotFound,
   reviewObjectKey,
@@ -58,6 +64,7 @@ interface ArtifactMetadata {
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   size: number;
   revision: number;
   contentKey: string;
@@ -111,6 +118,7 @@ interface PublishPayload {
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   revision: number;
   version: number;
   contentSha256: string;
@@ -132,11 +140,14 @@ interface UpdatePayload {
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   size: number;
   revision: number;
   version: number;
   contentSha256: string | null;
   attributes: ArtifactAttributes;
+  // Present only when the update reissued the viewer link.
+  url?: string;
 }
 
 interface VersionPayload {
@@ -155,6 +166,7 @@ interface ListedArtifact {
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   size: number;
   revision: number;
   contentSha256: string | null;
@@ -527,6 +539,16 @@ async function routeDashboard(
     return rollbackArtifact(internalRequest, env, rollbackMatch[1]);
   }
 
+  const reviewMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/review$/);
+
+  if (request.method === "PATCH" && reviewMatch?.[1]) {
+    if (!hasDashboardMutationHeader(request)) {
+      return json({ error: "Missing dashboard mutation header." }, 403);
+    }
+
+    return dashboardReviewRequest(request, env, reviewMatch[1]);
+  }
+
   const artifactMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)$/);
 
   if (request.method === "DELETE" && artifactMatch?.[1]) {
@@ -597,6 +619,8 @@ async function dashboardArtifacts(env: Env, url: URL): Promise<Response> {
     updatedAt: artifact.updatedAt,
     expiresAt: artifact.expiresAt,
     sandbox: artifact.sandbox,
+    review: artifact.review,
+    reviewMode: artifact.reviewMode,
     size: artifact.size,
     revision: artifact.revision,
     contentSha256: artifact.contentSha256,
@@ -674,6 +698,42 @@ async function dashboardManagementRequest(
   return action === "reissue"
     ? reissueArtifact(internalRequest, env, id)
     : deleteArtifact(internalRequest, env, id);
+}
+
+// The dashboard only changes review settings; TTL edits stay with the publisher API.
+async function dashboardReviewRequest(request: Request, env: Env, id: string): Promise<Response> {
+  let body: unknown;
+
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Review update body must be valid JSON." }, 400);
+  }
+
+  if (
+    !isPlainObject(body) ||
+    Object.keys(body).length === 0 ||
+    Object.keys(body).some((key) => key !== "review" && key !== "reviewMode" && key !== "reissue")
+  ) {
+    return json(
+      { error: "Review update body may contain only review, reviewMode, and reissue." },
+      400,
+    );
+  }
+
+  const internalRequest = new Request(
+    `${new URL(request.url).origin}/api/artifacts/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    },
+  );
+
+  return updateArtifactMetadata(internalRequest, env, id);
 }
 
 async function readAllArtifactMetadata(env: Env): Promise<ArtifactMetadata[]> {
@@ -954,6 +1014,7 @@ async function getArtifact(request: Request, env: Env, id: string): Promise<Resp
     expiresAt: metadata.expiresAt,
     sandbox: metadata.sandbox,
     review: metadata.review,
+    reviewMode: metadata.reviewMode,
     size: metadata.size,
     revision: metadata.revision,
     contentSha256: metadata.contentSha256,
@@ -983,6 +1044,15 @@ async function publish(request: Request, env: Env): Promise<Response> {
     return json({ error: parsedOptions.error }, 400);
   }
 
+  const settingsError = reviewSettingsError(
+    parsedOptions.review,
+    parsedOptions.reviewMode,
+    parsedOptions.sandbox,
+    true,
+  );
+
+  if (settingsError) return json({ error: settingsError }, 400);
+
   const id = randomBase64Url(16);
   const token = randomBase64Url(32);
   const tokenHash = await sha256Hex(token);
@@ -1005,6 +1075,7 @@ async function publish(request: Request, env: Env): Promise<Response> {
     expiresAt,
     sandbox: parsedOptions.sandbox,
     review: parsedOptions.review,
+    reviewMode: parsedOptions.reviewMode,
     size: upload.file.size,
     revision: 1,
     contentKey: htmlKey(id),
@@ -1048,6 +1119,7 @@ async function publish(request: Request, env: Env): Promise<Response> {
     expiresAt,
     sandbox: parsedOptions.sandbox,
     review: parsedOptions.review,
+    reviewMode: parsedOptions.reviewMode,
     revision: metadata.revision,
     version: 1,
     contentSha256,
@@ -1098,18 +1170,28 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
   let attributes: ArtifactAttributes;
   let ttlSeconds: number | null | undefined;
   let review: boolean | undefined;
+  let reviewMode: ReviewMode | undefined;
+  let reissue: boolean;
 
   try {
     attributes = parseArtifactAttributes(upload.form);
     const ttlValue = upload.form.get("ttlSeconds");
     ttlSeconds = ttlValue === null ? undefined : parseUpdateTtl(ttlValue);
     review = parseOptionalReviewFormValue(upload.form.get("review"));
+    reviewMode = parseOptionalReviewModeFormValue(upload.form.get("reviewMode"));
+    reissue = parseReissueFormValue(upload.form.get("reissue"));
   } catch (error) {
     return json(
       { error: error instanceof Error ? error.message : "Invalid artifact attributes." },
       400,
     );
   }
+
+  const reviewChangeResponse = reviewChangeError(metadata, review, reviewMode, reissue, true);
+
+  if (reviewChangeResponse) return reviewChangeResponse;
+
+  const rotation = reissue ? await rotateViewerToken(env, id) : null;
 
   const mergedAttributes = {
     ...metadata.attributes,
@@ -1121,7 +1203,9 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
       upload.displayFilename === metadata.filename &&
       JSON.stringify(mergedAttributes) === JSON.stringify(metadata.attributes) &&
       ttlSeconds === undefined &&
-      review === undefined;
+      review === undefined &&
+      reviewMode === undefined &&
+      rotation === null;
 
     if (isNoOp) {
       return json(updatePayload(metadata));
@@ -1129,21 +1213,25 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
 
     const updatedAt = new Date().toISOString();
 
-    const nextMetadata: ArtifactMetadata = {
-      ...metadata,
-      filename: upload.displayFilename,
-      updatedAt,
-      revision: metadata.revision + 1,
-      attributes: mergedAttributes,
-      expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
-      review: review ?? metadata.review,
-    };
+    const nextMetadata: ArtifactMetadata = withViewerToken(
+      {
+        ...metadata,
+        filename: upload.displayFilename,
+        updatedAt,
+        revision: metadata.revision + 1,
+        attributes: mergedAttributes,
+        expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
+        review: review ?? metadata.review,
+        reviewMode: reviewMode ?? metadata.reviewMode,
+      },
+      rotation,
+    );
 
     if (!(await writeMetadataIfMatch(env, id, nextMetadata, stored.etag))) {
       return conflict();
     }
 
-    return json(updatePayload(nextMetadata));
+    return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
   }
 
   const updatedAt = new Date().toISOString();
@@ -1158,20 +1246,24 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
     createdAt: updatedAt,
   };
 
-  const nextMetadata: ArtifactMetadata = {
-    ...metadata,
-    filename: upload.displayFilename,
-    updatedAt,
-    size: upload.file.size,
-    revision,
-    contentKey: nextContentKey,
-    contentSha256,
-    versions: appendArtifactVersion(metadata.versions, nextVersion),
-    currentVersion: nextVersion.version,
-    attributes: mergedAttributes,
-    expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
-    review: review ?? metadata.review,
-  };
+  const nextMetadata: ArtifactMetadata = withViewerToken(
+    {
+      ...metadata,
+      filename: upload.displayFilename,
+      updatedAt,
+      size: upload.file.size,
+      revision,
+      contentKey: nextContentKey,
+      contentSha256,
+      versions: appendArtifactVersion(metadata.versions, nextVersion),
+      currentVersion: nextVersion.version,
+      attributes: mergedAttributes,
+      expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
+      review: review ?? metadata.review,
+      reviewMode: reviewMode ?? metadata.reviewMode,
+    },
+    rotation,
+  );
 
   await env.ARTIFACTS.put(nextContentKey, upload.html, {
     httpMetadata: {
@@ -1196,7 +1288,7 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
     throw error;
   }
 
-  return json(updatePayload(nextMetadata));
+  return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
 }
 
 async function updateArtifactMetadata(request: Request, env: Env, id: string): Promise<Response> {
@@ -1231,17 +1323,27 @@ async function updateArtifactMetadata(request: Request, env: Env, id: string): P
   }
 
   const keys = Object.keys(body);
+  const allowedKeys = ["ttlSeconds", "review", "reviewMode", "reissue"];
 
-  if (keys.length === 0 || keys.some((key) => key !== "ttlSeconds" && key !== "review")) {
-    return json({ error: "Metadata update body may contain only ttlSeconds and review." }, 400);
+  if (keys.length === 0 || keys.some((key) => !allowedKeys.includes(key))) {
+    return json(
+      {
+        error: "Metadata update body may contain only ttlSeconds, review, reviewMode, and reissue.",
+      },
+      400,
+    );
   }
 
   let ttlSeconds: number | null | undefined;
   let review: boolean | undefined;
+  let reviewMode: ReviewMode | undefined;
+  let reissue: boolean;
 
   try {
     ttlSeconds = Object.hasOwn(body, "ttlSeconds") ? parseUpdateTtl(body.ttlSeconds) : undefined;
     review = Object.hasOwn(body, "review") ? parseReviewBoolean(body.review) : undefined;
+    reviewMode = Object.hasOwn(body, "reviewMode") ? parseReviewMode(body.reviewMode) : undefined;
+    reissue = Object.hasOwn(body, "reissue") ? parseReissueBoolean(body.reissue) : false;
   } catch (error) {
     return json(
       { error: error instanceof Error ? error.message : "Invalid metadata update." },
@@ -1249,21 +1351,38 @@ async function updateArtifactMetadata(request: Request, env: Env, id: string): P
     );
   }
 
+  const { metadata } = stored;
+
+  const reviewChangeResponse = reviewChangeError(
+    metadata,
+    review,
+    reviewMode,
+    reissue,
+    isDocumentEntry(artifactHead(metadata)),
+  );
+
+  if (reviewChangeResponse) return reviewChangeResponse;
+
+  const rotation = reissue ? await rotateViewerToken(env, id) : null;
   const updatedAt = new Date().toISOString();
 
-  const nextMetadata: ArtifactMetadata = {
-    ...stored.metadata,
-    updatedAt,
-    revision: stored.metadata.revision + 1,
-    expiresAt: updatedExpiration(stored.metadata.expiresAt, ttlSeconds, updatedAt),
-    review: review ?? stored.metadata.review,
-  };
+  const nextMetadata: ArtifactMetadata = withViewerToken(
+    {
+      ...metadata,
+      updatedAt,
+      revision: metadata.revision + 1,
+      expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
+      review: review ?? metadata.review,
+      reviewMode: reviewMode ?? metadata.reviewMode,
+    },
+    rotation,
+  );
 
   if (!(await writeMetadataIfMatch(env, id, nextMetadata, stored.etag))) {
     return conflict();
   }
 
-  return json(updatePayload(nextMetadata));
+  return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
 }
 
 async function listArtifacts(request: Request, env: Env): Promise<Response> {
@@ -1278,6 +1397,7 @@ async function listArtifacts(request: Request, env: Env): Promise<Response> {
     expiresAt: artifact.expiresAt,
     sandbox: artifact.sandbox,
     review: artifact.review,
+    reviewMode: artifact.reviewMode,
     size: artifact.size,
     revision: artifact.revision,
     contentSha256: artifact.contentSha256,
@@ -1449,11 +1569,13 @@ function isPublicReviewRequest(request: Request, pathname: string): boolean {
   }
 
   if (request.method === "POST") {
-    return /^\/api\/artifacts\/[^/]+\/review\/[^/]+\/comments$/.test(pathname);
+    return /^\/api\/artifacts\/[^/]+\/review\/[^/]+\/comments(?:\/[^/]+\/replies)?$/.test(pathname);
   }
 
   if (request.method === "PATCH" || request.method === "DELETE") {
-    return /^\/api\/artifacts\/[^/]+\/review\/[^/]+\/comments\/[^/]+$/.test(pathname);
+    return /^\/api\/artifacts\/[^/]+\/review\/[^/]+\/comments\/[^/]+(?:\/replies\/[^/]+)?$/.test(
+      pathname,
+    );
   }
 
   return (
@@ -1468,33 +1590,41 @@ async function routeReviewRequest(
   url: URL,
   hostname: string,
 ): Promise<Response | null> {
-  const publisherMatch = /^\/api\/artifacts\/([^/]+)\/review$/.exec(url.pathname);
-  const resolveMatch = /^\/api\/artifacts\/([^/]+)\/review\/resolve$/.exec(url.pathname);
+  const publisherMatch =
+    /^\/api\/artifacts\/([^/]+)\/review(?:\/(resolve|reply)|\/comments\/([^/]+))?$/.exec(
+      url.pathname,
+    );
 
-  if (
-    (request.method === "GET" && publisherMatch?.[1]) ||
-    (request.method === "POST" && resolveMatch?.[1])
-  ) {
+  const publisherAction = publisherMatch
+    ? publisherReviewAction(request.method, publisherMatch[2], publisherMatch[3])
+    : null;
+
+  if (publisherMatch && publisherAction) {
     if (!(await isAuthorized(request, env))) {
       return json({ error: "Unauthorized." }, 401);
     }
 
-    const id = decodePathSegment((publisherMatch ?? resolveMatch)?.[1]);
+    const id = decodePathSegment(publisherMatch[1]);
+    const commentId = publisherMatch[3] ? decodePathSegment(publisherMatch[3]) : null;
 
-    if (!id || !isValidId(id)) return reviewNotFound();
+    if (!id || !isValidId(id) || (publisherMatch[3] && !commentId)) return reviewNotFound();
     const stored = await readStoredMetadata(env, id);
 
     if (!stored || stored.metadata.deletedAt) return reviewNotFound();
 
     const artifact = reviewArtifact(env, stored.metadata);
 
-    return publisherMatch
-      ? getPublisherReview(env, artifact)
-      : resolvePublisherComments(request, env, artifact);
+    if (publisherAction === "get") return getPublisherReview(env, artifact);
+
+    if (publisherAction === "resolve") return resolvePublisherComments(request, env, artifact);
+
+    if (publisherAction === "reply") return replyAsPublisher(request, env, artifact);
+
+    return deletePublisherComment(env, artifact, commentId ?? "");
   }
 
   const viewerMatch =
-    /^\/api\/artifacts\/([^/]+)\/review\/([^/]+)(?:\/(comments|decisions)(?:\/([^/]+))?)?$/.exec(
+    /^\/api\/artifacts\/([^/]+)\/review\/([^/]+)(?:\/(comments|decisions)(?:\/([^/]+)(?:\/(replies)(?:\/([^/]+))?)?)?)?$/.exec(
       url.pathname,
     );
 
@@ -1505,35 +1635,73 @@ async function routeReviewRequest(
   const id = decodePathSegment(viewerMatch[1]);
   const token = decodePathSegment(viewerMatch[2]);
   const itemId = viewerMatch[4] ? decodePathSegment(viewerMatch[4]) : null;
+  const replyId = viewerMatch[6] ? decodePathSegment(viewerMatch[6]) : null;
 
-  if (!id || !token || (viewerMatch[4] && !itemId)) return reviewNotFound();
+  if (!id || !token || (viewerMatch[4] && !itemId) || (viewerMatch[6] && !replyId)) {
+    return reviewNotFound();
+  }
+
   const metadata = await readAuthorizedMetadata(env, id, token);
 
   if (!metadata || !metadata.review || metadata.sandbox !== "standard") return reviewNotFound();
 
   const artifact = reviewArtifact(env, metadata);
+  const route = viewerMatch[3];
+  const replies = viewerMatch[5] === "replies";
 
-  if (request.method === "GET" && !viewerMatch[3]) {
-    return getViewerReview(env, artifact);
+  if (request.method === "GET" && !route) {
+    return getViewerReview(request, env, artifact);
   }
 
-  if (request.method === "POST" && viewerMatch[3] === "comments" && !itemId) {
+  if (route === "comments" && itemId && replies) {
+    if (request.method === "POST" && !replyId) {
+      return createViewerReply(request, env, artifact, itemId);
+    }
+
+    if (request.method === "PATCH" && replyId) {
+      return patchViewerReply(request, env, artifact, itemId, replyId);
+    }
+
+    if (request.method === "DELETE" && replyId) {
+      return deleteViewerReply(request, env, artifact, itemId, replyId);
+    }
+
+    return reviewNotFound();
+  }
+
+  if (replies) return reviewNotFound();
+
+  if (request.method === "POST" && route === "comments" && !itemId) {
     return createViewerComment(request, env, artifact);
   }
 
-  if (request.method === "PATCH" && viewerMatch[3] === "comments" && itemId) {
+  if (request.method === "PATCH" && route === "comments" && itemId) {
     return patchViewerComment(request, env, artifact, itemId);
   }
 
-  if (request.method === "DELETE" && viewerMatch[3] === "comments" && itemId) {
-    return deleteViewerComment(env, artifact, itemId);
+  if (request.method === "DELETE" && route === "comments" && itemId) {
+    return deleteViewerComment(request, env, artifact, itemId);
   }
 
-  if (request.method === "PUT" && viewerMatch[3] === "decisions" && itemId) {
+  if (request.method === "PUT" && route === "decisions" && itemId) {
     return putViewerDecision(request, env, artifact, itemId);
   }
 
   return reviewNotFound();
+}
+
+type PublisherReviewAction = "get" | "resolve" | "reply" | "delete";
+
+function publisherReviewAction(
+  method: string,
+  action: string | undefined,
+  commentId: string | undefined,
+): PublisherReviewAction | null {
+  if (commentId) return method === "DELETE" ? "delete" : null;
+
+  if (action === "resolve" || action === "reply") return method === "POST" ? action : null;
+
+  return method === "GET" ? "get" : null;
 }
 
 function reviewArtifact(env: Env, metadata: ArtifactMetadata): ReviewArtifact {
@@ -1543,6 +1711,7 @@ function reviewArtifact(env: Env, metadata: ArtifactMetadata): ReviewArtifact {
     title: metadata.attributes.title ?? metadata.filename,
     version: artifactHead(metadata).version,
     versions: metadata.versions.map((version) => version.version),
+    mode: metadata.reviewMode,
     isLive: async () => {
       const stored = await readStoredMetadata(env, metadata.id);
 
@@ -1938,10 +2107,7 @@ function reviewViewerConfig(
   token: string,
   frameOrigin: string | null,
 ): ReviewViewerConfig | null {
-  const file = entry.manifest?.files.find((f) => f.path === entry.manifest?.entrypoint);
-  const isDocument = entry.manifest ? contentKind(file?.contentType ?? "") === "document" : true;
-
-  if (!metadata.review || metadata.sandbox !== "standard" || !isDocument) return null;
+  if (!metadata.review || metadata.sandbox !== "standard" || !isDocumentEntry(entry)) return null;
 
   return {
     id: metadata.id,
@@ -1951,6 +2117,7 @@ function reviewViewerConfig(
     version: entry.version,
     framePath: framePath(metadata.id, token, entry),
     frameOrigin,
+    mode: metadata.reviewMode,
   };
 }
 
@@ -2266,6 +2433,7 @@ function parsePublishOptions(form: FormData):
       ttlSeconds: number | null;
       sandbox: SandboxMode;
       review: boolean;
+      reviewMode: ReviewMode;
       attributes: ArtifactAttributes;
     }
   | { error: string } {
@@ -2273,6 +2441,7 @@ function parsePublishOptions(form: FormData):
     return {
       sandbox: parseSandbox(form.get("sandbox")),
       review: parsePublishReviewFormValue(form.get("review")),
+      reviewMode: parseOptionalReviewModeFormValue(form.get("reviewMode")) ?? "owner",
       ttlSeconds: parseOptionalPositiveInt(form.get("ttlSeconds")),
       attributes: parseArtifactAttributes(form),
     };
@@ -2461,7 +2630,7 @@ function updatedExpiration(
     : new Date(Date.parse(updatedAt) + ttlSeconds * 1000).toISOString();
 }
 
-function updatePayload(metadata: ArtifactMetadata): UpdatePayload {
+function updatePayload(metadata: ArtifactMetadata, url: string | null = null): UpdatePayload {
   return {
     id: metadata.id,
     filename: metadata.filename,
@@ -2469,12 +2638,114 @@ function updatePayload(metadata: ArtifactMetadata): UpdatePayload {
     expiresAt: metadata.expiresAt,
     sandbox: metadata.sandbox,
     review: metadata.review,
+    reviewMode: metadata.reviewMode,
     size: metadata.size,
     revision: metadata.revision,
     version: artifactHead(metadata).version,
     contentSha256: metadata.contentSha256,
     attributes: metadata.attributes,
+    ...(url === null ? {} : { url }),
   };
+}
+
+const SHARED_REVIEW_SANDBOX_ERROR = "Shared review mode requires the standard sandbox.";
+
+const SHARED_REVIEW_DOCUMENT_ERROR =
+  "Shared review mode is only supported for HTML/Markdown documents.";
+
+const SHARED_TO_OWNER_ERROR =
+  "Switching a shared artifact back to owner mode requires reissuing its viewer link (--reissue).";
+
+// Shared comments render through the injected frame script, which only standard-sandbox
+// documents receive.
+function reviewSettingsError(
+  review: boolean,
+  reviewMode: ReviewMode,
+  sandbox: SandboxMode,
+  isDocument: boolean,
+): string | null {
+  if (!review || reviewMode !== "shared") return null;
+
+  if (sandbox !== "standard") return SHARED_REVIEW_SANDBOX_ERROR;
+
+  return isDocument ? null : SHARED_REVIEW_DOCUMENT_ERROR;
+}
+
+// Shared reviewers hold the viewer link, so leaving shared mode must revoke it or they would
+// keep reading (and answering decisions on) an owner-only review.
+interface StoredReviewSettings {
+  review: boolean;
+  reviewMode: ReviewMode;
+  sandbox: SandboxMode;
+}
+
+function reviewChangeError(
+  previous: StoredReviewSettings,
+  review: boolean | undefined,
+  reviewMode: ReviewMode | undefined,
+  reissue: boolean,
+  isDocument: boolean,
+): Response | null {
+  const settingsError = reviewSettingsError(
+    review ?? previous.review,
+    reviewMode ?? previous.reviewMode,
+    previous.sandbox,
+    isDocument,
+  );
+
+  if (settingsError) return json({ error: settingsError }, 400);
+
+  if (previous.reviewMode === "shared" && reviewMode === "owner" && !reissue) {
+    return json({ error: SHARED_TO_OWNER_ERROR }, 409);
+  }
+
+  return null;
+}
+
+function isDocumentEntry(entry: ArtifactVersion): boolean {
+  const file = entry.manifest?.files.find((f) => f.path === entry.manifest?.entrypoint);
+
+  return entry.manifest ? contentKind(file?.contentType ?? "") === "document" : true;
+}
+
+interface ViewerTokenRotation {
+  token: string;
+  tokenHash: string;
+  encryptedToken: EncryptedViewerToken | null;
+}
+
+async function rotateViewerToken(env: Env, id: string): Promise<ViewerTokenRotation> {
+  const token = randomBase64Url(32);
+
+  return {
+    token,
+    tokenHash: await sha256Hex(token),
+    encryptedToken: await encryptViewerToken(env, id, token),
+  };
+}
+
+function withViewerToken(
+  metadata: ArtifactMetadata,
+  rotation: ViewerTokenRotation | null,
+): ArtifactMetadata {
+  if (!rotation) return metadata;
+
+  const { encryptedToken: _previousEncryptedToken, ...rest } = metadata;
+
+  return {
+    ...rest,
+    tokenHash: rotation.tokenHash,
+    ...(rotation.encryptedToken ? { encryptedToken: rotation.encryptedToken } : {}),
+  };
+}
+
+function rotatedViewerUrl(
+  request: Request,
+  env: Env,
+  id: string,
+  rotation: ViewerTokenRotation | null,
+): string | null {
+  return rotation ? `${publicOrigin(request, env)}/p/${id}/${rotation.token}` : null;
 }
 
 function parseSandbox(value: unknown): SandboxMode {
@@ -2507,6 +2778,30 @@ function parseOptionalReviewFormValue(value: unknown): boolean | undefined {
   if (value === "false") return false;
 
   throw new Error("Review must be true or false.");
+}
+
+function parseReviewMode(value: unknown): ReviewMode {
+  if (value === "owner" || value === "shared") return value;
+
+  throw new Error('Review mode must be "owner" or "shared".');
+}
+
+function parseOptionalReviewModeFormValue(value: unknown): ReviewMode | undefined {
+  return value === null ? undefined : parseReviewMode(value);
+}
+
+function parseReissueBoolean(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+
+  throw new Error("Reissue must be a boolean.");
+}
+
+function parseReissueFormValue(value: unknown): boolean {
+  if (value === null || value === "false") return false;
+
+  if (value === "true") return true;
+
+  throw new Error("Reissue must be true or false.");
 }
 
 async function readUtf8File(file: UploadedFile): Promise<string | null> {
@@ -2822,6 +3117,7 @@ function normalizeMetadata(metadata: ArtifactMetadata): ArtifactMetadata {
     updatedAt,
     revision: metadata.revision ?? 1,
     review: metadata.review ?? true,
+    reviewMode: metadata.reviewMode === "shared" ? "shared" : "owner",
     contentKey,
     contentSha256,
     versions,
@@ -2985,6 +3281,8 @@ interface UploadSession {
   manifest: ContentManifest;
   sandbox: SandboxMode;
   review?: boolean | undefined;
+  reviewMode?: ReviewMode | undefined;
+  reissue?: boolean | undefined;
   ttlSeconds?: number | null | undefined;
   attributes: ArtifactAttributes;
 }
@@ -3292,7 +3590,7 @@ async function serveFile(
 
     return withFrameScript(
       new Response(object.body, { status: 200, headers }),
-      frameScriptTag(frameViewerOrigin(request, env), metadata.review),
+      frameScriptTag(frameViewerOrigin(request, env), metadata.review, metadata.reviewMode),
     );
   }
 
@@ -3377,6 +3675,8 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     let attributes: ArtifactAttributes;
     let sandbox: SandboxMode;
     let review: boolean | undefined;
+    let reviewMode: ReviewMode | undefined;
+    let reissue: boolean;
 
     try {
       ttlSeconds =
@@ -3389,6 +3689,8 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       if ("error" in parsed) throw new Error(parsed.error);
       sandbox = stored?.metadata.sandbox ?? parsed.sandbox;
       review = body.review === undefined ? undefined : parseReviewBoolean(body.review);
+      reviewMode = body.reviewMode === undefined ? undefined : parseReviewMode(body.reviewMode);
+      reissue = body.reissue === undefined ? false : parseReissueBoolean(body.reissue);
     } catch (error) {
       return json({ error: String(error) }, 400);
     }
@@ -3443,6 +3745,16 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
 
     if (total > BUNDLE_LIMIT || !paths.has(body.entrypoint))
       return json({ error: "Bundle exceeds 250 MiB or entrypoint is missing." }, 400);
+
+    const reviewChangeResponse = reviewChangeError(
+      stored?.metadata ?? { sandbox, reviewMode: "owner", review: true },
+      review,
+      reviewMode,
+      reissue,
+      contentKind(contentType(body.entrypoint)) === "document",
+    );
+
+    if (reviewChangeResponse) return reviewChangeResponse;
     const sessionId = randomBase64Url(16);
     const existing = stored?.metadata.versions.flatMap((v) => v.manifest?.files ?? []) ?? [];
     const uploadFiles: StoredFile[] = [];
@@ -3472,6 +3784,8 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       },
       sandbox,
       review,
+      ...(reviewMode === undefined ? {} : { reviewMode }),
+      ...(reissue ? { reissue } : {}),
       ttlSeconds,
       attributes,
     };
@@ -3534,6 +3848,18 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       return json({ error: `Missing file: ${file.path}` }, 409);
   }
 
+  const reissue = session.reissue === true;
+
+  const reviewChangeResponse = reviewChangeError(
+    stored?.metadata ?? { sandbox: session.sandbox, reviewMode: "owner", review: true },
+    session.review,
+    session.reviewMode,
+    reissue,
+    contentKind(contentType(session.manifest.entrypoint)) === "document",
+  );
+
+  if (reviewChangeResponse) return reviewChangeResponse;
+
   const now = new Date().toISOString();
   const previous = stored?.metadata;
   const current = previous ? artifactHead(previous) : null;
@@ -3548,6 +3874,8 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     session.filename === previous.filename &&
     session.ttlSeconds === undefined &&
     session.review === undefined &&
+    session.reviewMode === undefined &&
+    !reissue &&
     JSON.stringify({ ...previous.attributes, ...session.attributes }) ===
       JSON.stringify(previous.attributes)
   ) {
@@ -3583,20 +3911,24 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     manifest: session.manifest,
   };
 
-  const token = previous ? null : randomBase64Url(32);
+  const rotation = previous && reissue ? await rotateViewerToken(env, id!) : null;
+  const token = previous ? (rotation?.token ?? null) : randomBase64Url(32);
 
   const metadata: ArtifactMetadata = {
-    ...(previous ?? {
-      id: id!,
-      tokenHash: await sha256Hex(token!),
-      createdAt: now,
-      encryptedToken: (await encryptViewerToken(env, id!, token!)) ?? undefined,
-    }),
+    ...(previous
+      ? withViewerToken(previous, rotation)
+      : {
+          id: id!,
+          tokenHash: await sha256Hex(token!),
+          createdAt: now,
+          encryptedToken: (await encryptViewerToken(env, id!, token!)) ?? undefined,
+        }),
     filename: session.filename,
     updatedAt: now,
     expiresAt: updatedExpiration(previous?.expiresAt ?? null, session.ttlSeconds, now),
     sandbox: session.sandbox,
     review: session.review ?? previous?.review ?? true,
+    reviewMode: session.reviewMode ?? previous?.reviewMode ?? "owner",
     size,
     revision: (previous?.revision ?? 0) + 1,
     contentKey,

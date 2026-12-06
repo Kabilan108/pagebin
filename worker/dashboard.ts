@@ -83,6 +83,18 @@ h2 .count{letter-spacing:0;text-transform:none;color:var(--faint);font-weight:40
 .vrow button.danger:hover{color:var(--danger)}
 .vrow svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 @media(max-width:640px){.vfold{margin-left:6px;padding-left:10px}.vsha{display:none}}
+.rdd{position:relative;flex-shrink:0;display:inline-flex}
+.rchip{font-family:ui-sans-serif,system-ui,sans-serif;font-size:11px;letter-spacing:.03em;border:1px solid var(--line);border-radius:999px;background:transparent;color:var(--muted);padding:0 8px;line-height:18px;cursor:pointer;white-space:nowrap}
+.rchip:hover,.rdd.open .rchip{border-color:var(--accent);color:var(--text)}
+.rchip.shared{color:var(--accent);border-color:var(--accent)}
+.rchip.off{color:var(--faint);border-style:dashed}
+.rmenu{position:absolute;z-index:30;top:calc(100% + 5px);right:0;min-width:200px;background:var(--panel);border:1px solid var(--line);border-radius:9px;box-shadow:0 8px 24px rgba(0,0,0,.14);padding:4px;display:none}
+.rdd.open .rmenu{display:block}
+.rmenu button{display:block;width:100%;text-align:left;font-family:ui-sans-serif,system-ui,sans-serif;font-size:13px;border:none;background:none;color:var(--text);padding:6px 10px;border-radius:6px;cursor:pointer;white-space:nowrap}
+.rmenu button:hover{background:var(--chip)}
+.rmenu button.sel{color:var(--accent);font-weight:600}
+.rmenu button:disabled{color:var(--faint);cursor:not-allowed;background:none}
+.rmenu .hint{display:block;font-size:11px;font-weight:400;color:var(--faint)}
 .more{font-family:ui-sans-serif,system-ui,sans-serif;font-size:12.5px;color:var(--accent);background:none;border:none;cursor:pointer;padding:10px 0 2px;text-decoration:underline dotted;text-underline-offset:3px}
 .empty{padding:60px 0;text-align:center;color:var(--muted);font-style:italic}
 .fab{position:fixed;bottom:22px;right:22px;width:46px;height:46px;border-radius:50%;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.16);font-size:17px;z-index:40}
@@ -141,6 +153,17 @@ async function copyText(value){let copied=false;try{await navigator.clipboard.wr
 async function copyLink(id){const r=await fetch('/api/dashboard/artifacts/'+encodeURIComponent(id)+'/link');const p=await r.json();if(!r.ok)throw new Error(p.error||'Unable to recover link');await copyText(p.url)}
 async function reissue(id){if(!confirm('Reissue this link? The previous URL stops working.'))return;const r=await fetch('/api/dashboard/artifacts/'+encodeURIComponent(id)+'/reissue',{method:'POST',headers:{'X-PageBin-Dashboard':'1'}});const p=await r.json();if(!r.ok)throw new Error(p.error||'Unable to reissue');await load();await copyText(p.url)}
 async function removeArtifact(id){if(!confirm('Delete this artifact permanently?'))return;const r=await fetch('/api/dashboard/artifacts/'+encodeURIComponent(id),{method:'DELETE',headers:{'X-PageBin-Dashboard':'1'}});if(!r.ok)throw new Error('Unable to delete');await load()}
+const REVIEW_OPTIONS=[['owner','Owner review','Only you comment and answer decisions'],['shared','Shared comments','Named reviewers comment and reply'],['off','Review off','No comment panel']];
+function reviewMode(a){return a.review===false?'off':(a.reviewMode||'owner')}
+async function setReview(a,target){if(target===reviewMode(a))return;const body=target==='off'?{review:false}:{review:true,reviewMode:target};
+if(a.reviewMode==='shared'&&target==='owner'){if(!confirm('Switch back to owner review? This reissues the viewer link, so the current URL stops working for every shared reviewer. The new link will be copied.'))return;body.reissue=true}
+const r=await fetch('/api/dashboard/artifacts/'+encodeURIComponent(a.id)+'/review',{method:'PATCH',headers:{'X-PageBin-Dashboard':'1','Content-Type':'application/json'},body:JSON.stringify(body)});const p=await r.json();if(!r.ok)throw new Error(p.error||'Unable to change review mode');await load();if(p.url)await copyText(p.url)}
+function reviewControl(a){const mode=reviewMode(a);const wrap=el('span','rdd');const chip=el('button','rchip '+mode,mode==='off'?'review off':mode);chip.type='button';chip.title='Review mode';chip.setAttribute('aria-haspopup','menu');
+const menu=el('div','rmenu');menu.setAttribute('role','menu');
+for(const[key,label,hint]of REVIEW_OPTIONS){const strict=key==='shared'&&a.sandbox==='strict';const b=el('button',key===mode?'sel':'',label);b.type='button';b.setAttribute('role','menuitemradio');b.setAttribute('aria-checked',String(key===mode));b.disabled=strict;b.append(el('span','hint',strict?'Needs the standard sandbox':hint));
+b.addEventListener('click',e=>{e.stopPropagation();wrap.classList.remove('open');setReview(a,key).catch(alert)});menu.append(b)}
+chip.addEventListener('click',e=>{e.stopPropagation();closeMenus(wrap);wrap.classList.toggle('open')});
+wrap.append(chip,menu);return wrap}
 function formatBytes(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';return(b/1048576).toFixed(1)+' MB'}
 async function copyPinned(id,version){const r=await fetch('/api/dashboard/artifacts/'+encodeURIComponent(id)+'/link');const p=await r.json();if(!r.ok)throw new Error(p.error||'Unable to recover link');await copyText(p.url+'/v/'+version)}
 async function rollbackVersion(id,version){if(!confirm('Restore v'+version+' as the current version? Open viewers will reload onto it.'))return;const r=await fetch('/api/dashboard/artifacts/'+encodeURIComponent(id)+'/rollback',{method:'POST',headers:{'X-PageBin-Dashboard':'1','Content-Type':'application/json'},body:JSON.stringify({version})});const p=await r.json();if(!r.ok)throw new Error(p.error||'Unable to roll back');await load()}
@@ -164,7 +187,7 @@ trigger.addEventListener('click',e=>{e.stopPropagation();closeMenus(wrap);wrap.c
 const native=document.createElement('select');for(const[v,text]of[['',label],...values.map(v=>[v,v])]){const o=document.createElement('option');o.value=v;o.textContent=text;native.append(o)}
 native.value=state[key];native.addEventListener('input',()=>choose(native.value));
 wrap.append(trigger,menu,native);return wrap}
-function closeMenus(except){for(const dd of document.querySelectorAll('.dd.open'))if(dd!==except)dd.classList.remove('open')}
+function closeMenus(except){for(const dd of document.querySelectorAll('.dd.open,.rdd.open'))if(dd!==except)dd.classList.remove('open')}
 document.addEventListener('click',()=>closeMenus());
 function renderFilters(){const box=$('filters');box.replaceChildren();
 const categories=el('nav','categories');categories.setAttribute('aria-label','Content type');
@@ -193,6 +216,7 @@ const acts=el('span','acts');acts.append(iconBtn('link','Copy link',()=>copyLink
 line1.append(name,el('span','spacer'));
 if(a.versions&&a.versions.length>1){const open=state.openVersions.has(a.id);const chip=el('button','vchip'+(open?' on':''),'v'+a.version);chip.type='button';chip.title='Version history';
 chip.addEventListener('click',e=>{e.stopPropagation();open?state.openVersions.delete(a.id):state.openVersions.add(a.id);render()});line1.append(chip)}
+if(category(a)==='document')line1.append(reviewControl(a));
 line1.append(el('span','when',relTime(a.updatedAt)),acts);item.append(line1);
 for(const parts of metaRows(a))if(parts.length)item.append(metaLineEl(parts));
 if(state.openVersions.has(a.id)&&a.versions)item.append(versionFold(a));

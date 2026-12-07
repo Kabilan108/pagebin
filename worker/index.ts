@@ -11,7 +11,21 @@ import {
   manifestSource,
   filePathUrl,
 } from "../shared/content";
-import { FAVICON_SVG, dashboardHtml } from "./dashboard";
+import { dashboardHtml } from "./dashboard";
+import {
+  DASHBOARD_INDEX_KEY,
+  EMPTY_REVIEW_COUNTS,
+  readDashboardIndex,
+  rebuildDashboardIndex,
+  removeDashboardIndexEntry,
+  summarizeReviewRecord,
+  updateDashboardIndexWatchLease,
+  upsertDashboardIndexEntry,
+  type DashboardIndex,
+  type DashboardIndexEntry,
+  type ReviewCountsSummary,
+} from "./dashboard-index";
+import { FAVICON_SVG, serveIconAsset } from "./icons";
 import { NOT_FOUND_HTML } from "./not-found";
 import { type ReviewMode } from "../shared/review";
 import {
@@ -26,6 +40,7 @@ import {
   patchViewerComment,
   patchViewerReply,
   putViewerDecision,
+  readReviewRecordForIndex,
   replyAsPublisher,
   resolvePublisherComments,
   reviewNotFound,
@@ -33,12 +48,12 @@ import {
   type ReviewArtifact,
 } from "./review";
 import { frameScriptTag } from "./review-frame";
+import { type ReviewViewerConfig } from "./review-ui";
 import {
-  REVIEW_CSS,
-  type ReviewViewerConfig,
-  reviewCountButtonHtml,
-  reviewStageHtml,
-} from "./review-ui";
+  renderDocumentViewerHtml,
+  renderFileDownloadContent,
+  renderMediaViewerHtml,
+} from "./viewer";
 
 interface Env {
   ARTIFACTS: R2Bucket;
@@ -157,6 +172,7 @@ interface VersionPayload {
   revision: number;
   version: number;
   contentSha256: string | null;
+  watchLeaseUntil?: string | null;
 }
 
 interface ListedArtifact {
@@ -273,6 +289,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return serveFavicon();
   }
 
+  const iconMatch = /^\/icons\/([a-z0-9-]+)\.svg$/.exec(url.pathname);
+
+  if (request.method === "GET" && iconMatch?.[1]) {
+    return serveIconAsset(iconMatch[1]) ?? siteNotFound();
+  }
+
   if (isAdminHostname(hostname, env)) {
     const dashboardResponse = await routeDashboard(request, env, url, hostname);
 
@@ -286,8 +308,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   }
 
   const publicVersionPath =
-    /^\/api\/artifacts\/[^/]+\/version\/[^/]+$/.test(url.pathname) ||
-    /^\/api\/artifacts\/[^/]+\/versions\/[^/]+$/.test(url.pathname) ||
+    /^\/api\/artifacts\/[^/]+\/(?:versions?|rollback)\/[^/]+$/.test(url.pathname) ||
     /^\/api\/artifacts\/[^/]+\/manifest\/[^/]+(?:\/v\/[1-9]\d*)?$/.test(url.pathname) ||
     isPublicReviewRequest(request, url.pathname);
 
@@ -408,6 +429,31 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return rollbackArtifact(request, env, rollbackMatch[1]);
   }
 
+  const ownerRollbackMatch = /^\/api\/artifacts\/([^/]+)\/rollback\/([^/]+)$/.exec(url.pathname);
+
+  if (request.method === "POST" && ownerRollbackMatch?.[1] && ownerRollbackMatch[2]) {
+    const [id, token] = [ownerRollbackMatch[1], ownerRollbackMatch[2]];
+    const metadata = await readAuthorizedMetadata(env, id, token);
+
+    if (!metadata) return notFound();
+
+    if (!(await isDashboardAuthorized(request, env, hostname))) {
+      return json({ error: "Unauthorized." }, 401);
+    }
+
+    if (!hasDashboardMutationHeader(request)) {
+      return json({ error: "Missing dashboard mutation header." }, 403);
+    }
+
+    return dashboardRollbackRequest(request, env, id, metadata.tokenHash);
+  }
+
+  const watchLeaseMatch = /^\/api\/artifacts\/([^/]+)\/watch-lease$/.exec(url.pathname);
+
+  if ((request.method === "POST" || request.method === "DELETE") && watchLeaseMatch?.[1]) {
+    return updateWatchLease(request, env, watchLeaseMatch[1]);
+  }
+
   const versionsMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/versions\/([^/]+)$/);
 
   if (request.method === "GET" && versionsMatch?.[1] && versionsMatch[2]) {
@@ -443,8 +489,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     pinnedViewerMatch[3]
   ) {
     return servePinnedViewer(
+      request,
       env,
-      request.url,
+      hostname,
       pinnedViewerMatch[1],
       pinnedViewerMatch[2],
       pinnedViewerMatch[3],
@@ -454,7 +501,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   const viewerMatch = url.pathname.match(/^\/p\/([^/]+)\/([^/]+)$/);
 
   if (request.method === "GET" && viewerMatch?.[1] && viewerMatch[2]) {
-    return serveViewer(env, request.url, viewerMatch[1], viewerMatch[2]);
+    return serveViewer(request, env, hostname, viewerMatch[1], viewerMatch[2]);
   }
 
   const pinnedRawMatch = url.pathname.match(/^\/raw\/([^/]+)\/([^/]+)\/v\/([^/]+)$/);
@@ -501,6 +548,35 @@ async function routeDashboard(
     return dashboardArtifacts(env, url);
   }
 
+  const mediaMatch = /^\/api\/dashboard\/artifacts\/([^/]+)\/media$/.exec(url.pathname);
+
+  if ((request.method === "GET" || request.method === "HEAD") && mediaMatch?.[1]) {
+    const id = mediaMatch[1];
+
+    if (!isValidId(id)) return notFound();
+    const stored = await readStoredMetadata(env, id);
+
+    if (
+      !stored ||
+      stored.metadata.deletedAt ||
+      (stored.metadata.expiresAt && Date.now() >= Date.parse(stored.metadata.expiresAt))
+    )
+      return notFound();
+
+    const entry = artifactHead(stored.metadata);
+
+    if (isDocumentEntry(entry)) return json({ error: "Document previews use the viewer." }, 400);
+
+    return serveFile(
+      request,
+      env,
+      stored.metadata,
+      entry,
+      undefined,
+      url.searchParams.get("download") === "1" ? "download" : "raw",
+    );
+  }
+
   const linkMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/(link|open)$/);
 
   if (request.method === "GET" && linkMatch?.[1] && linkMatch[2]) {
@@ -524,19 +600,7 @@ async function routeDashboard(
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
-    const internalRequest = new Request(
-      `${new URL(request.url).origin}/api/artifacts/${encodeURIComponent(rollbackMatch[1])}/rollback`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-        body: await request.text(),
-      },
-    );
-
-    return rollbackArtifact(internalRequest, env, rollbackMatch[1]);
+    return dashboardRollbackRequest(request, env, rollbackMatch[1]);
   }
 
   const reviewMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/review$/);
@@ -591,7 +655,10 @@ async function dashboardArtifacts(env: Env, url: URL): Promise<Response> {
   const sourceHost = url.searchParams.get("sourceHost")?.trim() ?? "";
   const now = Date.now();
 
-  const artifacts = (await readAllArtifactMetadata(env))
+  const stored = await readDashboardIndex(env.ARTIFACTS);
+  const index = stored?.index ?? (await rebuildDashboardIndexFromStorage(env));
+
+  const page = Object.values(index.entries)
     .filter((artifact) => {
       const haystack = [
         artifact.filename,
@@ -612,37 +679,214 @@ async function dashboardArtifacts(env: Env, url: URL): Promise<Response> {
     })
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
-  const page = artifacts.map((artifact) => ({
-    id: artifact.id,
-    filename: artifact.filename,
-    createdAt: artifact.createdAt,
-    updatedAt: artifact.updatedAt,
-    expiresAt: artifact.expiresAt,
-    sandbox: artifact.sandbox,
-    review: artifact.review,
-    reviewMode: artifact.reviewMode,
-    size: artifact.size,
-    revision: artifact.revision,
-    contentSha256: artifact.contentSha256,
-    attributes: artifact.attributes,
-    kind: contentKind(
-      artifactHead(artifact).manifest?.files.find(
-        (f) => f.path === artifactHead(artifact).manifest?.entrypoint,
-      )?.contentType ?? "text/html",
-    ),
-    contentType:
-      artifactHead(artifact).manifest?.files.find(
-        (f) => f.path === artifactHead(artifact).manifest?.entrypoint,
-      )?.contentType ?? "text/html",
-    fileCount: artifactHead(artifact).manifest?.files.length ?? 1,
-    linkRecoverable: Boolean(artifact.encryptedToken),
-    version: artifactHead(artifact).version,
-    versions: artifactVersionSummaries(artifact),
-  }));
+  return json({ artifacts: page, nextCursor: null, total: page.length });
+}
 
-  const nextCursor = null;
+function toDashboardIndexEntry(
+  metadata: ArtifactMetadata,
+  counts: ReviewCountsSummary = EMPTY_REVIEW_COUNTS,
+): DashboardIndexEntry {
+  const entry = artifactHead(metadata);
+  const contentType = entrypointFile(entry)?.contentType ?? "text/html";
 
-  return json({ artifacts: page, nextCursor, total: artifacts.length });
+  return {
+    ...counts,
+    id: metadata.id,
+    filename: metadata.filename,
+    createdAt: metadata.createdAt,
+    updatedAt: metadata.updatedAt,
+    expiresAt: metadata.expiresAt,
+    sandbox: metadata.sandbox,
+    review: metadata.review,
+    reviewMode: metadata.reviewMode,
+    size: metadata.size,
+    revision: metadata.revision,
+    contentSha256: metadata.contentSha256,
+    attributes: { ...metadata.attributes },
+    kind: contentKind(contentType),
+    contentType,
+    fileCount: entry.manifest?.files.length ?? 1,
+    linkRecoverable: Boolean(metadata.encryptedToken),
+    version: entry.version,
+    versions: artifactVersionSummaries(metadata),
+    watchLeaseUntil: null,
+  };
+}
+
+function isDashboardSnapshotKey(key: string): boolean {
+  return (
+    key.endsWith("/metadata.json") ||
+    key.endsWith("/review.json") ||
+    key.endsWith("/watch-lease.json")
+  );
+}
+
+async function listDashboardSnapshotEtags(env: Env): Promise<Map<string, string>> {
+  const etags = new Map<string, string>();
+  let cursor: string | undefined;
+
+  do {
+    const options: R2ListOptions = cursor
+      ? { cursor, prefix: "artifacts/" }
+      : { prefix: "artifacts/" };
+
+    const result = await env.ARTIFACTS.list(options);
+
+    cursor = result.truncated ? result.cursor : undefined;
+
+    for (const object of result.objects) {
+      if (isDashboardSnapshotKey(object.key)) {
+        etags.set(object.key, object.etag);
+      }
+    }
+  } while (cursor);
+
+  return etags;
+}
+
+function etagMapsMatch(left: Map<string, string>, right: Map<string, string>): boolean {
+  if (left.size !== right.size) return false;
+
+  for (const [key, etag] of left) {
+    if (right.get(key) !== etag) return false;
+  }
+
+  return true;
+}
+
+async function rebuildDashboardIndexFromStorage(env: Env): Promise<DashboardIndex> {
+  let lastIndex: DashboardIndex | null = null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const observedEtags = new Map<string, string>();
+    const leaseKeys = new Set<string>();
+    const artifacts: ArtifactMetadata[] = [];
+    let cursor: string | undefined;
+
+    do {
+      const options: R2ListOptions = cursor
+        ? { cursor, prefix: "artifacts/" }
+        : { prefix: "artifacts/" };
+
+      const result = await env.ARTIFACTS.list(options);
+
+      cursor = result.truncated ? result.cursor : undefined;
+
+      for (const object of result.objects) {
+        if (isDashboardSnapshotKey(object.key)) {
+          observedEtags.set(object.key, object.etag);
+        }
+
+        if (object.key.endsWith("/watch-lease.json")) {
+          leaseKeys.add(object.key);
+        }
+      }
+
+      artifacts.push(...(await readListedArtifactMetadata(env, result.objects, observedEtags)));
+    } while (cursor);
+
+    const entries = artifacts.map((metadata) => toDashboardIndexEntry(metadata));
+
+    const leaseEntries = entries.filter(
+      (entry) => entry.kind === "document" && leaseKeys.has(watchLeaseKey(entry.id)),
+    );
+
+    if (leaseEntries.length > 0) {
+      let nextLease = 0;
+
+      const readNextLease = async (): Promise<void> => {
+        while (nextLease < leaseEntries.length) {
+          const entry = leaseEntries[nextLease];
+          nextLease += 1;
+
+          if (!entry) continue;
+          const lease = await readWatchLease(env, entry.id);
+
+          if (lease.etag !== null) observedEtags.set(watchLeaseKey(entry.id), lease.etag);
+          entry.watchLeaseUntil = lease.watchLeaseUntil;
+
+          if (lease.updatedAt !== null) entry.watchLeaseUpdatedAt = lease.updatedAt;
+        }
+      };
+
+      await Promise.all(
+        Array.from(
+          { length: Math.min(METADATA_READ_CONCURRENCY, leaseEntries.length) },
+          readNextLease,
+        ),
+      );
+    }
+
+    const built = await rebuildDashboardIndex(env.ARTIFACTS, entries, {
+      readReviewRecord: async (id) => {
+        const loaded = await readReviewRecordForIndex(env, id);
+
+        if (loaded) observedEtags.set(reviewObjectKey(id), loaded.etag);
+
+        return loaded;
+      },
+      verifySnapshot: async () =>
+        etagMapsMatch(observedEtags, await listDashboardSnapshotEtags(env)),
+    });
+
+    lastIndex = built.index;
+
+    if (!built.stale) {
+      return built.index;
+    }
+  }
+
+  return lastIndex!;
+}
+
+async function indexDashboardUpdate(
+  env: Env,
+  metadata: ArtifactMetadata,
+  previous: ArtifactMetadata | undefined,
+): Promise<void> {
+  const entry = toDashboardIndexEntry(metadata);
+
+  const refreshCounts =
+    previous !== undefined &&
+    (metadata.reviewMode !== previous.reviewMode ||
+      (metadata.review && !previous.review) ||
+      entry.kind !==
+        contentKind(entrypointFile(artifactHead(previous))?.contentType ?? "text/html"));
+
+  if (refreshCounts && entry.kind === "document" && entry.review) {
+    let loaded;
+
+    try {
+      loaded = await readReviewRecordForIndex(env, metadata.id);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) {
+        await invalidateDashboardIndex(env, error);
+
+        return;
+      }
+
+      console.error(`Unable to parse the review for ${metadata.id}.`, error);
+    }
+
+    if (loaded) {
+      Object.assign(entry, summarizeReviewRecord(loaded.record, entry.reviewMode));
+      entry.reviewRev = loaded.record.rev ?? 0;
+    }
+  }
+
+  await upsertDashboardIndexEntry(env.ARTIFACTS, entry, {
+    preserveReviewCounts: previous !== undefined && !refreshCounts,
+    requireExisting: previous !== undefined,
+  }).catch((error) => invalidateDashboardIndex(env, error));
+}
+
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- A caught storage failure is only logged.
+async function invalidateDashboardIndex(env: Env, error: unknown): Promise<void> {
+  console.error("Failed to maintain the dashboard index after committing metadata.", error);
+
+  await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY).catch((deleteError) => {
+    console.error("Failed to invalidate the dashboard index.", deleteError);
+  });
 }
 
 async function dashboardArtifactLink(
@@ -698,6 +942,24 @@ async function dashboardManagementRequest(
   return action === "reissue"
     ? reissueArtifact(internalRequest, env, id)
     : deleteArtifact(internalRequest, env, id);
+}
+
+async function dashboardRollbackRequest(
+  request: Request,
+  env: Env,
+  id: string,
+  expectedTokenHash?: string,
+): Promise<Response> {
+  const internalRequest = new Request(request.url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: await request.text(),
+  });
+
+  return rollbackArtifact(internalRequest, env, id, expectedTokenHash);
 }
 
 // The dashboard only changes review settings; TTL edits stay with the publisher API.
@@ -758,6 +1020,7 @@ async function readAllArtifactMetadata(env: Env): Promise<ArtifactMetadata[]> {
 async function readListedArtifactMetadata(
   env: Env,
   objects: R2Object[],
+  observedEtags?: Map<string, string>,
 ): Promise<ArtifactMetadata[]> {
   const keys = objects.flatMap((object) =>
     object.key.endsWith("/metadata.json") ? [object.key] : [],
@@ -779,8 +1042,11 @@ async function readListedArtifactMetadata(
       const stored = await env.ARTIFACTS.get(key);
 
       if (!stored) {
+        observedEtags?.delete(key);
         continue;
       }
+
+      observedEtags?.set(key, stored.etag);
 
       const serialized = await stored.text();
 
@@ -1113,6 +1379,8 @@ async function publish(request: Request, env: Env): Promise<Response> {
     throw error;
   }
 
+  await indexDashboardUpdate(env, metadata, undefined);
+
   const payload: PublishPayload = {
     id,
     url: `${publicOrigin(request, env)}/p/${id}/${token}`,
@@ -1231,6 +1499,8 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
       return conflict();
     }
 
+    await indexDashboardUpdate(env, nextMetadata, metadata);
+
     return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
   }
 
@@ -1287,6 +1557,8 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
     });
     throw error;
   }
+
+  await indexDashboardUpdate(env, nextMetadata, metadata);
 
   return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
 }
@@ -1352,13 +1624,18 @@ async function updateArtifactMetadata(request: Request, env: Env, id: string): P
   }
 
   const { metadata } = stored;
+  const entry = artifactHead(metadata);
+
+  if (review === true && isMediaKind(contentKind(entrypointFile(entry)?.contentType ?? ""))) {
+    return json({ error: MEDIA_REVIEW_ERROR }, 400);
+  }
 
   const reviewChangeResponse = reviewChangeError(
     metadata,
     review,
     reviewMode,
     reissue,
-    isDocumentEntry(artifactHead(metadata)),
+    isDocumentEntry(entry),
   );
 
   if (reviewChangeResponse) return reviewChangeResponse;
@@ -1381,6 +1658,8 @@ async function updateArtifactMetadata(request: Request, env: Env, id: string): P
   if (!(await writeMetadataIfMatch(env, id, nextMetadata, stored.etag))) {
     return conflict();
   }
+
+  await indexDashboardUpdate(env, nextMetadata, metadata);
 
   return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
 }
@@ -1447,6 +1726,8 @@ async function reissueArtifact(request: Request, env: Env, id: string): Promise<
     return conflict();
   }
 
+  await indexDashboardUpdate(env, nextMetadata, metadata);
+
   const payload: ReissuePayload = {
     id,
     url: `${publicOrigin(request, env)}/p/${id}/${token}`,
@@ -1458,7 +1739,12 @@ async function reissueArtifact(request: Request, env: Env, id: string): Promise<
   return json(payload);
 }
 
-async function rollbackArtifact(request: Request, env: Env, id: string): Promise<Response> {
+async function rollbackArtifact(
+  request: Request,
+  env: Env,
+  id: string,
+  expectedTokenHash?: string,
+): Promise<Response> {
   if (!(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized." }, 401);
   }
@@ -1474,6 +1760,10 @@ async function rollbackArtifact(request: Request, env: Env, id: string): Promise
   }
 
   const { metadata } = stored;
+
+  if (expectedTokenHash && !constantTimeEqual(expectedTokenHash, metadata.tokenHash)) {
+    return notFound();
+  }
 
   if (metadata.expiresAt && Date.now() >= Date.parse(metadata.expiresAt)) {
     return json({ error: "Artifact has expired." }, 410);
@@ -1512,6 +1802,10 @@ async function rollbackArtifact(request: Request, env: Env, id: string): Promise
 
   const updatedAt = new Date().toISOString();
 
+  const targetIsMedia = isMediaKind(
+    contentKind(entrypointFile(target)?.contentType ?? "text/html"),
+  );
+
   const nextMetadata: ArtifactMetadata = {
     ...metadata,
     updatedAt,
@@ -1521,13 +1815,109 @@ async function rollbackArtifact(request: Request, env: Env, id: string): Promise
     contentSha256: target.contentSha256,
     currentVersion: target.version,
     filename: target.filename ?? metadata.filename,
+    ...(targetIsMedia ? { review: false, reviewMode: "owner" as const } : {}),
   };
 
   if (!(await writeMetadataIfMatch(env, id, nextMetadata, stored.etag))) {
     return conflict();
   }
 
+  await indexDashboardUpdate(env, nextMetadata, metadata);
+
   return json(updatePayload(nextMetadata));
+}
+
+async function readWatchLease(
+  env: Env,
+  id: string,
+): Promise<{ watchLeaseUntil: string | null; updatedAt: string | null; etag: string | null }> {
+  const stored = await env.ARTIFACTS.get(watchLeaseKey(id));
+
+  if (!stored) return { watchLeaseUntil: null, updatedAt: null, etag: null };
+
+  const serialized = await stored.text();
+
+  try {
+    const parsed: unknown = JSON.parse(serialized);
+
+    if (
+      isPlainObject(parsed) &&
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate stored watch lease fields.
+      (typeof parsed.watchLeaseUntil === "string" || parsed.watchLeaseUntil === null)
+    ) {
+      return {
+        watchLeaseUntil: parsed.watchLeaseUntil,
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Optional timestamp field.
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+        etag: stored.etag,
+      };
+    }
+  } catch (error) {
+    console.error(`Unable to parse watch lease for ${id}.`, error);
+  }
+
+  return { watchLeaseUntil: null, updatedAt: null, etag: stored.etag };
+}
+
+async function updateWatchLease(request: Request, env: Env, id: string): Promise<Response> {
+  if (!(await isAuthorized(request, env))) return json({ error: "Unauthorized." }, 401);
+
+  if (!isValidId(id)) return notFound();
+
+  let watchLeaseUntil: string | null = null;
+
+  if (request.method === "POST") {
+    const body = await request.text();
+    let options: unknown;
+
+    try {
+      options = body ? JSON.parse(body) : {};
+    } catch {
+      return json({ error: "Watch lease body must be valid JSON." }, 400);
+    }
+
+    if (!isPlainObject(options)) {
+      return json({ error: "Watch lease body must be a JSON object." }, 400);
+    }
+
+    const ttlSeconds = Object.hasOwn(options, "ttlSeconds") ? options.ttlSeconds : 90;
+
+    if (
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate the untrusted lease TTL.
+      typeof ttlSeconds !== "number" ||
+      !Number.isInteger(ttlSeconds) ||
+      ttlSeconds < 15 ||
+      ttlSeconds > 300
+    ) {
+      return json({ error: "Watch lease TTL must be an integer between 15 and 300 seconds." }, 400);
+    }
+
+    watchLeaseUntil = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+  }
+
+  const stored = await readStoredMetadata(env, id);
+
+  if (!stored || stored.metadata.deletedAt) return notFound();
+
+  if (stored.metadata.expiresAt && Date.now() >= Date.parse(stored.metadata.expiresAt)) {
+    return json({ error: "Artifact has expired." }, 410);
+  }
+
+  const updatedAt = new Date().toISOString();
+
+  if (watchLeaseUntil === null) {
+    await env.ARTIFACTS.delete(watchLeaseKey(id));
+  } else {
+    await env.ARTIFACTS.put(watchLeaseKey(id), JSON.stringify({ watchLeaseUntil, updatedAt }), {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+    });
+  }
+
+  await updateDashboardIndexWatchLease(env.ARTIFACTS, id, watchLeaseUntil, updatedAt).catch(
+    (error) => invalidateDashboardIndex(env, error),
+  );
+
+  return json({ id, watchLeaseUntil });
 }
 
 async function artifactVersion(env: Env, id: string, token: string): Promise<Response> {
@@ -1537,6 +1927,10 @@ async function artifactVersion(env: Env, id: string, token: string): Promise<Res
     return notFound();
   }
 
+  const lease = isDocumentEntry(artifactHead(metadata))
+    ? (await readWatchLease(env, id)).watchLeaseUntil
+    : null;
+
   const payload: VersionPayload = {
     id: metadata.id,
     updatedAt: metadata.updatedAt,
@@ -1544,6 +1938,7 @@ async function artifactVersion(env: Env, id: string, token: string): Promise<Res
     revision: metadata.revision,
     version: artifactHead(metadata).version,
     contentSha256: metadata.contentSha256,
+    watchLeaseUntil: lease,
   };
 
   return json(payload);
@@ -1610,7 +2005,13 @@ async function routeReviewRequest(
     if (!id || !isValidId(id) || (publisherMatch[3] && !commentId)) return reviewNotFound();
     const stored = await readStoredMetadata(env, id);
 
-    if (!stored || stored.metadata.deletedAt) return reviewNotFound();
+    if (!stored || stored.metadata.deletedAt) {
+      return reviewNotFound();
+    }
+
+    if (!isDocumentEntry(artifactHead(stored.metadata))) {
+      return json({ error: "Review is only supported for HTML/Markdown documents." }, 400);
+    }
 
     const artifact = reviewArtifact(env, stored.metadata);
 
@@ -1643,7 +2044,13 @@ async function routeReviewRequest(
 
   const metadata = await readAuthorizedMetadata(env, id, token);
 
-  if (!metadata || !metadata.review || metadata.sandbox !== "standard") return reviewNotFound();
+  if (
+    !metadata ||
+    !metadata.review ||
+    metadata.sandbox !== "standard" ||
+    !isDocumentEntry(artifactHead(metadata))
+  )
+    return reviewNotFound();
 
   const artifact = reviewArtifact(env, metadata);
   const route = viewerMatch[3];
@@ -1765,6 +2172,10 @@ async function cleanupExpiredArtifacts(env: Env): Promise<void> {
       }
     }
   } while (cursor);
+
+  await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY).catch((error) => {
+    console.error("Failed to invalidate dashboard index during scheduled cleanup.", error);
+  });
 }
 
 async function cleanupRetiredReview(env: Env, key: string): Promise<void> {
@@ -1804,6 +2215,9 @@ async function cleanupExpiredArtifact(env: Env, key: string): Promise<void> {
     }
   }
 
+  await removeDashboardIndexEntry(env.ARTIFACTS, id).catch((error) =>
+    invalidateDashboardIndex(env, error),
+  );
   await deleteArtifactContent(env, metadata.id);
   await env.ARTIFACTS.delete(metadataKey(metadata.id));
 }
@@ -1860,6 +2274,9 @@ async function deleteArtifact(request: Request, env: Env, id: string): Promise<R
     return conflict();
   }
 
+  await removeDashboardIndexEntry(env.ARTIFACTS, id).catch((error) =>
+    invalidateDashboardIndex(env, error),
+  );
   await deleteArtifactContent(env, id);
   await env.ARTIFACTS.delete(metadataKey(id));
 
@@ -1869,7 +2286,7 @@ async function deleteArtifact(request: Request, env: Env, id: string): Promise<R
 function serveDashboard(): Response {
   return text(dashboardHtml(), 200, {
     "Content-Security-Policy":
-      "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     "Content-Type": "text/html; charset=utf-8",
   });
 }
@@ -1883,222 +2300,6 @@ function serveFavicon(): Response {
     },
   });
 }
-
-const VIEWER_BAR_CSS = `
-:root{color-scheme:light dark;--pb-panel:#fffdf6;--pb-chip:#efeadd;--pb-text:#241f18;--pb-muted:#877e6f;--pb-faint:#a89f8e;--pb-line:#ddd6c6;--pb-accent:#8a5426;--pb-green:#6f9556}
-@media(prefers-color-scheme:dark){:root{--pb-panel:#211e19;--pb-chip:#26221c;--pb-text:#ece7dc;--pb-muted:#a29a8a;--pb-faint:#7a7365;--pb-line:#37322a;--pb-accent:#d39a62;--pb-green:#93b06e}}
-body{padding-top:34px;box-sizing:border-box}
-.pagebin-bar{position:fixed;inset:0 0 auto;height:34px;box-sizing:border-box;display:flex;align-items:center;gap:10px;padding:0 10px 0 14px;border-bottom:1px solid var(--pb-line);background:var(--pb-chip);font:12px/1 ui-sans-serif,system-ui,sans-serif;color:var(--pb-muted);z-index:2}
-.pb-identity{flex:1;min-width:0;display:flex;align-items:center;gap:7px}
-.pb-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--pb-muted)}
-.pb-agent-sep{color:var(--pb-faint);flex-shrink:0}
-.pb-agent{display:inline-flex;align-items:center;flex-shrink:0;color:var(--pb-muted)}
-.pb-agent svg{width:13px;height:13px;display:block;fill:currentColor}
-.pb-agent-claude{color:#c46a4a}.pb-agent-amp{color:#c9573f}
-.pb-agent-name{max-width:min(32vw,240px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--pb-text);flex-shrink:1}
-@media(prefers-color-scheme:dark){.pb-agent-claude{color:#d97757}.pb-agent-codex,.pb-agent-opencode{color:#c9c3b4}.pb-agent-amp{color:#e56a50}}
-.pb-live{width:6px;height:6px;border-radius:50%;background:var(--pb-green);flex-shrink:0;animation:pbpulse 2.4s ease-in-out infinite}
-@keyframes pbpulse{0%,100%{opacity:1}50%{opacity:.25}}
-.pb-dd{position:relative;display:inline-flex;flex-shrink:0}
-.pb-dd .trigger{font:inherit;font-size:11.5px;border:1px solid var(--pb-line);border-radius:6px;background:var(--pb-panel);color:var(--pb-text);padding:4px 24px 4px 10px;cursor:pointer;position:relative}
-.pb-dd .trigger::after{content:'';position:absolute;right:9px;top:50%;width:6px;height:6px;border-right:1.5px solid var(--pb-muted);border-bottom:1.5px solid var(--pb-muted);transform:translateY(-70%) rotate(45deg)}
-.pb-dd .trigger:hover{border-color:var(--pb-accent)}
-.pb-dd .menu{position:absolute;z-index:30;top:calc(100% + 4px);right:0;min-width:100%;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18);padding:4px;display:none;max-height:60vh;overflow-y:auto}
-.pb-dd.open .menu{display:block}
-.pb-dd .menu a{display:block;font-size:11.5px;color:var(--pb-text);text-decoration:none;padding:6px 12px;border-radius:5px;white-space:nowrap}
-.pb-dd .menu a:hover{background:var(--pb-chip)}
-.pb-dd .menu a.sel{color:var(--pb-accent);font-weight:600}
-.pb-dd select{display:none;font:inherit;font-size:13px;border:1px solid var(--pb-line);border-radius:6px;background:var(--pb-panel);color:var(--pb-text);padding:4px 8px}
-@media(pointer:coarse){.pb-dd .trigger,.pb-dd .menu{display:none!important}.pb-dd select{display:block}}
-.pb-copy{border:none;background:none;color:var(--pb-muted);cursor:pointer;padding:5px;border-radius:6px;display:flex;align-items:center;flex-shrink:0}
-.pb-copy:hover{color:var(--pb-accent);background:var(--pb-panel)}
-.pb-copy.ok{color:var(--pb-green)}
-.pb-copy svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.media-view{min-height:calc(100vh - 34px);box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;padding:24px;background:var(--pb-panel);color:var(--pb-text);font:14px ui-sans-serif,system-ui}.media-view img,.media-view video{max-width:100%;max-height:75vh;object-fit:contain}.media-view a{color:var(--pb-accent)}.media-view p{max-width:60ch;overflow-wrap:anywhere}
-`;
-
-const VIEWER_COPY_ICON = `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>`;
-
-type ViewerAgentBrand = "amp" | "claude" | "codex" | "opencode";
-
-const VIEWER_AGENT_ICONS: Record<ViewerAgentBrand, string> = {
-  amp: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.2 1.8L4.5 13.5h5.4l-1.8 8.7 8.7-11.7h-5.4z"/></svg>',
-  claude:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z"/></svg>',
-  codex:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/></svg>',
-  opencode:
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 24H2V0h20zM17 4.8H7v14.4h10z"/></svg>',
-};
-
-function viewerAgentBrand(agent: string): ViewerAgentBrand | null {
-  const normalized = agent.toLowerCase();
-
-  if (normalized.includes("claude")) return "claude";
-
-  if (normalized.includes("codex")) return "codex";
-
-  if (normalized.includes("opencode")) return "opencode";
-
-  if (normalized === "amp" || normalized.includes("ampcode")) return "amp";
-
-  return null;
-}
-
-function viewerAgentHtml(agent: string | undefined): string {
-  if (!agent) {
-    return "";
-  }
-
-  const escapedAgent = escapeHtml(agent);
-  const brand = viewerAgentBrand(agent);
-
-  if (brand) {
-    return `<span class="pb-agent pb-agent-${brand}" role="img" aria-label="Published by ${escapedAgent}" title="Published by ${escapedAgent}">${VIEWER_AGENT_ICONS[brand]}</span>`;
-  }
-
-  return `<span class="pb-agent-name" title="Publishing agent">${escapedAgent}</span>`;
-}
-
-function scrubberBarHtml(
-  id: string,
-  token: string,
-  metadata: ArtifactMetadata,
-  pinnedVersion: number | null,
-  reviewable: boolean,
-): string {
-  const current = artifactHead(metadata).version;
-  const viewed = pinnedVersion ?? current;
-  const basePath = `/p/${encodeURIComponent(id)}/${encodeURIComponent(token)}`;
-
-  const versionHref = (version: number): string =>
-    version === current ? basePath : `${basePath}/v/${version}`;
-
-  const newestFirst = [...metadata.versions].reverse();
-
-  const menuItems = newestFirst
-    .map(
-      (entry) =>
-        `<a${entry.version === viewed ? ' class="sel"' : ""} href="${escapeHtml(versionHref(entry.version))}">v${entry.version} · ${escapeHtml(entry.createdAt.slice(0, 10))}</a>`,
-    )
-    .join("");
-
-  const options = newestFirst
-    .map(
-      (entry) =>
-        `<option value="${escapeHtml(versionHref(entry.version))}"${entry.version === viewed ? " selected" : ""}>v${entry.version}</option>`,
-    )
-    .join("");
-
-  const liveDot =
-    pinnedVersion === null ? `<i class="pb-live" title="Follows updates automatically"></i>` : "";
-
-  const dropdown = `<span class="pb-dd" id="pagebin-dd"><button class="trigger" type="button">v<span id="pagebin-vnum">${viewed}</span></button><div class="menu">${menuItems}</div><select aria-label="Version">${options}</select></span>`;
-  const copy = `<button class="pb-copy" id="pagebin-copy" type="button" title="Copy link to this version">${VIEWER_COPY_ICON}</button>`;
-  const agent = viewerAgentHtml(metadata.attributes.agent);
-  const identity = `<span class="pb-identity"><span class="pb-name">${escapeHtml(metadata.filename)}</span>${agent ? `<span class="pb-agent-sep" aria-hidden="true">·</span>${agent}` : ""}</span>`;
-
-  const comments = reviewable ? reviewCountButtonHtml() : "";
-
-  return `<div class="pagebin-bar">${identity}${liveDot}${dropdown}${comments}${copy}</div>`;
-}
-
-function scrubberBarScript(id: string, token: string, viewedVersion: number): string {
-  const basePath = `/p/${encodeURIComponent(id)}/${encodeURIComponent(token)}`;
-
-  return `
-const pagebinCopyPath = ${JSON.stringify(`${basePath}/v/${viewedVersion}`)};
-const pagebinCopyButton = document.getElementById("pagebin-copy");
-if (pagebinCopyButton) {
-  pagebinCopyButton.addEventListener("click", async () => {
-    const url = location.origin + pagebinCopyPath;
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(url);
-      copied = true;
-    } catch {
-      const area = document.createElement("textarea");
-      area.value = url;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      try { copied = document.execCommand("copy"); } catch {}
-      area.remove();
-    }
-    if (!copied) {
-      prompt("Copy this link:", url);
-      return;
-    }
-    pagebinCopyButton.classList.add("ok");
-    setTimeout(() => pagebinCopyButton.classList.remove("ok"), 1200);
-  });
-}
-const pagebinDd = document.getElementById("pagebin-dd");
-if (pagebinDd) {
-  const trigger = pagebinDd.querySelector(".trigger");
-  const select = pagebinDd.querySelector("select");
-  if (trigger) {
-    trigger.addEventListener("click", (event) => {
-      event.stopPropagation();
-      pagebinDd.classList.toggle("open");
-    });
-    document.addEventListener("click", () => pagebinDd.classList.remove("open"));
-  }
-  if (select) {
-    select.addEventListener("input", () => {
-      if (select.value) {
-        location.href = select.value;
-      }
-    });
-  }
-}
-`;
-}
-
-function viewerRevisionPollScript(id: string, token: string, revision: number): string {
-  const versionPath = `/api/artifacts/${encodeURIComponent(id)}/version/${encodeURIComponent(token)}`;
-
-  return `
-const pagebinMinDelayMs = 2000;
-const pagebinMaxDelayMs = 60000;
-let pagebinVersion = ${JSON.stringify(revision)};
-let pagebinDelayMs = pagebinMinDelayMs;
-let pagebinTimer = null;
-function pagebinSchedule() {
-  clearTimeout(pagebinTimer);
-  if (!document.hidden) {
-    pagebinTimer = setTimeout(pagebinPoll, pagebinDelayMs);
-  }
-}
-async function pagebinPoll() {
-  try {
-    const response = await fetch(${JSON.stringify(versionPath)}, { cache: "no-store" });
-    if (response.ok) {
-      const payload = await response.json();
-      if (payload.revision && payload.revision !== pagebinVersion) {
-        location.reload();
-        return;
-      }
-    }
-  } catch {}
-  pagebinDelayMs = Math.min(pagebinDelayMs * 1.5, pagebinMaxDelayMs);
-  pagebinSchedule();
-}
-document.addEventListener("visibilitychange", () => {
-  clearTimeout(pagebinTimer);
-  if (!document.hidden) {
-    pagebinDelayMs = pagebinMinDelayMs;
-    pagebinPoll();
-  }
-});
-pagebinSchedule();
-`;
-}
-
-// Resizing the layout viewport for the soft keyboard keeps the docked composer above it.
-const VIEWER_VIEWPORT = "width=device-width, initial-scale=1, interactive-widget=resizes-content";
 
 // Review needs the frame script, which only standard HTML documents receive.
 function reviewViewerConfig(
@@ -2122,114 +2323,138 @@ function reviewViewerConfig(
 }
 
 async function serveViewer(
+  request: Request,
   env: Env,
-  requestUrl: string,
+  hostname: string,
   id: string,
   token: string,
 ): Promise<Response> {
   const metadata = await readAuthorizedMetadata(env, id, token);
 
-  if (!metadata) {
-    return siteNotFound();
-  }
+  if (!metadata) return siteNotFound();
 
-  const url = new URL(requestUrl);
-
-  const rawPath = artifactHead(metadata).manifest
-    ? manifestRawPath(id, token, artifactHead(metadata))
-    : `/raw/${encodeURIComponent(id)}/${encodeURIComponent(token)}`;
-
-  const frameOrigin = await documentFrameOrigin(env, metadata);
-  const sandbox = iframeSandboxAttribute(metadata.sandbox, frameOrigin !== null);
-  const frameSrc = `${frameOrigin ?? ""}${framePath(id, token, artifactHead(metadata))}`;
-  const review = reviewViewerConfig(metadata, artifactHead(metadata), token, frameOrigin);
-  const content = contentViewer(metadata, artifactHead(metadata), rawPath, sandbox, frameSrc);
-
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="${VIEWER_VIEWPORT}">
-<meta name="robots" content="noindex,nofollow,noarchive">
-<title>${escapeHtml(metadata.filename)}</title>
-<style>
-html,body{height:100%;margin:0;background:#fff}
-iframe{display:block;width:100%;height:100%;border:0}
-${VIEWER_BAR_CSS}${review ? REVIEW_CSS : ""}
-</style>
-</head>
-<body>
-${scrubberBarHtml(id, token, metadata, null, review !== null)}${review ? reviewStageHtml(content, review) : content}
-<script>
-${scrubberBarScript(id, token, artifactHead(metadata).version)}
-${viewerRevisionPollScript(id, token, metadata.revision)}
-</script>
-</body>
-</html>`;
-
-  return text(html, 200, {
-    "Content-Security-Policy": viewerCsp(frameOrigin),
-    "Content-Type": "text/html; charset=utf-8",
-    Link: `<${url.origin}/robots.txt>; rel="robots"`,
-  });
+  return serveArtifactViewer(
+    request,
+    env,
+    hostname,
+    metadata,
+    artifactHead(metadata),
+    token,
+    false,
+  );
 }
 
 async function servePinnedViewer(
+  request: Request,
   env: Env,
-  requestUrl: string,
+  hostname: string,
   id: string,
   token: string,
   versionValue: string,
 ): Promise<Response> {
-  const metadata = await readAuthorizedMetadata(env, id, token);
   const version = parseArtifactVersionNumber(versionValue);
 
-  const entry =
-    version === null ? null : metadata?.versions.find((candidate) => candidate.version === version);
+  if (version === null) return siteNotFound();
 
-  if (!metadata || !entry) {
-    return siteNotFound();
-  }
+  const metadata = await readAuthorizedMetadata(env, id, token);
+  const entry = metadata?.versions.find((candidate) => candidate.version === version);
 
-  const url = new URL(requestUrl);
+  if (!metadata || !entry) return siteNotFound();
+
+  return serveArtifactViewer(request, env, hostname, metadata, entry, token, true);
+}
+
+async function serveArtifactViewer(
+  request: Request,
+  env: Env,
+  hostname: string,
+  metadata: ArtifactMetadata,
+  entry: ArtifactVersion,
+  token: string,
+  pinned: boolean,
+): Promise<Response> {
+  const { id } = metadata;
+  const file = entrypointFile(entry);
+  const kind = contentKind(file?.contentType ?? "text/html");
+  const filename = entry.filename ?? metadata.filename;
+  const title = metadata.attributes.title ?? filename;
+  const rawBase = `/raw/${encodeURIComponent(id)}/${encodeURIComponent(token)}`;
 
   const rawPath = entry.manifest
     ? manifestRawPath(id, token, entry)
-    : `/raw/${encodeURIComponent(id)}/${encodeURIComponent(token)}/v/${entry.version}`;
+    : pinned
+      ? `${rawBase}/v/${entry.version}`
+      : rawBase;
 
-  const frameOrigin = await documentFrameOrigin(env, metadata);
-  const sandbox = iframeSandboxAttribute(metadata.sandbox, frameOrigin !== null);
-  const frameSrc = `${frameOrigin ?? ""}${framePath(id, token, entry)}`;
-  const review = reviewViewerConfig(metadata, entry, token, frameOrigin);
-  const content = contentViewer(metadata, entry, rawPath, sandbox, frameSrc);
+  const downloadPath = rawPath.replace(/^\/raw\//, "/download/");
 
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="${VIEWER_VIEWPORT}">
-<meta name="robots" content="noindex,nofollow,noarchive">
-<title>${escapeHtml(metadata.filename)} · Version ${entry.version}</title>
-<style>
-html,body{height:100%;margin:0;background:#fff}
-iframe{display:block;width:100%;height:100%;border:0}
-${VIEWER_BAR_CSS}${review ? REVIEW_CSS : ""}
-</style>
-</head>
-<body>
-${scrubberBarHtml(id, token, metadata, entry.version, review !== null)}${review ? reviewStageHtml(content, review) : content}
-<script>
-${scrubberBarScript(id, token, entry.version)}
-${viewerRevisionPollScript(id, token, metadata.revision)}
-</script>
-</body>
-</html>`;
-
-  return text(html, 200, {
-    "Content-Security-Policy": viewerCsp(frameOrigin),
+  const headers = {
     "Content-Type": "text/html; charset=utf-8",
-    Link: `<${url.origin}/robots.txt>; rel="robots"`,
-  });
+    Link: `<${new URL(request.url).origin}/robots.txt>; rel="robots"`,
+  };
+
+  if (file && isMediaKind(kind)) {
+    return text(
+      renderMediaViewerHtml({
+        id,
+        token,
+        title,
+        filename,
+        kind,
+        contentType: file.contentType,
+        size: file.size,
+        revision: metadata.revision,
+        rawPath,
+        downloadPath,
+      }),
+      200,
+      { ...headers, "Content-Security-Policy": viewerCsp(null) },
+    );
+  }
+
+  const isOwner = await isDashboardAuthorized(request, env, hostname);
+  const frameOrigin = kind === "document" ? await documentFrameOrigin(env, metadata) : null;
+
+  const isFileFallback =
+    file !== undefined && kind === "file" && file.contentType !== "application/pdf";
+
+  const contentHtml = isFileFallback
+    ? renderFileDownloadContent({
+        filename,
+        title,
+        contentType: file.contentType,
+        size: file.size,
+        downloadPath,
+      })
+    : viewerFrame(id, token, metadata, entry, rawPath, frameOrigin);
+
+  const watchLeaseUntil =
+    kind === "document" ? (await readWatchLease(env, id)).watchLeaseUntil : null;
+
+  const isLive =
+    kind === "document" && Boolean(watchLeaseUntil && Date.parse(watchLeaseUntil) > Date.now());
+
+  return text(
+    renderDocumentViewerHtml({
+      id,
+      token,
+      title,
+      filename,
+      agent: metadata.attributes.agent,
+      version: entry.version,
+      versions: artifactVersionSummaries(metadata),
+      pinnedVersion: pinned ? entry.version : null,
+      revision: metadata.revision,
+      isLive,
+      allowLive: kind === "document",
+      isOwner,
+      review: reviewViewerConfig(metadata, entry, token, frameOrigin),
+      contentHtml,
+      isFileFallback,
+    }),
+    200,
+    { ...headers, "Content-Security-Policy": viewerCsp(frameOrigin) },
+  );
 }
 
 async function serveRaw(env: Env, id: string, token: string): Promise<Response> {
@@ -2650,6 +2875,8 @@ function updatePayload(metadata: ArtifactMetadata, url: string | null = null): U
 
 const SHARED_REVIEW_SANDBOX_ERROR = "Shared review mode requires the standard sandbox.";
 
+const MEDIA_REVIEW_ERROR = "Review is not supported for media artifacts.";
+
 const SHARED_REVIEW_DOCUMENT_ERROR =
   "Shared review mode is only supported for HTML/Markdown documents.";
 
@@ -2702,10 +2929,20 @@ function reviewChangeError(
   return null;
 }
 
-function isDocumentEntry(entry: ArtifactVersion): boolean {
-  const file = entry.manifest?.files.find((f) => f.path === entry.manifest?.entrypoint);
+function entrypointFile(entry: ArtifactVersion): StoredFile | undefined {
+  const manifest = entry.manifest;
 
-  return entry.manifest ? contentKind(file?.contentType ?? "") === "document" : true;
+  return manifest?.files.find((file) => file.path === manifest.entrypoint);
+}
+
+function isDocumentEntry(entry: ArtifactVersion): boolean {
+  return entry.manifest
+    ? contentKind(entrypointFile(entry)?.contentType ?? "") === "document"
+    : true;
+}
+
+function isMediaKind(kind: ReturnType<typeof contentKind>): kind is "image" | "video" | "audio" {
+  return kind === "image" || kind === "video" || kind === "audio";
 }
 
 interface ViewerTokenRotation {
@@ -2865,6 +3102,10 @@ function htmlKey(id: string): string {
 
 function metadataKey(id: string): string {
   return `artifacts/${id}/metadata.json`;
+}
+
+function watchLeaseKey(id: string): string {
+  return `artifacts/${id}/watch-lease.json`;
 }
 
 function versionedHtmlKey(id: string, revision: number): string {
@@ -3248,7 +3489,7 @@ function notFound(): Response {
 function siteNotFound(): Response {
   return text(NOT_FOUND_HTML, 404, {
     "Content-Security-Policy":
-      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+      "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
     "Content-Type": "text/html; charset=utf-8",
   });
 }
@@ -3461,40 +3702,29 @@ function withFrameScript(response: Response, script: string): Response {
     .transform(response);
 }
 
-function contentViewer(
+function viewerFrame(
+  id: string,
+  token: string,
   metadata: ArtifactMetadata,
   entry: ArtifactVersion,
-  path: string,
-  sandbox: string,
-  frameSrc: string,
+  rawPath: string,
+  frameOrigin: string | null,
 ): string {
-  const file = entry.manifest?.files.find((f) => f.path === entry.manifest?.entrypoint);
+  const title = escapeHtml(entry.filename ?? metadata.filename);
 
-  if (!file || contentKind(file.contentType) === "document") {
-    const src = metadata.sandbox === "strict" ? path : frameSrc;
-
-    return `<iframe id="pagebin-frame"${sandbox}${iframePermissionsAttribute(metadata.sandbox)} src="${escapeHtml(src)}" title="${escapeHtml(entry.filename ?? metadata.filename)}"></iframe>`;
-  }
-
-  if (file.contentType === "application/pdf") {
+  if (entrypointFile(entry)?.contentType === "application/pdf") {
     // This frame contains our trusted reader, never uploaded HTML. PDF scripts are disabled.
-    const reader = `/pdfjs/web/viewer.html?file=${encodeURIComponent(path)}#zoom=page-width`;
+    const reader = `/pdfjs/web/viewer.html?file=${encodeURIComponent(rawPath)}#zoom=page-width`;
 
-    return `<iframe id="pagebin-frame" sandbox="allow-scripts allow-same-origin allow-downloads allow-modals allow-popups" src="${escapeHtml(reader)}" title="${escapeHtml(entry.filename ?? metadata.filename)}" allow="fullscreen"></iframe>`;
+    return `<iframe id="pagebin-frame" sandbox="allow-scripts allow-same-origin allow-downloads allow-modals allow-popups" src="${escapeHtml(reader)}" title="${title}" allow="fullscreen"></iframe>`;
   }
 
-  const src = escapeHtml(path);
-  const download = src.replace(/^\/raw\//, "/download/");
-  const kind = contentKind(file.contentType);
+  const sandbox = iframeSandboxAttribute(metadata.sandbox, frameOrigin !== null);
 
-  const media =
-    kind === "image"
-      ? `<a href="${src}" target="_blank" rel="noreferrer"><img src="${src}" alt="${escapeHtml(metadata.attributes.title ?? entry.filename ?? metadata.filename)}"></a>`
-      : kind === "video" || kind === "audio"
-        ? `<${kind} controls playsinline preload="metadata" src="${src}"></${kind}><p>If this format cannot play in your browser, download the original.</p>`
-        : `<h1>${escapeHtml(entry.filename ?? metadata.filename)}</h1>`;
+  const src =
+    metadata.sandbox === "strict" ? rawPath : `${frameOrigin ?? ""}${framePath(id, token, entry)}`;
 
-  return `<main class="media-view">${media}<p>${escapeHtml(file.contentType)} · ${(file.size / 1048576).toFixed(2)} MiB</p><a href="${download}">Download original</a></main>`;
+  return `<iframe id="pagebin-frame"${sandbox}${iframePermissionsAttribute(metadata.sandbox)} src="${escapeHtml(src)}" title="${title}"></iframe>`;
 }
 
 async function serveFile(
@@ -3746,12 +3976,16 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     if (total > BUNDLE_LIMIT || !paths.has(body.entrypoint))
       return json({ error: "Bundle exceeds 250 MiB or entrypoint is missing." }, 400);
 
+    const entrypointKind = contentKind(contentType(body.entrypoint));
+    const media = isMediaKind(entrypointKind);
+    const effectiveReview = media ? false : review;
+
     const reviewChangeResponse = reviewChangeError(
-      stored?.metadata ?? { sandbox, reviewMode: "owner", review: true },
-      review,
+      stored?.metadata ?? { sandbox, reviewMode: "owner", review: !media },
+      media && reviewMode === "shared" ? true : effectiveReview,
       reviewMode,
       reissue,
-      contentKind(contentType(body.entrypoint)) === "document",
+      entrypointKind === "document",
     );
 
     if (reviewChangeResponse) return reviewChangeResponse;
@@ -3783,7 +4017,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
         sha256: await sha256Hex(manifestSource(body.entrypoint, valid)),
       },
       sandbox,
-      review,
+      review: effectiveReview,
       ...(reviewMode === undefined ? {} : { reviewMode }),
       ...(reissue ? { reissue } : {}),
       ttlSeconds,
@@ -3841,6 +4075,9 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
   )
     return conflict();
 
+  const entrypointKind = contentKind(contentType(session.manifest.entrypoint));
+  const media = isMediaKind(entrypointKind);
+
   for (const file of session.manifest.files) {
     const uploaded = await env.ARTIFACTS.head(file.objectKey);
 
@@ -3849,13 +4086,14 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
   }
 
   const reissue = session.reissue === true;
+  const effectiveReview = media ? false : session.review;
 
   const reviewChangeResponse = reviewChangeError(
-    stored?.metadata ?? { sandbox: session.sandbox, reviewMode: "owner", review: true },
-    session.review,
+    stored?.metadata ?? { sandbox: session.sandbox, reviewMode: "owner", review: !media },
+    media && session.reviewMode === "shared" ? true : effectiveReview,
     session.reviewMode,
     reissue,
-    contentKind(contentType(session.manifest.entrypoint)) === "document",
+    entrypointKind === "document",
   );
 
   if (reviewChangeResponse) return reviewChangeResponse;
@@ -3871,9 +4109,10 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
   if (
     same &&
     previous &&
+    (!media || (!previous.review && previous.versions.length === 1 && current?.version === 1)) &&
     session.filename === previous.filename &&
     session.ttlSeconds === undefined &&
-    session.review === undefined &&
+    (session.review === undefined || (media && !previous.review)) &&
     session.reviewMode === undefined &&
     !reissue &&
     JSON.stringify({ ...previous.attributes, ...session.attributes }) ===
@@ -3893,7 +4132,11 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     });
   }
 
-  const version = same ? current!.version : (previous?.versions.at(-1)?.version ?? 0) + 1;
+  const version = media
+    ? 1
+    : same
+      ? current!.version
+      : (previous?.versions.at(-1)?.version ?? 0) + 1;
 
   const contentKey = same
     ? current!.contentKey
@@ -3927,14 +4170,18 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     updatedAt: now,
     expiresAt: updatedExpiration(previous?.expiresAt ?? null, session.ttlSeconds, now),
     sandbox: session.sandbox,
-    review: session.review ?? previous?.review ?? true,
+    review: media ? false : (session.review ?? previous?.review ?? true),
     reviewMode: session.reviewMode ?? previous?.reviewMode ?? "owner",
     size,
     revision: (previous?.revision ?? 0) + 1,
     contentKey,
     contentSha256: session.manifest.sha256,
     currentVersion: version,
-    versions: same ? previous!.versions : appendArtifactVersion(previous?.versions ?? [], entry),
+    versions: media
+      ? [entry]
+      : same
+        ? previous!.versions
+        : appendArtifactVersion(previous?.versions ?? [], entry),
     attributes: { ...previous?.attributes, ...session.attributes },
   };
 
@@ -3946,6 +4193,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
   });
 
   if (!written) return conflict();
+  await indexDashboardUpdate(env, metadata, previous);
   await env.ARTIFACTS.delete(sessionKey(id!, sessionId!));
   const viewerUrl = token ? `${publicOrigin(request, env)}/p/${id}/${token}` : null;
 

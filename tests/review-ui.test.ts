@@ -366,22 +366,30 @@ const stageConfig = (mode: ReviewMode) => ({
 });
 
 describe("viewer markup by review mode", () => {
-  test("owner mode keeps the agent workflow and adds a general comment button", () => {
+  test("owner mode keeps the agent workflow and omits the general comment button", () => {
     const html = reviewStageHtml("<iframe></iframe>", stageConfig("owner"));
 
-    expect(html).toContain('<span class="ttl">Review</span>');
+    expect(html).toContain("<h2>Review</h2>");
     expect(html).toContain('id="pb-copy-response"');
     expect(html).toContain('id="pb-preview-btn"');
     expect(html).toContain('placeholder="What should the agent change?"');
-    expect(html).toContain('id="pb-general-btn"');
+    expect(html).not.toContain('id="pb-general-btn"');
+    expect(html).not.toContain('id="pb-general"');
+    expect(html).toContain('id="pb-affordance"');
+    expect([...html.matchAll(/role="tab" data-tab="([^"]+)"/g)].map((m) => m[1])).toEqual([
+      "all",
+      "open",
+      "addressed",
+      "decisions",
+    ]);
     expect(html).not.toContain('id="pb-ident"');
     expect(html).not.toContain('id="pb-filters"');
   });
 
-  test("shared mode drops agent copy, decisions output, and the response buttons", () => {
+  test("shared mode puts the general comment button next to Close and leaves the footer action-free", () => {
     const html = reviewStageHtml("<iframe></iframe>", stageConfig("shared"));
 
-    expect(html).toContain('<span class="ttl">Comments</span>');
+    expect(html).toContain("<h2>Comments</h2>");
     expect(html).toContain('aria-label="Comments"');
     expect(html).toContain('placeholder="Add a comment..."');
     expect(html).not.toContain("What should the agent change?");
@@ -389,7 +397,15 @@ describe("viewer markup by review mode", () => {
     expect(html).not.toContain('id="pb-preview-btn"');
     expect(html).toContain('id="pb-ident"');
     expect(html).toContain('id="pb-filters"');
-    expect(html).toContain("General comment</button>");
+    expect(html).toMatch(
+      /<div class="pb-panel-head">[^\n]*id="pb-general-btn"[^\n]*>Comment<\/button><button[^\n]*id="pb-panel-close"/,
+    );
+    expect(html.match(/<div class="pb-panel-foot">(.*?)<\/div>/)?.[1]).not.toContain("<button");
+    expect([...html.matchAll(/role="tab" data-tab="([^"]+)"/g)].map((m) => m[1])).toEqual([
+      "all",
+      "open",
+      "addressed",
+    ]);
     expect(html).toContain('id="pb-composer-name"');
   });
 
@@ -1237,12 +1253,17 @@ const text = (selector: string): string =>
 const cardOf = (id: string): string =>
   `document.querySelector('#pb-list .pb-card[data-id="${id}"]')`;
 
+const tabCounts =
+  "[...document.querySelectorAll('#pb-tabs [data-tab]')].map((b) => [b.dataset.tab, Number(b.querySelector('.n').textContent)])";
+
+const selectTab = (tab: string): string => `document.querySelector('#pb-tab-${tab}').click(); true`;
+
 const setInput = (selector: string, value: string): string =>
   `(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`;
 
 const poke = "document.dispatchEvent(new Event('visibilitychange')); true";
 
-describe.skipIf(!CHROME)("shared review in a browser", () => {
+describe.skipIf(!CHROME)("review in a browser", () => {
   let browser: Browser;
   let served: ServedWorker;
 
@@ -1675,6 +1696,24 @@ describe.skipIf(!CHROME)("shared review in a browser", () => {
       true,
     );
 
+    // Mike's chip includes Sarah's anchored thread because he replied there.
+    await page.evaluate(
+      "[...document.querySelectorAll('#pb-filters [data-filter]')].find((b) => b.querySelector('.lbl').textContent === 'Mike').click(); true",
+    );
+    expect(
+      await page.evaluate<boolean>(
+        `!!${cardOf(sarahs.id)} && !!${cardOf(mikes.id)} && !${cardOf(general!.id)}`,
+      ),
+    ).toBe(true);
+    expect(await page.evaluate(tabCounts)).toEqual([
+      ["all", 2],
+      ["open", 2],
+      ["addressed", 0],
+    ]);
+    await page.evaluate(
+      "document.querySelector('#pb-filters [data-filter=\"all\"]').click(); true",
+    );
+
     // The publisher resolves Mike's comment with a note; the collapsed card says so.
     const resolved = await authorized(
       served.env,
@@ -1696,6 +1735,27 @@ describe.skipIf(!CHROME)("shared review in a browser", () => {
     expect(
       await page.evaluate<string>(`${cardOf(mikes.id)}.querySelector('.pb-resnote').textContent`),
     ).toBe("Author: Scoped in v2.");
+    expect(await page.evaluate<string>(text("#pb-foot-note"))).toBe("2 open · 3 threads");
+    expect(await page.evaluate<string>(text("#pb-count"))).toBe("2");
+    expect(
+      await page.evaluate<boolean>(
+        "document.getElementById('pb-count-btn').classList.contains('has-open')",
+      ),
+    ).toBe(true);
+    expect(await page.evaluate(tabCounts)).toEqual([
+      ["all", 3],
+      ["open", 2],
+      ["addressed", 1],
+    ]);
+    await page.evaluate(selectTab("open"));
+    expect(await page.evaluate<boolean>(`!${cardOf(mikes.id)} && !!${cardOf(sarahs.id)}`)).toBe(
+      true,
+    );
+    await page.evaluate(selectTab("addressed"));
+    expect(await page.evaluate<boolean>(`!!${cardOf(mikes.id)} && !${cardOf(sarahs.id)}`)).toBe(
+      true,
+    );
+    await page.evaluate(selectTab("all"));
 
     // Canceling Reopen clears its draft before reopening asks for a reason.
     await page.evaluate(`${cardOf(mikes.id)}.querySelector('[data-act="reopen"]').click(); true`);
@@ -1726,34 +1786,101 @@ describe.skipIf(!CHROME)("shared review in a browser", () => {
     await page.close();
   }, 60000);
 
-  test("owner mode keeps decisions and posts general comments without a name", async () => {
+  test("owner mode filters decisions and comments, exits preview, and posts an anchored comment without a name", async () => {
     const document = `<!doctype html><html><body><p>Plan body text.</p><section data-pb-decision="size"><h3>Page size?</h3><label><input type="radio" name="size" value="50" checked>50</label><label><input type="radio" name="size" value="100">100</label></section></body></html>`;
     const published = await publishHtml(served.env, "standard", document, "owner");
+
+    // General comments created by an older viewer still render and count.
+    const legacy = await seedComment(
+      served.env,
+      published,
+      SARAH_KEY,
+      "Sarah",
+      null,
+      "Earlier feedback",
+    );
+
+    const resolved = await authorized(
+      served.env,
+      "POST",
+      `/api/artifacts/${published.id}/review/resolve`,
+      new Blob([JSON.stringify({ commentIds: [legacy.id] })], { type: "application/json" }),
+    );
+
+    expect(resolved.status).toBe(200);
+
     const page = await browser.open(published.url);
+    const frame = await page.frameWorld();
 
     await page.evaluate("document.getElementById('pb-count-btn').click(); true");
-    await page.waitFor("!!document.querySelector('#pb-list .pb-drow')");
+    await page.waitFor(`!!document.querySelector('#pb-list .pb-drow') && !!${cardOf(legacy.id)}`);
     expect(
       await page.evaluate<boolean>(
-        "!!document.getElementById('pb-copy-response') && !document.getElementById('pb-ident')",
+        "!!document.getElementById('pb-copy-response') && !document.getElementById('pb-ident') && !document.getElementById('pb-general-btn')",
       ),
     ).toBe(true);
+    expect(await page.evaluate<string>(text("#pb-count"))).toBe("1");
+    expect(
+      await page.evaluate<boolean>(
+        "document.getElementById('pb-count-btn').classList.contains('has-open')",
+      ),
+    ).toBe(false);
 
-    await page.evaluate("document.getElementById('pb-general-btn').click(); true");
-    expect(await page.evaluate<boolean>("document.getElementById('pb-general-name').hidden")).toBe(
+    await page.evaluate(
+      `(() => {
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector("p"));
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+        return true;
+      })()`,
+      frame,
+    );
+    await page.waitFor("!document.getElementById('pb-affordance').hidden");
+    await page.evaluate("document.getElementById('pb-affordance').click(); true");
+    expect(await page.evaluate<boolean>("document.getElementById('pb-composer-name').hidden")).toBe(
       true,
     );
-    await page.evaluate(setInput("#pb-general-text", "Ship it."));
-    await page.evaluate("document.getElementById('pb-general-save').click(); true");
+    await page.evaluate(setInput("#pb-composer-text", "Ship it."));
+    await page.evaluate("document.getElementById('pb-composer-save').click(); true");
     expect(await page.waitFor<string>(text(".pb-toast"))).toBe("Comment saved");
 
-    const [general] = await storedComments(served.env, published);
+    const anchored = (await storedComments(served.env, published)).find((c) => c.id !== legacy.id)!;
 
-    expect(general?.anchor).toBeNull();
-    expect(general?.author).toBeUndefined();
-
+    expect(anchored.anchor?.quote).toBe("Plan body text.");
+    expect(anchored.author).toBeUndefined();
+    expect(await page.evaluate(tabCounts)).toEqual([
+      ["all", 3],
+      ["open", 1],
+      ["addressed", 1],
+      ["decisions", 1],
+    ]);
     await page.evaluate("document.getElementById('pb-preview-btn').click(); true");
-    expect(await page.evaluate<string>(text("#pb-preview-text"))).toContain("_General comment_");
+    expect(await page.evaluate<string>(text("#pb-preview-text"))).toContain("Ship it.");
+    await page.evaluate(selectTab("open"));
+    expect(
+      await page.evaluate<boolean>(
+        `document.getElementById('pb-preview').hidden && !!${cardOf(anchored.id)} && !${cardOf(legacy.id)} && !document.querySelector('#pb-list .pb-drow')`,
+      ),
+    ).toBe(true);
+    await page.evaluate(selectTab("addressed"));
+    expect(await page.evaluate<boolean>(`!!${cardOf(legacy.id)} && !${cardOf(anchored.id)}`)).toBe(
+      true,
+    );
+    await page.evaluate(
+      "document.getElementById('pb-tab-addressed').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); true",
+    );
+    expect(
+      await page.evaluate<boolean>(
+        "document.activeElement.id === 'pb-tab-decisions' && document.activeElement.getAttribute('aria-selected') === 'true' && !!document.querySelector('#pb-list .pb-drow') && !document.querySelector('#pb-list .pb-card')",
+      ),
+    ).toBe(true);
+    await page.evaluate(selectTab("all"));
+    expect(
+      await page.evaluate<number>(
+        "document.querySelectorAll('#pb-list .pb-card, #pb-list .pb-drow').length",
+      ),
+    ).toBe(3);
 
     await page.close();
   }, 60000);

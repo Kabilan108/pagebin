@@ -1733,6 +1733,10 @@ describe("local receipt workflow", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (new URL(request.url).pathname === "/api/artifacts/artifact-id-1234/watch-lease") {
+          return new Response(null, { status: 404 });
+        }
+
         publishCount += 1;
         markRequestStarted();
         await responseReleased;
@@ -3012,9 +3016,10 @@ describe("verify command", () => {
 });
 
 describe("watch command", () => {
-  test("publishes markdown before watching a file path", async () => {
+  test("publishes and watches markdown on a Worker without watch leases", async () => {
     const filePath = await writeTempFile("cli-watch.md", "# First\n");
     const uploads: string[] = [];
+    const leaseMethods: string[] = [];
     let resolveUpdateUpload: (() => void) | null = null;
 
     const updateUpload = new Promise<void>((resolve) => {
@@ -3024,6 +3029,12 @@ describe("watch command", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (new URL(request.url).pathname === "/api/artifacts/artifact-id-1234/watch-lease") {
+          leaseMethods.push(request.method);
+
+          return new Response("Not found", { status: 404 });
+        }
+
         const form = await request.formData();
         const file = form.get("file");
 
@@ -3100,6 +3111,7 @@ describe("watch command", () => {
         env: {
           ...process.env,
           PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_WATCH_LEASE_REFRESH_MS: "100",
         },
         stderr: "pipe",
         stdout: "pipe",
@@ -3110,7 +3122,7 @@ describe("watch command", () => {
     let stderr = "";
 
     try {
-      await waitFor(() => uploads.length === 1);
+      await waitFor(() => leaseMethods.length > 0);
 
       const nextPath = join(dirname(filePath), "cli-watch-next.md");
       await writeFile(nextPath, "# Second\n");
@@ -3125,13 +3137,21 @@ describe("watch command", () => {
     }
 
     expect(stdout.split("\n")[0]).toBe(`${server.url.origin}/p/artifact-id-1234/view-token`);
-    expect(stderr).toContain(`Watching ${filePath}; press Ctrl-C to stop.`);
+    expect(stderr.trim().split("\n")).toEqual([
+      expect.stringContaining(`Watching ${filePath}; press Ctrl-C to stop.`),
+    ]);
+    expect(proc.exitCode).toBe(0);
     expect(uploads).toHaveLength(2);
+    expect(leaseMethods).toEqual(["POST"]);
   });
 
-  test("publishes html before watching a file path", async () => {
+  const watchSignals = [["SIGINT"], ["SIGTERM"]] as const;
+
+  test.each(watchSignals)("renews the HTML watch lease until %s", async (signal) => {
     const filePath = await writeTempFile("cli-watch.html", "<!doctype html><h1>first</h1>");
     const uploads: string[] = [];
+    const leaseMethods: string[] = [];
+    let refreshCount = 0;
     let resolveUpdateUpload: (() => void) | null = null;
 
     const updateUpload = new Promise<void>((resolve) => {
@@ -3141,6 +3161,29 @@ describe("watch command", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (new URL(request.url).pathname === "/api/artifacts/artifact-id-1234/watch-lease") {
+          const id = "artifact-id-1234";
+
+          expect(request.headers.get("Authorization")).toBe("Bearer publish-token");
+          leaseMethods.push(request.method);
+
+          if (request.method === "DELETE") {
+            return Response.json({ id, watchLeaseUntil: null });
+          }
+
+          expect(request.method).toBe("POST");
+          expect(request.headers.get("Content-Type")).toBe("application/json");
+          expect(await request.json()).toEqual({ ttlSeconds: 90 });
+          refreshCount += 1;
+
+          if (refreshCount === 2) return new Response("Unavailable", { status: 503 });
+
+          return Response.json({
+            id,
+            watchLeaseUntil: new Date(Date.now() + 90_000).toISOString(),
+          });
+        }
+
         const form = await request.formData();
         const file = form.get("file");
 
@@ -3230,6 +3273,7 @@ describe("watch command", () => {
         env: {
           ...process.env,
           PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_WATCH_LEASE_REFRESH_MS: "100",
         },
         stderr: "pipe",
         stdout: "pipe",
@@ -3239,14 +3283,15 @@ describe("watch command", () => {
     let stdout = "";
 
     try {
-      await waitFor(() => uploads.length === 1);
+      await waitFor(() => refreshCount >= 3);
+      expect(uploads).toHaveLength(1);
 
       const nextPath = join(dirname(filePath), "cli-watch-next.html");
       await writeFile(nextPath, "<!doctype html><h1>second</h1>");
       await rename(nextPath, filePath);
       await withTimeout(updateUpload, 3000);
     } finally {
-      proc.kill("SIGTERM");
+      proc.kill(signal);
       await proc.exited;
       server.stop(true);
       stdout = await new Response(proc.stdout).text();
@@ -3255,6 +3300,8 @@ describe("watch command", () => {
 
     expect(stdout.split("\n")[0]).toBe(`${server.url.origin}/p/artifact-id-1234/view-token`);
     expect(uploads).toEqual(["<!doctype html><h1>first</h1>", "<!doctype html><h1>second</h1>"]);
+    expect(proc.exitCode).toBe(0);
+    expect(leaseMethods).toEqual([...Array<string>(refreshCount).fill("POST"), "DELETE"]);
   });
 
   test("continues updating after atomic file replacement", async () => {
@@ -3269,6 +3316,10 @@ describe("watch command", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (new URL(request.url).pathname === "/api/artifacts/artifact-id-1234/watch-lease") {
+          return new Response(null, { status: 404 });
+        }
+
         expect(request.method).toBe("PUT");
 
         const form = await request.formData();

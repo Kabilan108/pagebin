@@ -2,6 +2,14 @@ import { describe, expect, test } from "bun:test";
 
 import worker from "../worker/index";
 import { type ReviewRecord, REVIEW_LIMITS } from "../shared/review";
+import {
+  DASHBOARD_INDEX_KEY,
+  EMPTY_REVIEW_COUNTS,
+  removeDashboardIndexEntry,
+  updateDashboardIndexReviewCounts,
+  upsertDashboardIndexEntry,
+  type DashboardIndexEntry,
+} from "../worker/dashboard-index";
 
 interface StoredObject {
   bytes: ArrayBuffer;
@@ -24,6 +32,7 @@ class MemoryR2Bucket {
   readonly objects = new Map<string, StoredObject>();
   failHtmlDelete = false;
   failMetadataPut = false;
+  failDashboardIndexPut = false;
   invalidateNextConditionalPut = false;
   invalidateConditionalPuts = 0;
   maxMetadataGets = 0;
@@ -46,6 +55,10 @@ class MemoryR2Bucket {
       sha256?: string;
     } = {},
   ): Promise<{ etag: string } | null> {
+    if (this.failDashboardIndexPut && key === DASHBOARD_INDEX_KEY) {
+      throw new Error("dashboard index put failed");
+    }
+
     if (this.failMetadataPut && key.endsWith("/metadata.json")) {
       throw new Error("metadata put failed");
     }
@@ -202,7 +215,7 @@ class MemoryR2Bucket {
 
   async list(options: { cursor?: string; prefix?: string } = {}): Promise<{
     cursor?: string;
-    objects: { key: string; uploaded: Date }[];
+    objects: { key: string; uploaded: Date; etag: string }[];
     truncated: boolean;
   }> {
     this.listRequestCount += 1;
@@ -223,7 +236,11 @@ class MemoryR2Bucket {
 
         return left.localeCompare(right);
       })
-      .map((key) => ({ key, uploaded: this.objects.get(key)?.uploaded ?? new Date(0) }));
+      .map((key) => ({
+        key,
+        uploaded: this.objects.get(key)?.uploaded ?? new Date(0),
+        etag: this.objects.get(key)?.etag ?? "",
+      }));
 
     const page = objects.slice(offset, offset + this.listPageSize);
     const nextOffset = offset + page.length;
@@ -472,15 +489,15 @@ describe("worker", () => {
     const env = createEnv();
 
     const knownAgents = [
-      ["amp", "amp"],
-      ["claude-code", "claude"],
-      ["codex", "codex"],
-      ["opencode", "opencode"],
+      ["amp", "amp", "Amp"],
+      ["claude-code", "claudecode", "Claude Code"],
+      ["codex", "codex", "Codex"],
+      ["opencode", "opencode", "OpenCode"],
     ] as const;
 
     const customArtifact = await publishFixture(env, { attributes: { agent: "custom <agent>" } });
 
-    for (const [agent, brand] of knownAgents) {
+    for (const [agent, icon, label] of knownAgents) {
       const artifact = await publishFixture(env, { attributes: { agent } });
       const liveHtml = await (await worker.fetch(new Request(artifact.url), env as never)).text();
 
@@ -489,9 +506,8 @@ describe("worker", () => {
       ).text();
 
       for (const html of [liveHtml, pinnedHtml]) {
-        expect(html).toContain(`class="pb-agent pb-agent-${brand}"`);
-        expect(html).toContain(`aria-label="Published by ${agent}"`);
-        expect(html).not.toContain(`class="pb-agent-name">${agent}`);
+        expect(html).toContain(`class="pb-agent" title="Published by ${label}"`);
+        expect(html).toContain(`src="/icons/${icon}.svg" alt="${label}"`);
       }
     }
 
@@ -562,6 +578,7 @@ describe("worker", () => {
       version: 2,
       updatedAt: payload.updatedAt,
       size: 31,
+      watchLeaseUntil: null,
     });
   });
 
@@ -807,6 +824,134 @@ describe("worker", () => {
         )
       ).status,
     ).toBe(401);
+  });
+
+  test("lets only dashboard owners restore a version from the viewer", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    const token = viewerToken(published.url);
+    expect(
+      (
+        await updateFixtureResponse(env, published.id, {
+          contents: "<!doctype html><h1>second</h1>",
+          filename: "second.html",
+        })
+      ).status,
+    ).toBe(200);
+
+    const publicOrigin = "https://page-bin.com";
+    const ownerOrigin = "http://localhost";
+
+    for (const suffix of ["", "/v/1"]) {
+      const path = `/p/${published.id}/${token}${suffix}`;
+      const publicViewer = await worker.fetch(new Request(publicOrigin + path), env as never);
+      const ownerViewer = await worker.fetch(new Request(ownerOrigin + path), env as never);
+
+      expect(publicViewer.status).toBe(200);
+      expect(ownerViewer.status).toBe(200);
+      expect(await publicViewer.text()).not.toContain('<button class="pb-restore"');
+      expect(await ownerViewer.text()).toContain('aria-label="Restore v1 as Latest"');
+    }
+
+    const restore = (origin: string, capability: string, mutationHeader: boolean) =>
+      worker.fetch(
+        new Request(`${origin}/api/artifacts/${published.id}/rollback/${capability}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(mutationHeader ? { "X-PageBin-Dashboard": "1" } : {}),
+          },
+          body: JSON.stringify({ version: 1 }),
+        }),
+        env as never,
+      );
+
+    expect((await restore(publicOrigin, token, true)).status).toBe(401);
+    expect((await restore(ownerOrigin, "wrong-token", true)).status).toBe(404);
+    expect((await restore(ownerOrigin, token, false)).status).toBe(403);
+    expect((await readMetadataFixture(env, published.id)).currentVersion).toBe(2);
+
+    const restored = await restore(ownerOrigin, token, true);
+
+    expect(restored.status).toBe(200);
+    expect(await restored.json()).toMatchObject({ version: 1, revision: 3 });
+  });
+
+  test("sets and clears the live watch indicator without changing the revision or update time", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    const initial = await readMetadataFixture(env, published.id);
+    const leasePath = `/api/artifacts/${published.id}/watch-lease`;
+    const versionPath = `https://page-bin.com/api/artifacts/${published.id}/version/${viewerToken(published.url)}`;
+    const liveDot = '<span id="pagebin-live"';
+
+    const viewerHtml = async (suffix = "") =>
+      (await worker.fetch(new Request(published.url + suffix), env as never)).text();
+
+    expect(await viewerHtml()).not.toContain(liveDot);
+    expect(
+      (
+        await worker.fetch(
+          new Request(`https://page-bin.com${leasePath}`, { method: "POST" }),
+          env as never,
+        )
+      ).status,
+    ).toBe(421);
+    expect(
+      (
+        await worker.fetch(
+          new Request(`https://api.page-bin.com${leasePath}`, { method: "POST" }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    for (const ttlSeconds of [14, 301, 30.5, "90", null]) {
+      expect((await uploadRequest(env, leasePath, { ttlSeconds })).status).toBe(400);
+    }
+
+    const now = Date.now;
+    const start = now();
+    Date.now = () => start;
+
+    try {
+      env.ARTIFACTS.invalidateConditionalPuts = 2;
+
+      const lease = await uploadRequest(env, leasePath);
+      const watchLeaseUntil = new Date(start + 90_000).toISOString();
+
+      expect(lease.status).toBe(200);
+      expect(await lease.json()).toEqual({ id: published.id, watchLeaseUntil });
+      expect(
+        await (await worker.fetch(new Request(versionPath), env as never)).json(),
+      ).toMatchObject({
+        revision: initial.revision,
+        updatedAt: initial.updatedAt,
+        watchLeaseUntil,
+      });
+      expect(await viewerHtml()).toContain(liveDot);
+      expect(await viewerHtml("/v/1")).not.toContain(liveDot);
+
+      Date.now = () => start + 90_001;
+      expect(await viewerHtml()).not.toContain(liveDot);
+      expect((await uploadRequest(env, leasePath, { ttlSeconds: 15 })).status).toBe(200);
+      expect(await viewerHtml()).toContain(liveDot);
+
+      const cleared = await uploadRequest(env, leasePath, undefined, "DELETE");
+
+      expect(cleared.status).toBe(200);
+      expect(await cleared.json()).toEqual({ id: published.id, watchLeaseUntil: null });
+      expect(
+        await (await worker.fetch(new Request(versionPath), env as never)).json(),
+      ).toMatchObject({
+        revision: initial.revision,
+        updatedAt: initial.updatedAt,
+        watchLeaseUntil: null,
+      });
+      expect(await viewerHtml()).not.toContain(liveDot);
+    } finally {
+      Date.now = now;
+    }
   });
 
   test("treats a retried rollback to the current content as a no-op", async () => {
@@ -1532,7 +1677,7 @@ describe("worker", () => {
     expect(siteResponse.status).toBe(404);
     expect(siteResponse.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
     expect(siteResponse.headers.get("X-Robots-Tag")).toContain("noindex");
-    expect(await siteResponse.text()).toContain("PageBin · missing page");
+    expect(await siteResponse.text()).toContain("<title>Artifact not found · PageBin</title>");
     expect(apiResponse.status).toBe(404);
     expect(apiResponse.headers.get("Content-Type")).toBe("text/plain; charset=utf-8");
     expect(await apiResponse.text()).toBe("Not found.\n");
@@ -1693,6 +1838,7 @@ describe("worker", () => {
     }
 
     await env.ARTIFACTS.put("artifacts/corruptcorruptcorr/metadata.json", "not json");
+    await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY);
     env.ARTIFACTS.maxMetadataGets = 0;
     env.ARTIFACTS.metadataGetDelayMs = 5;
 
@@ -1715,6 +1861,441 @@ describe("worker", () => {
       expect(String(errors[0]?.[0])).toContain("corruptcorruptcorr");
     } finally {
       console.error = originalConsoleError;
+    }
+  });
+
+  test("keeps the warm dashboard index current with a single R2 GET per list", async () => {
+    const env = createEnv();
+    expect(await readDashboardEntries(env)).toEqual([]);
+    const originalGet = env.ARTIFACTS.get.bind(env.ARTIFACTS);
+    const gets: string[] = [];
+
+    env.ARTIFACTS.get = async (key, options) => {
+      gets.push(key);
+
+      return originalGet(key, options);
+    };
+
+    const warmEntries = async () => {
+      gets.length = 0;
+      const listCount = env.ARTIFACTS.listRequestCount;
+      const entries = await readDashboardEntries(env);
+
+      expect(gets).toEqual([DASHBOARD_INDEX_KEY]);
+      expect(env.ARTIFACTS.listRequestCount).toBe(listCount);
+
+      return entries;
+    };
+
+    const warmEntry = async () => {
+      const entries = await warmEntries();
+
+      expect(entries).toHaveLength(1);
+
+      return entries[0];
+    };
+
+    const published = await publishFixture(env, { attributes: { title: "Indexed" } });
+
+    expect(await warmEntry()).toMatchObject({
+      id: published.id,
+      attributes: { title: "Indexed" },
+      version: 1,
+      commentCount: 0,
+    });
+
+    const reviewPath = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+
+    const commentResponse = await reviewJsonRequest(
+      `${reviewPath}/comments`,
+      "POST",
+      { anchor: null, body: "Needs a source" },
+      env,
+    );
+
+    expect(commentResponse.status).toBe(201);
+    const { comment } = (await commentResponse.json()) as { comment: { id: string } };
+    expect(await warmEntry()).toMatchObject({ commentCount: 1, openCommentCount: 1 });
+
+    const reply = await reviewJsonRequest(
+      `${reviewPath}/comments/${comment.id}/replies`,
+      "POST",
+      { body: "Added the source" },
+      env,
+    );
+
+    expect(reply.status).toBe(201);
+    expect(await warmEntry()).toMatchObject({ commentCount: 1, openCommentCount: 1 });
+
+    const decision = await reviewJsonRequest(
+      `${reviewPath}/decisions/title`,
+      "PUT",
+      {
+        id: "title",
+        question: "What title?",
+        controls: [{ name: "title", type: "text", default: null }],
+        values: { title: "Indexed" },
+        interacted: true,
+        answeredVersion: 1,
+      },
+      env,
+    );
+
+    expect(decision.status).toBe(200);
+    expect(await warmEntry()).toMatchObject({ decisionCount: 1, answeredDecisionCount: 1 });
+
+    const leasePath = `/api/artifacts/${published.id}/watch-lease`;
+    const lease = await uploadRequest(env, leasePath, { ttlSeconds: 120 });
+    expect(lease.status).toBe(200);
+    const { watchLeaseUntil } = (await lease.json()) as { watchLeaseUntil: string };
+    expect(await warmEntry()).toMatchObject({ revision: 1, watchLeaseUntil });
+
+    const update = await updateFixtureResponse(env, published.id, {
+      contents: "<!doctype html><p>Updated</p>",
+      filename: "updated.html",
+    });
+
+    expect(update.status).toBe(200);
+    expect(await warmEntry()).toMatchObject({
+      version: 2,
+      revision: 2,
+      filename: "updated.html",
+      openCommentCount: 1,
+      answeredDecisionCount: 1,
+      watchLeaseUntil,
+    });
+    expect((await rollbackFixtureResponse(env, published.id, 1)).status).toBe(200);
+    const restored = await warmEntry();
+
+    expect(restored).toMatchObject({ version: 1, revision: 3 });
+    expect(restored?.versions.map((version) => version.current)).toEqual([true, false]);
+    expect((await uploadRequest(env, `/api/artifacts/${published.id}/reissue`)).status).toBe(200);
+    expect(await warmEntry()).toMatchObject({ revision: 4, watchLeaseUntil });
+    expect((await uploadRequest(env, leasePath, undefined, "DELETE")).status).toBe(200);
+    expect(await warmEntry()).toMatchObject({ revision: 4, watchLeaseUntil: null });
+
+    const shared = await uploadRequest(
+      env,
+      `/api/artifacts/${published.id}`,
+      { reviewMode: "shared" },
+      "PATCH",
+    );
+
+    expect(shared.status).toBe(200);
+    expect(await warmEntry()).toMatchObject({
+      reviewMode: "shared",
+      openCommentCount: 1,
+      decisionCount: 0,
+      answeredDecisionCount: 0,
+    });
+    expect(
+      (await uploadRequest(env, `/api/artifacts/${published.id}`, undefined, "DELETE")).status,
+    ).toBe(200);
+    expect(await warmEntries()).toEqual([]);
+  });
+
+  test("does not cache stale entries when mutations land during a cold dashboard rebuild", async () => {
+    const env = createEnv();
+    const updated = await publishFixture(env, { title: "Before update" });
+    const removed = await publishFixture(env, { title: "To delete" });
+    await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY);
+
+    const pause = pauseMetadataGetAfterRead(env.ARTIFACTS);
+
+    const firstList = worker.fetch(
+      new Request("http://localhost/api/dashboard/artifacts"),
+      env as never,
+    );
+
+    await pause.started;
+
+    const rev2 = await updateFixtureResponse(env, updated.id, {
+      contents: "<!doctype html><p>Revision 2</p>",
+      filename: "updated.html",
+    });
+
+    expect(rev2.status).toBe(200);
+    expect(
+      (await uploadRequest(env, `/api/artifacts/${removed.id}`, undefined, "DELETE")).status,
+    ).toBe(200);
+    const added = await publishFixture(env, { title: "Added mid-rebuild" });
+    pause.release();
+
+    const firstPayload = (await (await firstList).json()) as {
+      artifacts: Array<{ id: string; revision: number }>;
+    };
+
+    expect(firstPayload.artifacts.find((entry) => entry.id === updated.id)?.revision).toBe(2);
+    expect(firstPayload.artifacts.some((entry) => entry.id === removed.id)).toBe(false);
+    expect(firstPayload.artifacts.some((entry) => entry.id === added.id)).toBe(true);
+
+    const warmPayload = await readDashboardEntries(env);
+    expect(warmPayload.find((entry) => entry.id === updated.id)?.revision).toBe(2);
+    expect(warmPayload.some((entry) => entry.id === removed.id)).toBe(false);
+    expect(warmPayload.some((entry) => entry.id === added.id)).toBe(true);
+  });
+
+  test("rejects stale metadata revision and review rev index updates", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { title: "Ordered" });
+    await readDashboardEntries(env);
+
+    expect(
+      (
+        await updateFixtureResponse(env, published.id, {
+          contents: "<!doctype html><p>v2</p>",
+          filename: "v2.html",
+        })
+      ).status,
+    ).toBe(200);
+
+    const current = (await readDashboardEntries(env)).find((entry) => entry.id === published.id)!;
+    expect(current.revision).toBe(2);
+
+    const staleMetadata: DashboardIndexEntry = {
+      ...current,
+      filename: "stale.html",
+      revision: 1,
+    };
+
+    await upsertDashboardIndexEntry(env.ARTIFACTS as never, staleMetadata);
+    expect(
+      (await readDashboardEntries(env)).find((entry) => entry.id === published.id),
+    ).toMatchObject({ revision: 2, filename: current.filename });
+
+    await updateDashboardIndexReviewCounts(
+      env.ARTIFACTS as never,
+      published.id,
+      { ...EMPTY_REVIEW_COUNTS, commentCount: 2, openCommentCount: 2 },
+      2,
+    );
+    await updateDashboardIndexReviewCounts(
+      env.ARTIFACTS as never,
+      published.id,
+      { ...EMPTY_REVIEW_COUNTS, commentCount: 1, openCommentCount: 1 },
+      1,
+    );
+    expect(
+      (await readDashboardEntries(env)).find((entry) => entry.id === published.id),
+    ).toMatchObject({ commentCount: 2, openCommentCount: 2 });
+
+    // A delayed update upsert must not resurrect an entry already removed by DELETE.
+    await removeDashboardIndexEntry(env.ARTIFACTS as never, published.id);
+    await upsertDashboardIndexEntry(
+      env.ARTIFACTS as never,
+      { ...current, revision: 3 },
+      { requireExisting: true },
+    );
+    expect((await readDashboardEntries(env)).some((entry) => entry.id === published.id)).toBe(
+      false,
+    );
+  });
+
+  test("watch lease refreshes do not conflict with in-flight staged bundle commits", async () => {
+    const env = createEnv();
+    const first = await beginBundle(env, { "index.html": "<!doctype html><p>v1</p>" });
+    const created = (await (await first.commit()).json()) as { id: string };
+
+    const second = await beginBundle(env, { "index.html": "<!doctype html><p>v2</p>" }, created.id);
+
+    const lease = await uploadRequest(env, `/api/artifacts/${created.id}/watch-lease`, {
+      ttlSeconds: 90,
+    });
+
+    expect(lease.status).toBe(200);
+
+    const committed = await second.commit();
+    expect(committed.status).toBe(200);
+    expect(await committed.json()).toMatchObject({ id: created.id, version: 2, revision: 2 });
+  });
+
+  test("gates viewer Restore on a valid Access JWT on non-dev hostnames", async () => {
+    const pair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"],
+    );
+
+    const publicJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
+    const teamDomain = "example.cloudflareaccess.com";
+    const audience = "pagebin-test-aud";
+
+    const encodePart = (value: Record<string, string | number | string[]>) =>
+      Buffer.from(JSON.stringify(value)).toString("base64url");
+
+    const signingInput = `${encodePart({ alg: "RS256", kid: "test-kid" })}.${encodePart({
+      aud: [audience],
+      iss: `https://${teamDomain}`,
+      exp: Math.floor(Date.now() / 1000) + 300,
+    })}`;
+
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      pair.privateKey,
+      new TextEncoder().encode(signingInput),
+    );
+
+    const jwt = `${signingInput}.${Buffer.from(new Uint8Array(signature)).toString("base64url")}`;
+
+    const env = createEnv({
+      PAGEBIN_PUBLIC_ORIGIN: "https://page-bin.com",
+      PAGEBIN_ACCESS_TEAM_DOMAIN: teamDomain,
+      PAGEBIN_ACCESS_AUD: audience,
+    });
+
+    const published = await publishFixture(env);
+    await updateFixtureResponse(env, published.id, {
+      contents: "<!doctype html><p>v2</p>",
+      filename: "v2.html",
+    });
+    const token = viewerToken(published.url);
+    const rollbackUrl = `https://page-bin.com/api/artifacts/${published.id}/rollback/${token}`;
+
+    const originalFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === `https://${teamDomain}/cdn-cgi/access/certs`) {
+        return new Response(
+          JSON.stringify({ keys: [{ ...publicJwk, kid: "test-kid", kty: "RSA" }] }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }) as typeof fetch;
+
+    try {
+      const publicViewer = await worker.fetch(new Request(published.url), env as never);
+      expect(await publicViewer.text()).not.toContain('class="pb-restore"');
+
+      const unauthRollback = await worker.fetch(
+        new Request(rollbackUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-PageBin-Dashboard": "1" },
+          body: JSON.stringify({ version: 1 }),
+        }),
+        env as never,
+      );
+
+      expect(unauthRollback.status).toBe(401);
+
+      const ownerViewer = await worker.fetch(
+        new Request(published.url, { headers: { "Cf-Access-Jwt-Assertion": jwt } }),
+        env as never,
+      );
+
+      expect(await ownerViewer.text()).toContain('class="pb-restore"');
+
+      const missingHeader = await worker.fetch(
+        new Request(rollbackUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Cf-Access-Jwt-Assertion": jwt },
+          body: JSON.stringify({ version: 1 }),
+        }),
+        env as never,
+      );
+
+      expect(missingHeader.status).toBe(403);
+
+      const ownerRollback = await worker.fetch(
+        new Request(rollbackUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Cf-Access-Jwt-Assertion": jwt,
+            "X-PageBin-Dashboard": "1",
+          },
+          body: JSON.stringify({ version: 1 }),
+        }),
+        env as never,
+      );
+
+      expect(ownerRollback.status).toBe(200);
+      expect(await ownerRollback.json()).toMatchObject({ version: 1, revision: 3 });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("returns 400 when publisher review routes target a non-document artifact", async () => {
+    const env = createEnv();
+    const session = await beginBundle(env, { "report.pdf": "%PDF-1.4" });
+    const committed = (await (await session.commit()).json()) as { id: string };
+
+    const reviewResponse = await worker.fetch(
+      new Request(`https://pagebin.test/api/artifacts/${committed.id}/review`, {
+        headers: { Authorization: "Bearer publish-secret" },
+      }),
+      env as never,
+    );
+
+    expect(reviewResponse.status).toBe(400);
+    expect(await reviewResponse.json()).toEqual({
+      error: "Review is only supported for HTML/Markdown documents.",
+    });
+  });
+
+  test("rebuilds the dashboard after an index write fails on a committed mutation", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    await readDashboardEntries(env);
+    env.ARTIFACTS.failDashboardIndexPut = true;
+
+    const comment = await withSuppressedConsoleError(() =>
+      reviewJsonRequest(
+        `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}/comments`,
+        "POST",
+        { anchor: null, body: "A committed comment" },
+        env,
+      ),
+    );
+
+    expect(comment.status).toBe(201);
+    expect(env.ARTIFACTS.objects.has(DASHBOARD_INDEX_KEY)).toBe(false);
+    env.ARTIFACTS.failDashboardIndexPut = false;
+    expect((await readDashboardEntries(env))[0]).toMatchObject({ openCommentCount: 1 });
+
+    env.ARTIFACTS.failDashboardIndexPut = true;
+
+    const reissue = await withSuppressedConsoleError(() =>
+      uploadRequest(env, `/api/artifacts/${published.id}/reissue`),
+    );
+
+    expect(reissue.status).toBe(200);
+    expect(env.ARTIFACTS.objects.has(DASHBOARD_INDEX_KEY)).toBe(false);
+    env.ARTIFACTS.failDashboardIndexPut = false;
+    expect((await readDashboardEntries(env))[0]).toMatchObject({
+      revision: 2,
+      openCommentCount: 1,
+    });
+  });
+
+  test("serves shared SVG icons on public, API, and admin origins", async () => {
+    const env = createEnv();
+
+    for (const host of ["page-bin.com", "api.page-bin.com", "admin.page-bin.com"]) {
+      for (const name of ["claudecode", "pagebin"]) {
+        const icon = await worker.fetch(
+          new Request(`https://${host}/icons/${name}.svg`),
+          env as never,
+        );
+
+        expect(icon.status).toBe(200);
+        expect(icon.headers.get("Content-Type")).toStartWith("image/svg+xml");
+        expect(await icon.text()).toContain("<svg");
+      }
+
+      const unknown = await worker.fetch(
+        new Request(`https://${host}/icons/unknown.svg`),
+        env as never,
+      );
+
+      expect(unknown.status).toBe(404);
     }
   });
 
@@ -2276,6 +2857,19 @@ function createEnv(overrides: Partial<TestEnv> = {}): TestEnv {
   };
 }
 
+async function readDashboardEntries(env: TestEnv): Promise<DashboardIndexEntry[]> {
+  const response = await worker.fetch(
+    new Request("http://localhost/api/dashboard/artifacts"),
+    env as never,
+  );
+
+  expect(response.status).toBe(200);
+
+  const payload = (await response.json()) as { artifacts: DashboardIndexEntry[] };
+
+  return payload.artifacts;
+}
+
 async function publishFixture(
   env: TestEnv,
   options: PublishFixtureOptions = {},
@@ -2528,6 +3122,117 @@ async function beginBundle(
 }
 
 describe("file and bundle artifacts", () => {
+  test("serves authorized dashboard media with range, HEAD, and download support", async () => {
+    const env = createEnv();
+    const session = await beginBundle(env, { "clip.mp4": "video bytes" });
+    expect((await session.commit()).status).toBe(201);
+    const path = `/api/dashboard/artifacts/${session.id}/media`;
+
+    const media = (suffix = "", init?: RequestInit) =>
+      worker.fetch(new Request(`http://localhost${path}${suffix}`, init), env as never);
+
+    const unauthorized = await worker.fetch(
+      new Request(`https://admin.page-bin.com${path}`),
+      env as never,
+    );
+
+    expect(unauthorized.status).toBe(401);
+
+    const inline = await media();
+    expect(inline.status).toBe(200);
+    expect(inline.headers.get("Content-Type")).toBe("video/mp4");
+    expect(inline.headers.get("Content-Disposition")).toStartWith("inline");
+    expect(await inline.text()).toBe("video bytes");
+
+    const head = await media("", { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Content-Length")).toBe("11");
+    expect(await head.text()).toBe("");
+
+    const partial = await media("", { headers: { Range: "bytes=0-4" } });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("Content-Range")).toBe("bytes 0-4/11");
+    expect(await partial.text()).toBe("video");
+
+    const download = await media("?download=1");
+    expect(download.status).toBe(200);
+    expect(download.headers.get("Content-Disposition")).toStartWith("attachment");
+    expect(await download.text()).toBe("video bytes");
+
+    const dashboard = await worker.fetch(new Request("http://localhost/"), env as never);
+    expect(dashboard.headers.get("Content-Security-Policy")).toContain("media-src 'self'");
+
+    expect(
+      (await uploadRequest(env, `/api/artifacts/${session.id}`, undefined, "DELETE")).status,
+    ).toBe(200);
+    expect((await media()).status).toBe(404);
+  });
+
+  test("disables media reviews and replaces media in place with one version", async () => {
+    const env = createEnv();
+    expect(await readDashboardEntries(env)).toEqual([]);
+
+    const reviewError = { error: "Review is not supported for media artifacts." };
+
+    // Default CLIs forward review: true; media uploads coerce it to false instead of failing.
+    const session = await beginBundle(env, { "clip.mp4": "first clip" }, undefined, true);
+    const published = await session.commit();
+    expect(published.status).toBe(201);
+
+    const data = (await published.json()) as {
+      id: string;
+      url: string;
+      rawUrl: string;
+      downloadUrl: string;
+    };
+
+    expect(data).toMatchObject({ review: false, version: 1, revision: 1 });
+    expect((await readDashboardEntries(env))[0]).toMatchObject({
+      id: data.id,
+      kind: "video",
+      review: false,
+      version: 1,
+    });
+
+    const enableReview = await uploadRequest(
+      env,
+      `/api/artifacts/${data.id}`,
+      { review: true },
+      "PATCH",
+    );
+
+    expect(enableReview.status).toBe(400);
+    expect(await enableReview.json()).toEqual(reviewError);
+
+    const replacement = await beginBundle(env, { "clip.mp4": "second clip" }, data.id);
+    const updated = await replacement.commit();
+    expect(updated.status).toBe(200);
+    expect(await updated.json()).toMatchObject({ review: false, version: 1, revision: 2 });
+    const metadata = await readMetadataFixture(env, data.id);
+    expect(metadata.currentVersion).toBe(1);
+    expect(metadata.versions).toHaveLength(1);
+    const [indexed] = await readDashboardEntries(env);
+
+    expect(indexed).toMatchObject({ id: data.id, revision: 2 });
+    expect(indexed?.versions).toHaveLength(1);
+    expect(indexed?.versions[0]).toMatchObject({ version: 1, current: true });
+    expect(await (await worker.fetch(new Request(data.rawUrl), env as never)).text()).toBe(
+      "second clip",
+    );
+
+    for (const url of [data.url, `${data.url}/v/1`]) {
+      const viewer = await worker.fetch(new Request(url), env as never);
+      const html = await viewer.text();
+      expect(viewer.status).toBe(200);
+      expect(html).toContain("background:#000000");
+      expect(html).toContain("<video controls playsinline");
+      expect(html).not.toContain("pagebin-bar");
+      expect(html).toContain('id="pagebin-copy"');
+      expect(html).toContain('aria-label="Download original"');
+      expect(html).toContain(new URL(data.downloadUrl).pathname);
+    }
+  });
+
   test("publishes staged bundles with review off", async () => {
     const env = createEnv();
 
@@ -4404,6 +5109,7 @@ describe("review modes", () => {
     const env = createEnv();
     const shared = await publishFixture(env, { reviewMode: "shared" });
     const owner = await publishFixture(env, { review: false });
+    await readDashboardEntries(env);
     let reviewReads = 0;
     const originalGet = env.ARTIFACTS.get.bind(env.ARTIFACTS);
 
@@ -4435,6 +5141,7 @@ describe("review modes", () => {
     expect(items.find((item) => item.id === shared.id)).toMatchObject({
       review: true,
       reviewMode: "shared",
+      openCommentCount: 1,
     });
     expect(items.find((item) => item.id === owner.id)).toMatchObject({
       review: false,

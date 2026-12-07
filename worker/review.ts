@@ -18,6 +18,11 @@ import {
   reviewRecordForResponse,
   reviewReplyForResponse,
 } from "../shared/review";
+import {
+  DASHBOARD_INDEX_KEY,
+  summarizeReviewRecord,
+  updateDashboardIndexReviewCounts,
+} from "./dashboard-index";
 
 export interface ReviewStorageEnv {
   ARTIFACTS: R2Bucket;
@@ -809,6 +814,21 @@ async function mutateReview<T>(
         throw new ReviewRequestError("Artifact not found.", 404);
       }
 
+      try {
+        await updateDashboardIndexReviewCounts(
+          env.ARTIFACTS,
+          artifact.id,
+          summarizeReviewRecord(mutation.review, artifact.mode),
+          mutation.review.rev ?? 0,
+        );
+      } catch (error) {
+        console.error(`Failed to update dashboard review counts for ${artifact.id}.`, error);
+
+        await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY).catch((deleteError) => {
+          console.error("Failed to invalidate the dashboard index.", deleteError);
+        });
+      }
+
       return { value: mutation.value, rev: mutation.review.rev ?? 0 };
     }
   }
@@ -833,7 +853,16 @@ async function readStoredReview(env: ReviewStorageEnv, id: string): Promise<Stor
     };
   }
 
-  throw new Error(`Stored review for ${id} does not match schema version 1.`);
+  throw new SyntaxError(`Stored review for ${id} does not match schema version 1.`);
+}
+
+export async function readReviewRecordForIndex(
+  env: ReviewStorageEnv,
+  id: string,
+): Promise<{ record: ReviewRecord; etag: string } | null> {
+  const stored = await readStoredReview(env, id);
+
+  return stored.etag === null ? null : { record: stored.review, etag: stored.etag };
 }
 
 function emptyReview(): ReviewRecord {

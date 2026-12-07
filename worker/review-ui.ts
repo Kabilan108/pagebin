@@ -19,31 +19,36 @@ export interface ReviewViewerConfig {
   mode: ReviewMode;
 }
 
-const COMMENT_ICON = `<svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H8l-4 3v-6.3A8 8 0 1 1 21 12z"/></svg>`;
+const COMMENT_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>`;
 
 const COPY_ICON = `<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>`;
 
-const PLUS_ICON = `<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>`;
+const PLUS_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`;
 
-const GENERAL_ICON = `<svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H8l-4 3v-6.3A8 8 0 1 1 21 12z"/><path d="M12 8.5v7M8.5 12h7"/></svg>`;
+const RESOLVED_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>`;
 
-const EDIT_ICON = `<svg viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16z"/><path d="M12 8l4 4"/></svg>`;
+const REOPEN_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>`;
 
-const DELETE_ICON = `<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>`;
+const REPLY_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 10 5 5-5 5M4 4v7a4 4 0 0 0 4 4h12"/></svg>`;
+
+const EDIT_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>`;
+
+const DELETE_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M10 11v6M14 11v6"/></svg>`;
 
 export const REVIEW_CSS = `
-:root{--pb-amber:#b7791f;--pb-danger:#b4533c;--pb-unanswered:#a34a4c;--pb-shadow:0 12px 32px rgba(40,28,10,.18),0 1px 2px rgba(40,28,10,.08);--pb-a0:#b4533c;--pb-a1:#2f6f8f;--pb-a2:#7a5c99;--pb-a3:#4f7a3a;--pb-a4:#a8681a;--pb-a5:#8c3d5f;--pb-a6:#3d6b63;--pb-a7:#6b5a45}
-@media(prefers-color-scheme:dark){:root{--pb-amber:#d9a441;--pb-danger:#e07a63;--pb-unanswered:#e0918b;--pb-shadow:0 12px 32px rgba(0,0,0,.5),0 1px 2px rgba(0,0,0,.4);--pb-a0:#e08a70;--pb-a1:#6fb0cf;--pb-a2:#b39ad1;--pb-a3:#93c278;--pb-a4:#e0a04f;--pb-a5:#d07ca0;--pb-a6:#7fbfb2;--pb-a7:#b9a284}}
+:root{color-scheme:dark;--pb-bg:#000;--pb-panel:#09090b;--pb-card:#111116;--pb-elevated:#16161d;--pb-hover:#1b1b24;--pb-chip:var(--pb-elevated);--pb-line:#1d1d24;--pb-line-strong:#2c2c38;--pb-text:#fafafa;--pb-muted:#a1a1aa;--pb-faint:#6b6b76;--pb-accent:#60a5fa;--pb-accent-soft:rgba(96,165,250,.14);--pb-green:#22c55e;--pb-amber:#f59e0b;--pb-danger:#f87171;--pb-danger-soft:rgba(248,113,113,.12);--pb-shadow:0 12px 32px rgba(0,0,0,.65);--pb-mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--pb-a0:#c9afdc;--pb-a1:#a4bfdf;--pb-a2:#a0cabb;--pb-a3:#d2b19f;--pb-a4:#d1bc92;--pb-a5:#cba2ad;--pb-a6:#9abfcc;--pb-a7:#b5bdd8}
 html,body{height:100%;height:100dvh;overflow:hidden;overscroll-behavior:none;background:var(--pb-panel)}
+.pagebin-bar{background:var(--pb-bg)}
 .pb-review :focus-visible,.pagebin-bar :focus-visible{outline:2px solid var(--pb-accent);outline-offset:2px}
 .pb-review[hidden],.pb-review [hidden],.pagebin-bar [hidden]{display:none!important}
 .pb-stage{display:flex;height:100%;position:relative}
 .pb-stage iframe{flex:1;min-width:0}
-.pb-comments{border:none;background:none;color:var(--pb-muted);cursor:pointer;padding:4px 7px;border-radius:6px;display:flex;align-items:center;gap:5px;flex-shrink:0;font:inherit;font-size:11.5px}
-.pb-comments:hover,.pb-comments[aria-pressed="true"]{color:var(--pb-accent);background:var(--pb-panel)}
+.pb-comments{border:none;background:none;color:var(--pb-muted);cursor:pointer;height:26px;padding:0 7px;border-radius:5px;display:flex;align-items:center;gap:5px;flex-shrink:0;font:inherit;font-size:11.5px}
+.pb-comments:hover,.pb-comments[aria-pressed="true"]{color:var(--pb-text);background:var(--pb-hover)}
+.pb-comments.has-open{color:var(--pb-accent)}
+.pb-comments.has-open:hover,.pb-comments.has-open[aria-pressed="true"]{background:var(--pb-accent-soft)}
 .pb-comments svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.pb-comments .n{min-width:1ch;font-variant-numeric:tabular-nums;font-weight:600;color:var(--pb-text)}
-.pb-comments[aria-pressed="true"] .n{color:var(--pb-accent)}
+.pb-comments .n{min-width:1ch;font:600 11.5px var(--pb-mono);font-variant-numeric:tabular-nums}
 .pb-comments .n.bump,.pb-fab .n.bump{animation:pbbump .35s ease-out}
 @keyframes pbbump{30%{transform:translateY(-3px) scale(1.15)}}
 .pb-affordance{position:fixed;z-index:15;transform:translate(-50%,calc(-100% - 10px));display:inline-flex;align-items:center;gap:6px;padding:6px 11px 6px 9px;border:none;border-radius:999px;background:var(--pb-text);color:var(--pb-panel);font:500 12px/1 ui-sans-serif,system-ui,sans-serif;cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.22);animation:pbrise .16s ease-out}
@@ -60,16 +65,16 @@ html,body{height:100%;height:100dvh;overflow:hidden;overscroll-behavior:none;bac
 .pb-composer textarea,.pb-card textarea{margin:14px 14px 0;padding:0;border:none;border-radius:0;background:none;color:var(--pb-text);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;resize:none;min-height:2.9em;max-height:40vh;field-sizing:content}
 .pb-composer textarea::placeholder{color:var(--pb-faint)}
 .pb-composer textarea:focus,.pb-card textarea:focus{outline:none}
-.pb-composer-foot,.pb-card-editfoot{display:flex;align-items:center;gap:8px;padding:10px 14px 12px}
-.pb-hint{flex:1;color:var(--pb-faint);font-size:11px;white-space:nowrap}
+.pb-composer-foot,.pb-card-editfoot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 14px 12px}
+.pb-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--pb-faint);font-size:11px;white-space:nowrap}
 .pb-hint kbd{font:inherit;color:var(--pb-muted)}
-.pb-btn{font:500 12px/1 ui-sans-serif,system-ui,sans-serif;padding:7px 12px;border-radius:6px;border:1px solid var(--pb-line);background:var(--pb-panel);color:var(--pb-text);cursor:pointer}
-.pb-btn:hover{border-color:var(--pb-accent);color:var(--pb-accent)}
-.pb-btn.primary{background:var(--pb-accent);border-color:var(--pb-accent);color:var(--pb-panel)}
-.pb-btn.primary:hover{filter:brightness(1.08);color:var(--pb-panel)}
-.pb-btn.primary:disabled{opacity:.5;cursor:default;filter:none}
-.pb-btn.quiet{border-color:transparent;color:var(--pb-muted)}
-.pb-btn.quiet:hover{background:var(--pb-chip);color:var(--pb-text)}
+.pb-btn{font:500 12px/1 ui-sans-serif,system-ui,sans-serif;padding:7px 10px;border-radius:5px;border:1px solid var(--pb-line-strong);background:var(--pb-elevated);color:var(--pb-muted);cursor:pointer}
+.pb-btn:hover:not(:disabled){border-color:var(--pb-faint);color:var(--pb-text)}
+.pb-btn.primary{background:var(--pb-text);border-color:var(--pb-text);color:var(--pb-bg)}
+.pb-btn.primary:hover:not(:disabled){background:#e4e4e7;border-color:#e4e4e7;color:var(--pb-bg)}
+.pb-btn:disabled{opacity:.5;cursor:default}
+.pb-btn.quiet{border-color:transparent;background:transparent}
+.pb-btn.quiet:hover:not(:disabled){background:var(--pb-hover)}
 .pb-panel{width:var(--pb-panel-w,340px);flex-shrink:0;display:flex;flex-direction:column;background:var(--pb-panel);border-left:1px solid var(--pb-line);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;color:var(--pb-text);min-height:0;position:relative}
 .pb-resize{position:absolute;z-index:3;left:-5px;top:0;bottom:0;width:9px;cursor:col-resize;touch-action:none}
 .pb-resize::after{content:'';position:absolute;left:3px;top:0;bottom:0;width:3px;background:transparent;transition:background .15s .1s}
@@ -77,29 +82,32 @@ html,body{height:100%;height:100dvh;overflow:hidden;overscroll-behavior:none;bac
 .pb-review .pb-resize:focus-visible{outline:none}
 .pb-resizing{cursor:col-resize;user-select:none}
 .pb-resizing iframe{pointer-events:none}
-.pb-panel-head{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 16px;border-bottom:1px solid var(--pb-line);flex-shrink:0}
-.pb-panel-head h2{flex:1;min-width:0;margin:0;font-size:11px;font-weight:600;letter-spacing:0;text-transform:uppercase;color:var(--pb-muted);display:flex;flex-wrap:nowrap;white-space:nowrap;align-items:center;gap:2px}
-#pb-panel-count{display:contents}
-.pb-panel-head h2 .ttl{padding-right:4px}
-.pb-panel-head h2 .sep{color:var(--pb-faint);padding:0 1px}
-.pb-jump{appearance:none;border:0;background:none;font:inherit;letter-spacing:inherit;text-transform:inherit;color:var(--pb-text);padding:2px 4px;margin:0;border-radius:4px;cursor:pointer}
-.pb-jump:hover{color:var(--pb-accent);background:var(--pb-chip)}
+.pb-panel-head{display:flex;align-items:center;gap:8px;padding:10px 10px 10px 14px;border-bottom:1px solid var(--pb-line);flex-shrink:0}
+.pb-panel-head h2{flex:1;min-width:0;margin:0;font-size:13px;font-weight:600}
+.pb-new-comment{height:25px;padding:0 8px;display:inline-flex;align-items:center;gap:4px;background:var(--pb-card)}
+.pb-new-comment:hover:not(:disabled){border-color:var(--pb-accent)}
+.pb-new-comment svg{width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round}
 .pb-panel-head .pb-copy{padding:4px}
+.pb-panel-head .pb-copy:hover{background:var(--pb-hover);color:var(--pb-text)}
 .pb-panel-head .pb-copy svg{width:14px;height:14px}
-.pb-list{flex:1;overflow-y:auto;min-height:0;padding:8px 10px;display:flex;flex-direction:column;gap:6px}
+.pb-tabs{display:flex;align-items:center;gap:3px;padding:8px 10px;background:var(--pb-bg);border-bottom:1px solid var(--pb-line);flex-shrink:0}
+.pb-tab{flex:1 0 auto;display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:27px;padding:0 7px;border:0;border-radius:5px;background:none;color:var(--pb-muted);font:inherit;font-size:11.5px;cursor:pointer;white-space:nowrap}
+.pb-tab:hover{background:var(--pb-hover);color:var(--pb-text)}
+.pb-tab[aria-selected="true"]{background:var(--pb-elevated);color:var(--pb-text);font-weight:500}
+.pb-tab .n{font:10.5px var(--pb-mono);font-variant-numeric:tabular-nums;color:var(--pb-muted)}
+.pb-tab[aria-selected="true"] .n{color:var(--pb-accent)}
+.pb-tab-panel{flex:1;display:flex;min-height:0}
+.pb-list{flex:1;overflow-y:auto;min-height:0;padding:10px 12px 16px;display:flex;flex-direction:column;gap:8px}
 .pb-empty{margin:auto;padding:24px 20px;text-align:center;color:var(--pb-muted);font-size:12.5px;line-height:1.5;max-width:26ch}
 .pb-empty strong{display:block;color:var(--pb-text);font-weight:600;margin-bottom:6px}
 .pb-empty kbd{font:inherit;padding:1px 5px;border:1px solid var(--pb-line);border-bottom-width:2px;border-radius:4px;color:var(--pb-text)}
 .pb-error{margin:4px 2px 6px;padding:8px 10px;border-radius:6px;font-size:12px;color:var(--pb-danger);background:color-mix(in srgb,var(--pb-danger) 10%,transparent)}
-.pb-card{border:1px solid var(--pb-line);border-radius:9px;background:var(--pb-panel);padding:10px 12px 8px;display:flex;flex-direction:column;gap:7px;transition:border-color .2s,box-shadow .2s;position:relative}
-.pb-card:hover{border-color:var(--pb-faint)}
+.pb-card{border:1px solid var(--pb-line);border-radius:8px;background:var(--pb-card);padding:10px 12px 8px;display:flex;flex-direction:column;gap:8px;transition:border-color .12s;position:relative}
+.pb-card:hover{border-color:var(--pb-line-strong)}
 .pb-card.flash,.pb-drow.flash{animation:pbCardEmph 1.1s ease-out}
 @keyframes pbCardEmph{0%,30%{border-color:var(--pb-accent)}}
-.pb-sect{margin:6px 4px 2px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--pb-muted);display:flex;align-items:baseline;gap:6px}
-.pb-sect b{font-weight:500;color:var(--pb-faint);text-transform:none;letter-spacing:0}
-.pb-sect+.pb-empty{margin:4px 0 10px;padding:12px 10px 16px;max-width:none}
-.pb-drow{border:1px solid var(--pb-line);border-radius:9px;background:var(--pb-panel);padding:10px 12px 8px;display:flex;flex-direction:column;gap:6px;transition:border-color .2s}
-.pb-drow:hover{border-color:var(--pb-faint)}
+.pb-drow{border:1px solid var(--pb-line);border-radius:8px;background:var(--pb-card);padding:10px 12px 8px;display:flex;flex-direction:column;gap:6px;transition:border-color .12s}
+.pb-drow:hover{border-color:var(--pb-line-strong)}
 .pb-drow .q{appearance:none;width:100%;margin:0;padding:0;border:0;background:none;text-align:left;font:500 13px/1.4 ui-sans-serif,system-ui,sans-serif;color:var(--pb-text);cursor:pointer}
 .pb-drow .q:hover{color:var(--pb-accent)}
 .pb-drow .q:disabled{cursor:default;color:var(--pb-muted)}
@@ -117,7 +125,7 @@ html,body{height:100%;height:100dvh;overflow:hidden;overscroll-behavior:none;bac
 .pb-chip.kept{--c:var(--pb-green)}
 .pb-chip.changed{--c:var(--pb-accent)}
 .pb-chip.stale{--c:var(--pb-amber)}
-.pb-chip.untouched{--c:var(--pb-unanswered)}
+.pb-chip.untouched{--c:var(--pb-amber)}
 .pb-drow.orphaned{border-style:dashed;border-color:color-mix(in srgb,var(--pb-amber) 55%,var(--pb-line))}
 .pb-ib.text{font-size:11px;padding:4px 7px}
 .pb-drow .state.saving,.pb-card .state.saving{color:var(--pb-amber);font-size:11px}
@@ -125,17 +133,18 @@ button.pb-quote{appearance:none;width:100%;margin:0;padding:2px 0 2px 10px;borde
 button.pb-quote:hover{color:var(--pb-text)}
 button.pb-quote:disabled{cursor:default;color:var(--pb-muted)}
 .pb-review button.pb-quote:focus-visible{outline-offset:3px;border-radius:3px}
-.pb-card .body{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.45}
-.pb-card .meta{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--pb-faint);min-height:22px}
+.pb-card .body{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13.5px;line-height:1.55}
+.pb-card .meta{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:11px;color:var(--pb-muted);min-height:26px}
+.pb-open-label{display:inline-flex;align-items:center;gap:5px}
+.pb-open-label::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--pb-accent)}
 .pb-card .state{display:inline-flex;align-items:center;gap:4px}
 .pb-card .state.saved{color:var(--pb-green)}
 .pb-card .state svg{width:11px;height:11px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-.pb-card .actions{display:flex;gap:2px;opacity:.55;transition:opacity .15s}
-.pb-card:hover .actions,.pb-card:focus-within .actions{opacity:1}
-.pb-ib{border:none;background:none;color:var(--pb-muted);cursor:pointer;padding:4px;border-radius:5px;display:inline-flex;align-items:center;gap:3px;font:inherit;font-size:11px}
-.pb-ib svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.pb-ib:hover{color:var(--pb-accent);background:var(--pb-chip)}
-.pb-ib.danger:hover{color:var(--pb-danger)}
+.pb-card .actions{display:flex;gap:2px}
+.pb-ib{border:none;background:none;color:var(--pb-muted);cursor:pointer;min-width:26px;min-height:26px;padding:4px;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;gap:3px;font:inherit;font-size:11px}
+.pb-ib svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.pb-ib:hover{color:var(--pb-text);background:var(--pb-hover)}
+.pb-ib.danger:hover{color:var(--pb-danger);background:var(--pb-danger-soft)}
 .pb-ib:disabled{opacity:.35;cursor:default;background:none;color:var(--pb-muted)}
 .pb-card.detached{border-style:dashed;border-color:color-mix(in srgb,var(--pb-amber) 55%,var(--pb-line))}
 .pb-card.detached .pb-quote{border-left-color:var(--pb-amber);border-left-style:dashed}
@@ -143,7 +152,7 @@ button.pb-quote:disabled{cursor:default;color:var(--pb-muted)}
 .pb-tag svg{flex-shrink:0;width:12px;height:12px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .pb-card.failed{border-color:color-mix(in srgb,var(--pb-danger) 45%,var(--pb-line))}
 .pb-card.failed .pb-tag{--c:var(--pb-danger)}
-.pb-card.addressed{background:color-mix(in srgb,var(--pb-green) 7%,var(--pb-panel))}
+.pb-card.addressed{background:#0c0d10}
 .pb-card.addressed .pb-quote{border-left-color:var(--pb-green);border-left-style:dotted}
 .pb-card.addressed .body{color:var(--pb-muted)}
 .pb-card.addressed .pb-tag{--c:var(--pb-green)}
@@ -158,12 +167,15 @@ button.pb-quote:disabled{cursor:default;color:var(--pb-muted)}
 .pb-panel-foot{border-top:1px solid var(--pb-line);padding:10px 12px;display:flex;align-items:center;gap:8px;flex-shrink:0}
 .pb-panel-foot .pb-btn.primary{display:inline-flex;align-items:center;gap:6px}
 .pb-panel-foot .pb-btn.primary svg{width:13px;height:13px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.pb-panel-foot .note{flex:1;min-width:0;font-size:11px;color:var(--pb-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pb-panel-foot .note{flex:1;min-width:0;font-size:11.5px;color:var(--pb-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pb-sync{font-size:11px;color:var(--pb-muted);text-align:right;white-space:nowrap;flex-shrink:0}
+.pb-sync.live::before{content:'';display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--pb-faint);margin-right:5px;vertical-align:2px}
+.pb-sync.offline{color:var(--pb-amber)}
 .pb-panel-foot .pb-btn{white-space:nowrap;flex-shrink:0}
-.pb-preview{flex:1;min-height:0;display:flex;flex-direction:column}
-.pb-preview pre{flex:1;margin:0;padding:12px 14px;overflow:auto;background:var(--pb-chip);color:var(--pb-text);font:12px/1.55 ui-monospace,"SF Mono",Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-.pb-toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:40;white-space:nowrap;max-width:calc(100vw - 24px);box-sizing:border-box;background:var(--pb-text);color:var(--pb-panel);font:12.5px/1 ui-sans-serif,system-ui,sans-serif;padding:10px 14px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.25);display:flex;align-items:center;gap:12px;animation:pbrise .2s ease-out;overflow:hidden;text-overflow:ellipsis}
-.pb-toast button{font:inherit;font-weight:600;background:none;border:none;color:var(--pb-accent);cursor:pointer;padding:0;filter:brightness(1.4)}
+.pb-preview{flex:1;min-height:0;overflow:auto;padding:12px}
+.pb-preview pre{margin:0;padding:12px;border:1px solid var(--pb-line);border-radius:7px;background:var(--pb-bg);color:var(--pb-muted);font:12px/1.55 var(--pb-mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.pb-toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:40;white-space:nowrap;max-width:calc(100vw - 24px);box-sizing:border-box;background:var(--pb-elevated);color:var(--pb-text);font:12.5px/1 ui-sans-serif,system-ui,sans-serif;padding:10px 14px;border:1px solid var(--pb-line-strong);border-radius:999px;box-shadow:var(--pb-shadow);display:flex;align-items:center;gap:12px;animation:pbrise .2s ease-out;overflow:hidden;text-overflow:ellipsis}
+.pb-toast button{font:inherit;font-weight:600;background:none;border:none;color:var(--pb-accent);cursor:pointer;padding:0}
 .pb-fab{display:none;position:fixed;z-index:14;right:calc(16px + env(safe-area-inset-right) + var(--pb-fab-right,0px));bottom:calc(16px + env(safe-area-inset-bottom) + var(--pb-fab-lift,0px));height:46px;min-width:46px;box-sizing:border-box;padding:0 16px 0 14px;align-items:center;justify-content:center;gap:7px;border:none;border-radius:23px;background:var(--pb-accent);color:var(--pb-panel);font:600 13.5px/1 ui-sans-serif,system-ui,sans-serif;cursor:pointer;box-shadow:0 8px 22px rgba(0,0,0,.24),0 1px 3px rgba(0,0,0,.18);-webkit-tap-highlight-color:transparent;animation:pbrise .18s ease-out}
 .pb-fab svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .pb-fab .n{font-variant-numeric:tabular-nums}
@@ -180,7 +192,8 @@ button.pb-quote:disabled{cursor:default;color:var(--pb-muted)}
   .pb-panel::before{content:'';display:block;width:36px;height:4px;border-radius:2px;background:var(--pb-line);margin:8px auto 0}
   .pb-panel-head{padding-top:6px}
   .pb-list{padding-bottom:12px}
-  .pb-composer{left:0;right:0;bottom:0;top:auto!important;width:auto;border-radius:14px 14px 0 0;border-bottom:none;animation:pbsheet .22s ease-out}
+  .pb-composer{left:0;right:0;bottom:0;top:auto!important;width:auto;border-radius:14px 14px 0 0;border-bottom:none;z-index:26;animation:pbsheet .22s ease-out}
+  .pb-tab{font-size:11px;gap:3px}
   .pb-composer textarea{min-height:4.35em}
   .pb-popover{left:0;right:0;bottom:0;top:auto!important;width:auto;max-height:62vh;border-radius:14px 14px 0 0;border-bottom:none;animation:pbsheet .22s ease-out}
   .pb-hint{display:none}
@@ -212,14 +225,14 @@ body:has(.pb-composer:not([hidden]),.pb-popover:not([hidden])) .pb-fab{display:n
 .pb-pill.reopened{--c:var(--pb-amber)}
 .pb-resnote{font-size:12px;color:var(--pb-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pb-form{display:flex;flex-direction:column;gap:6px}
-.pb-name,.pb-card .pb-form textarea,.pb-card .pb-form input,.pb-general textarea{box-sizing:border-box;width:100%;margin:0;font:13px/1.45 ui-sans-serif,system-ui,sans-serif;padding:6px 8px;border:1px solid var(--pb-line);border-radius:6px;background:var(--pb-panel);color:var(--pb-text)}
+.pb-form .pb-name,.pb-card .pb-form textarea,.pb-card .pb-form input,.pb-general textarea{box-sizing:border-box;width:100%;margin:0;font:13px/1.45 ui-sans-serif,system-ui,sans-serif;padding:6px 8px;border:1px solid var(--pb-line-strong);border-radius:6px;background:var(--pb-bg);color:var(--pb-text)}
 .pb-card .pb-form textarea,.pb-general textarea{resize:none;min-height:2.6em;max-height:30vh;field-sizing:content}
-.pb-name:focus,.pb-card .pb-form textarea:focus,.pb-card .pb-form input:focus,.pb-general textarea:focus{outline:none;border-color:var(--pb-accent)}
-.pb-name::placeholder,.pb-form textarea::placeholder,.pb-form input::placeholder{color:var(--pb-faint)}
+.pb-form .pb-name:focus,.pb-card .pb-form textarea:focus,.pb-card .pb-form input:focus,.pb-general textarea:focus{outline:none;border-color:var(--pb-accent)}
+.pb-form textarea::placeholder,.pb-form input::placeholder{color:var(--pb-muted)}
 .pb-composer .pb-name{margin:12px 14px 0;width:auto}
 .pb-form .ffoot{display:flex;align-items:center;justify-content:flex-end;gap:6px}
 .pb-form .ffoot .pb-btn{padding:5px 10px}
-.pb-general{padding:10px 12px;border-bottom:1px solid var(--pb-line);flex-shrink:0}
+.pb-general{margin:10px 12px 0;padding:10px 12px;background:var(--pb-card);border:1px solid var(--pb-line-strong);border-radius:8px;flex-shrink:0}
 .pb-general .pb-composer-foot{padding:0}
 .pb-ident{display:flex;align-items:center;gap:6px;padding:7px 12px;border-bottom:1px solid var(--pb-line);font-size:11.5px;color:var(--pb-muted);flex-shrink:0;min-height:20px}
 .pb-ident:empty{display:none}
@@ -228,15 +241,14 @@ body:has(.pb-composer:not([hidden]),.pb-popover:not([hidden])) .pb-fab{display:n
 .pb-ident .pb-identbtn .link{color:var(--pb-accent)}
 .pb-ident .pb-form{flex-direction:row;align-items:center;flex:1}
 .pb-ident .pb-name{padding:4px 7px;font-size:12px}
-.pb-filters{display:flex;gap:5px;flex-wrap:wrap;padding:8px 12px;border-bottom:1px solid var(--pb-line);flex-shrink:0}
-.pb-fchip{appearance:none;display:inline-flex;align-items:center;gap:5px;max-width:100%;border:1px solid var(--pb-line);border-radius:999px;padding:3px 9px 3px 7px;background:none;color:var(--pb-muted);font:500 11.5px/1.2 ui-sans-serif,system-ui,sans-serif;cursor:pointer}
-.pb-fchip:hover{color:var(--pb-text);border-color:var(--pb-faint)}
-.pb-fchip[aria-pressed="true"]{color:var(--pb-text);border-color:var(--pb-text);background:var(--pb-chip)}
+.pb-filters{display:flex;gap:4px;flex-wrap:wrap;padding:7px 12px;border-bottom:1px solid var(--pb-line);flex-shrink:0;max-height:72px;overflow-y:auto}
+.pb-fchip{appearance:none;display:inline-flex;align-items:center;gap:4px;max-width:100%;border:1px solid transparent;border-radius:999px;padding:2px 7px;background:none;color:var(--pb-muted);font:500 11px/1.2 ui-sans-serif,system-ui,sans-serif;cursor:pointer}
+.pb-fchip:hover{color:var(--pb-text);background:var(--pb-hover)}
+.pb-fchip[aria-pressed="true"]{color:var(--pb-text);border-color:var(--pb-line-strong);background:var(--pb-elevated)}
 .pb-fchip .pb-avatar{width:14px;height:14px;font-size:6.5px}
 .pb-fchip .lbl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pb-fchip .ct{font-variant-numeric:tabular-nums;color:var(--pb-faint)}
+.pb-fchip .ct{font:10px var(--pb-mono);font-variant-numeric:tabular-nums;color:var(--pb-muted)}
 .pb-popover .pb-sep{border:0;border-top:1px solid var(--pb-line);margin:0 14px}
-.pb-panel-foot .pb-btn.primary.wide{margin-left:auto}
 @media (prefers-reduced-motion:reduce){.pb-review,.pb-review *,.pagebin-bar *{animation:none!important}}
 `;
 
@@ -256,16 +268,33 @@ export function reviewStageHtml(frameHtml: string, config: ReviewViewerConfig): 
     `<input class="pb-name" id="${id}" type="text" maxlength="${REVIEW_LIMITS.authorName}" placeholder="Your name" aria-label="Your name" autocomplete="name" data-name hidden>`;
 
   const generalHead = shared
-    ? ""
-    : `<button class="pb-copy" id="pb-general-btn" type="button" title="Add general comment" aria-label="Add general comment">${GENERAL_ICON}</button>`;
+    ? `<button class="pb-btn pb-new-comment" id="pb-general-btn" type="button" title="Add a general comment" aria-label="Add a general comment">${PLUS_ICON}Comment</button>`
+    : "";
+
+  const tabs = [
+    ["all", "All"],
+    ["open", "Open"],
+    ["addressed", "Addressed"],
+    ...(!shared ? [["decisions", "Decisions"]] : []),
+  ]
+    .map(([id, label]) => {
+      const selected = id === "all";
+
+      return `<button class="pb-tab" id="pb-tab-${id}" type="button" role="tab" data-tab="${id}" aria-selected="${selected}" aria-controls="pb-tab-panel" tabindex="${selected ? "0" : "-1"}">${label} <span class="n">0</span></button>`;
+    })
+    .join("");
 
   const identity = shared
-    ? `<div class="pb-ident" id="pb-ident"></div><div class="pb-filters" id="pb-filters" role="group" aria-label="Filter comments by author" hidden></div>`
+    ? `<div class="pb-filters" id="pb-filters" role="group" aria-label="Filter by participant" hidden></div><div class="pb-ident" id="pb-ident"></div>`
+    : "";
+
+  const generalForm = shared
+    ? `<div class="pb-general pb-form" id="pb-general" hidden>${nameInput("pb-general-name")}<textarea id="pb-general-text" rows="2" maxlength="${limit}" placeholder="Add a general comment..." aria-label="General comment" data-required></textarea><div class="pb-composer-foot">${modHint}<button class="pb-btn quiet" id="pb-general-cancel" type="button" data-cancel>Cancel</button><button class="pb-btn primary" id="pb-general-save" type="button" data-submit disabled>Comment</button></div></div>`
     : "";
 
   const foot = shared
-    ? `<div class="pb-panel-foot"><span class="note" id="pb-foot-note" aria-live="polite"></span><button class="pb-btn primary wide" id="pb-general-btn" type="button">${PLUS_ICON}General comment</button></div>`
-    : `<div class="pb-panel-foot"><span class="note" id="pb-foot-note"></span><button class="pb-btn quiet" id="pb-preview-btn" type="button">Preview</button><button class="pb-btn primary" id="pb-copy-response" type="button">${COPY_ICON}Copy response</button></div>`;
+    ? `<div class="pb-panel-foot"><span class="note" id="pb-foot-note"></span><span class="pb-sync" id="pb-sync" role="status"></span></div>`
+    : `<div class="pb-panel-foot"><span class="note" id="pb-foot-note"></span><button class="pb-btn" id="pb-preview-btn" type="button">Preview</button><button class="pb-btn primary" id="pb-copy-response" type="button">${COPY_ICON}Copy response</button></div>`;
 
   return `<div class="pb-stage pb-review">
 ${frameHtml}
@@ -273,10 +302,11 @@ ${frameHtml}
 <button class="pb-fab" id="pb-fab" type="button" aria-controls="pb-panel" title="Comments">${COMMENT_ICON}<span class="n" id="pb-fab-count" aria-live="polite">0</span><span class="pb-sr">comments</span><span class="act">Comment</span></button>
 <aside class="pb-panel" id="pb-panel" hidden aria-label="${shared ? "Comments" : "Review"}">
 <div class="pb-resize" id="pb-resize" role="separator" aria-orientation="vertical" aria-label="Resize review panel" aria-controls="pb-panel" tabindex="0" title="Drag to resize · double-click to reset"></div>
-<div class="pb-panel-head"><h2><span class="ttl">${shared ? "Comments" : "Review"}</span><span id="pb-panel-count"><span class="sep" aria-hidden="true">·</span><button class="pb-jump" id="pb-jump-decisions" type="button" data-sect="decisions" title="Go to decisions"></button><span class="sep" aria-hidden="true">·</span><button class="pb-jump" id="pb-jump-comments" type="button" data-sect="comments" title="Go to comments"></button></span></h2>${generalHead}<button class="pb-copy" id="pb-preview-back" type="button" title="Back to list" aria-label="Back to list" hidden><svg viewBox="0 0 24 24"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button><button class="pb-copy" id="pb-panel-close" type="button" title="Close review" aria-label="Close review"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+<div class="pb-panel-head"><h2>${shared ? "Comments" : "Review"}</h2>${generalHead}<button class="pb-copy" id="pb-panel-close" type="button" title="Close review" aria-label="Close review"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+<div class="pb-tabs" id="pb-tabs" role="tablist" aria-label="Review filter">${tabs}</div>
 ${identity}
-<div class="pb-general pb-form" id="pb-general" hidden>${nameInput("pb-general-name")}<textarea id="pb-general-text" rows="2" maxlength="${limit}" placeholder="Add a general comment..." aria-label="General comment" data-required></textarea><div class="pb-composer-foot">${modHint}<button class="pb-btn quiet" id="pb-general-cancel" type="button" data-cancel>Cancel</button><button class="pb-btn primary" id="pb-general-save" type="button" data-submit disabled>Comment</button></div></div>
-<div class="pb-list" id="pb-list" role="list"></div>
+${generalForm}
+<div class="pb-tab-panel" id="pb-tab-panel" role="tabpanel" aria-labelledby="pb-tab-all" tabindex="0"><div class="pb-list" id="pb-list" role="list"></div></div>
 <div class="pb-preview" id="pb-preview" hidden><pre id="pb-preview-text" tabindex="0"></pre></div>
 ${foot}
 </aside>
@@ -287,8 +317,8 @@ ${nameInput("pb-composer-name")}
 <div class="pb-composer-foot">${modHint}<button class="pb-btn quiet" id="pb-composer-cancel" type="button" data-cancel>Cancel</button><button class="pb-btn primary" id="pb-composer-save" type="button" data-submit disabled>Comment</button></div>
 </div>
 <div class="pb-popover pb-review" id="pb-popover" hidden role="dialog" aria-label="Comment"></div>
-<template id="pb-tpl-decision"><article class="pb-drow" role="listitem" tabindex="-1"><button class="q" type="button" title="Jump to this decision"></button><div class="answer"></div><div class="dnote" hidden></div><div class="meta"><span class="pb-chip"></span><span class="state saving"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="keep" type="button" title="Confirm the recommended answer">Keep recommendation</button><button class="pb-ib" data-act="jump-decision" type="button" title="Jump to this decision">${arrow}</button></span></div></article></template>
-<template id="pb-tpl-card"><article class="pb-card" role="listitem" tabindex="-1"><div class="pb-by" hidden></div><div class="pb-tag" hidden></div><button class="pb-quote" type="button" title="Jump to this text"></button><div class="body"></div><div class="edit" hidden><textarea rows="2" maxlength="${limit}" aria-label="Edit comment"></textarea><div class="pb-card-editfoot">${modHint}<button class="pb-btn quiet" data-act="edit-cancel" type="button">Cancel</button><button class="pb-btn primary" data-act="edit-save" type="button">Save</button></div></div><div class="pb-resnote" hidden></div><div class="pb-replies" hidden></div><div class="meta"><span class="when"></span><span class="state"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="expand" type="button" hidden>Show</button><button class="pb-ib text" data-act="reply" type="button" title="Reply to this comment" hidden>Reply</button><button class="pb-ib text" data-act="reopen" type="button" title="${shared ? "Reopen this comment" : "Reopen this comment for the agent"}" hidden>Reopen</button><button class="pb-ib text" data-act="retry" type="button" title="Save this comment again" hidden>Retry</button><button class="pb-ib text danger" data-act="discard" type="button" title="Drop this unsaved comment" hidden>Discard</button><button class="pb-ib" data-act="jump" type="button" title="Jump to anchor">${arrow}</button><button class="pb-ib" data-act="edit" type="button" title="Edit">${EDIT_ICON}</button><button class="pb-ib danger" data-act="delete" type="button" title="Delete">${DELETE_ICON}</button></span></div><div class="pb-slot"></div></article></template>
+<template id="pb-tpl-decision"><article class="pb-drow" role="listitem" tabindex="-1"><button class="q" type="button" title="Jump to this decision"></button><div class="answer"></div><div class="dnote" hidden></div><div class="meta"><span class="pb-chip"></span><span class="state saving"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="keep" type="button" title="Confirm the recommended answer">Keep recommendation</button><button class="pb-ib" data-act="jump-decision" type="button" title="Jump to this decision" aria-label="Jump to this decision">${arrow}</button></span></div></article></template>
+<template id="pb-tpl-card"><article class="pb-card" role="listitem" tabindex="-1"><div class="pb-by" hidden></div><div class="pb-tag" hidden></div><button class="pb-quote" type="button" title="Jump to this text"></button><div class="body"></div><div class="edit" hidden><textarea rows="2" maxlength="${limit}" aria-label="Edit comment"></textarea><div class="pb-card-editfoot">${modHint}<button class="pb-btn quiet" data-act="edit-cancel" type="button">Cancel</button><button class="pb-btn primary" data-act="edit-save" type="button">Save</button></div></div><div class="pb-resnote" hidden></div><div class="pb-replies" hidden></div><div class="meta"><span class="pb-open-label">Open</span><span class="when"></span><span class="state"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="expand" type="button" hidden>Show</button><button class="pb-ib" data-act="reply" type="button" title="Reply to this comment" aria-label="Reply to this comment" hidden>${REPLY_ICON}</button><button class="pb-ib" data-act="reopen" type="button" title="Reopen comment" aria-label="Reopen comment" hidden>${REOPEN_ICON}</button><button class="pb-ib text" data-act="retry" type="button" title="Save this comment again" hidden>Retry</button><button class="pb-ib text danger" data-act="discard" type="button" title="Drop this unsaved comment" hidden>Discard</button><button class="pb-ib" data-act="jump" type="button" title="Jump to anchor" aria-label="Jump to anchor">${arrow}</button><button class="pb-ib" data-act="edit" type="button" title="Edit comment" aria-label="Edit comment">${EDIT_ICON}</button><button class="pb-ib danger" data-act="delete" type="button" title="Delete comment" aria-label="Delete comment">${DELETE_ICON}</button></span></div><div class="pb-slot"></div></article></template>
 <script type="application/json" id="pb-review-config">${reviewConfigJson(config)}</script>
 <script>${reviewViewerScript()}</script>`;
 }
@@ -543,6 +573,7 @@ export function reviewViewerScript(): string {
 ${helpers}
 const ICON_EDIT = ${JSON.stringify(EDIT_ICON)};
 const ICON_DELETE = ${JSON.stringify(DELETE_ICON)};
+const ICON_RESOLVED = ${JSON.stringify(RESOLVED_ICON)};
 ${VIEWER_SCRIPT}
 })();`;
 }
@@ -573,9 +604,13 @@ const VIEWER_SCRIPT = `
 
   const $ = (id) => document.getElementById(id);
   const frame = $("pagebin-frame");
+  const countButton = $("pb-count-btn");
   const affordance = $("pb-affordance");
   const fab = $("pb-fab");
   const panel = $("pb-panel");
+  const tabs = $("pb-tabs");
+  const tabButtons = [...tabs.querySelectorAll("[data-tab]")];
+  const tabPanel = $("pb-tab-panel");
   const list = $("pb-list");
   const composer = $("pb-composer");
   const composerName = $("pb-composer-name");
@@ -585,6 +620,7 @@ const VIEWER_SCRIPT = `
   const preview = $("pb-preview");
   const resizer = $("pb-resize");
   const general = $("pb-general");
+  const generalButton = $("pb-general-btn");
   const generalName = $("pb-general-name");
   const generalText = $("pb-general-text");
   const ident = $("pb-ident");
@@ -604,6 +640,7 @@ const VIEWER_SCRIPT = `
     described: false,
     panelOpen: false,
     view: "list",
+    tab: "all",
     selection: null,
     draft: null,
     editingId: null,
@@ -881,7 +918,11 @@ const VIEWER_SCRIPT = `
 
   function syncNote() {
     if (!isShared) return;
-    $("pb-foot-note").textContent = state.syncError ? "Offline \\u00b7 retrying" : state.lastSync ? "Live \\u00b7 updated " + relTime(new Date(state.lastSync).toISOString()) : "";
+    const note = $("pb-sync");
+    note.classList.toggle("offline", state.syncError);
+    note.classList.toggle("live", !state.syncError && !!state.lastSync);
+    const label = state.syncError ? "Offline \\u00b7 retrying" : state.lastSync ? "Synced \\u00b7 " + relTime(new Date(state.lastSync).toISOString()) : "";
+    if (note.textContent !== label) note.textContent = label;
   }
 
   // ---- frame messaging ----
@@ -1169,7 +1210,7 @@ const VIEWER_SCRIPT = `
     const r = sel.end || sel.rect;
     const x = Math.min(Math.max(box.left + r.left + r.width / 2, 60), box.right - 60);
     const topEdge = box.top + sel.rect.top;
-    const below = topEdge < 34 + 48;
+    const below = sel.rect.top < 48;
     affordance.classList.toggle("below", below);
     affordance.style.left = x + "px";
     affordance.style.top = (below ? box.top + sel.rect.bottom : topEdge) + "px";
@@ -1267,7 +1308,6 @@ const VIEWER_SCRIPT = `
   // ---- general comments ----
   function openGeneral() {
     if (!state.panelOpen) setPanel(true);
-    if (state.view === "preview") $("pb-preview-back").click();
     general.hidden = false;
     generalName.hidden = !needsName();
     syncForm(general);
@@ -1360,6 +1400,10 @@ const VIEWER_SCRIPT = `
     state.popover = { id: wanted[0], ids: wanted, rect, end };
     popover.hidden = false;
     renderPopover();
+    if (state.panelOpen && state.view === "list") {
+      const panelCard = [...list.querySelectorAll(".pb-card")].find((el) => el.dataset.id === wanted[0]);
+      if (panelCard) flashCard(panelCard);
+    }
     popover.querySelector(".pb-card")?.focus({ preventScroll: true });
     syncActive();
   }
@@ -1418,7 +1462,7 @@ const VIEWER_SCRIPT = `
   function setPanel(open) {
     state.panelOpen = open;
     panel.hidden = !open;
-    $("pb-count-btn").setAttribute("aria-pressed", String(open));
+    countButton.setAttribute("aria-pressed", String(open));
     if (open) {
       closeComposer(false);
       hideAffordance();
@@ -1603,9 +1647,15 @@ const VIEWER_SCRIPT = `
     colors = assignAuthorColors(state.comments, PALETTE_SIZE);
     if (renderFilters()) pushHighlights();
     const count = state.comments.length;
-    for (const n of [$("pb-count"), $("pb-fab-count")]) {
-      if (n.textContent === String(count)) continue;
-      n.textContent = String(count);
+    const open = state.comments.filter((c) => c.status === "open").length;
+    const countLabel = "Comments, " + open + " open, " + count + " total";
+    countButton.classList.toggle("has-open", open > 0);
+    countButton.title = countLabel;
+    countButton.setAttribute("aria-label", countLabel);
+    for (const [id, number] of [["pb-count", open || count], ["pb-fab-count", open || count]]) {
+      const n = $(id);
+      if (n.textContent === String(number)) continue;
+      n.textContent = String(number);
       if (bump) {
         n.classList.remove("bump");
         void n.offsetWidth;
@@ -1614,30 +1664,31 @@ const VIEWER_SCRIPT = `
     }
     const views = decisionViews();
     const answered = views.filter((v) => statusOf(v) !== "untouched").length;
-    const open = state.comments.filter(inResponse).length;
-    const headCounts = [
-      [$("pb-jump-decisions"), views.length ? answered + "/" + views.length + " decided" : ""],
-      [$("pb-jump-comments"), count ? (isShared ? String(count) : plural(count, "comment")) : ""],
-    ];
-    for (const [btn, label] of headCounts) {
-      btn.textContent = label;
-      btn.hidden = btn.previousElementSibling.hidden = !label;
+    const responseOpen = state.comments.filter(inResponse).length;
+    $("pb-foot-note").textContent = isShared
+      ? open + " open \\u00b7 " + plural(count, "thread")
+      : responseOpen + " open in response";
+    const comments = state.comments.filter(matchesFilter);
+    const filteredOpen = isShared ? comments.filter((c) => c.status === "open").length : open;
+    const counts = { all: comments.length + views.length, open: filteredOpen, addressed: comments.length - filteredOpen, decisions: views.length };
+    for (const button of tabButtons) {
+      const selected = button.dataset.tab === state.tab;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      button.querySelector(".n").textContent = String(counts[button.dataset.tab]);
+      if (selected) tabPanel.setAttribute("aria-labelledby", button.id);
     }
-
-    const sendable = open > 0 || answered > 0;
+    const sendable = responseOpen > 0 || answered > 0;
+    const showingPreview = state.view === "preview";
     if (copyButton) copyButton.disabled = !sendable;
-    if (previewButton) previewButton.disabled = !sendable;
-
-    if (state.view === "preview") {
-      list.hidden = true;
-      preview.hidden = false;
-      $("pb-preview-text").textContent = responseMarkdown();
-    } else {
-      list.hidden = false;
-      preview.hidden = true;
+    if (previewButton) {
+      previewButton.disabled = !sendable && !showingPreview;
+      previewButton.textContent = showingPreview ? "Back" : "Preview";
     }
-    $("pb-preview-back").hidden = state.view !== "preview";
-    if (!general.hidden) {
+    tabPanel.hidden = showingPreview;
+    preview.hidden = !showingPreview;
+    if (showingPreview) $("pb-preview-text").textContent = responseMarkdown();
+    if (general && !general.hidden) {
       generalName.hidden = !needsName();
       syncForm(general);
     }
@@ -1670,26 +1721,25 @@ const VIEWER_SCRIPT = `
       error.textContent = "Review unavailable: " + state.loadError;
       list.append(error);
     }
-    if (views.length) {
-      list.append(sectionHeading("Decisions", answered + " of " + views.length + " answered"));
+    if (state.tab === "all" || state.tab === "decisions") {
       for (const v of views) list.append(decisionRow(v));
     }
-    if (!isShared) list.append(sectionHeading("Comments", count ? String(count) : ""));
-    const visible = orderedComments().filter(matchesFilter);
-    if (count === 0) {
+    if (state.tab !== "decisions") {
+      for (const c of orderedComments()) {
+        if (matchesFilter(c) && (state.tab === "all" || state.tab === c.status)) list.append(card(c));
+      }
+    }
+    if (list.childElementCount === 0) {
       const empty = document.createElement("div");
       empty.className = "pb-empty";
-      empty.innerHTML = isShared
-        ? "<strong>No comments yet</strong>Select text in the document to comment, or add a general comment below."
-        : "<strong>No comments yet</strong>Select text in the document, then press <kbd>Comment</kbd>. Keyboard: select, then <kbd>Tab</kbd>.";
+      if (count === 0 && (state.tab === "all" || state.tab === "open")) {
+        empty.innerHTML = isShared
+          ? "<strong>No comments yet</strong>Select text in the document or use <kbd>+ Comment</kbd> to add a general comment."
+          : "<strong>No comments yet</strong>Select text in the document, then press <kbd>Comment</kbd>. Keyboard: select, then <kbd>Tab</kbd>.";
+      } else {
+        empty.textContent = state.tab === "decisions" ? "No decisions to review." : "No comments match this filter.";
+      }
       list.append(empty);
-    } else if (visible.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "pb-empty";
-      empty.textContent = "No comments match this filter.";
-      list.append(empty);
-    } else {
-      for (const c of visible) list.append(card(c));
     }
     restoreInputs(list);
     list.scrollTop = scrollTop;
@@ -1764,19 +1814,6 @@ const VIEWER_SCRIPT = `
       b.append(link);
     }
     ident.append(b);
-  }
-
-  function sectionHeading(title, detail) {
-    const h = document.createElement("h3");
-    h.className = "pb-sect";
-    h.dataset.sect = title.toLowerCase();
-    h.append(title);
-    if (detail) {
-      const b = document.createElement("b");
-      b.textContent = detail;
-      h.append(b);
-    }
-    return h;
   }
 
   function decisionRow(v) {
@@ -1915,6 +1952,7 @@ const VIEWER_SCRIPT = `
     el.classList.toggle("collapsed", collapsed);
     el.classList.toggle("failed", !!c.failed);
     el.classList.toggle("general", isGeneral);
+    el.querySelector(".pb-open-label").hidden = addressed || !!c.failed;
     const by = el.querySelector(".pb-by");
     if (c.author) {
       by.hidden = false;
@@ -1926,7 +1964,7 @@ const VIEWER_SCRIPT = `
       tag.innerHTML = ICON_WARN + " Not saved \\u00b7 " + escapeHtml(c.error || "network error");
     } else if (addressed) {
       tag.hidden = false;
-      tag.innerHTML = ICON_CHECK + " Resolved" + (replies.length ? " \\u00b7 " + repliesLabel(replies.length) : "");
+      tag.innerHTML = ICON_RESOLVED + " Resolved" + (replies.length ? " \\u00b7 " + repliesLabel(replies.length) : "");
     } else if (detached) {
       tag.hidden = false;
       tag.innerHTML =
@@ -2020,11 +2058,15 @@ const VIEWER_SCRIPT = `
     const hosts = popover.contains(document.activeElement) ? [popover, list] : [list, popover];
     const el = hosts.map((host) => [...host.querySelectorAll(".pb-card[data-id]")].find((node) => node.dataset.id === id)).find(Boolean);
     if (!el) return;
+    flashCard(el);
+    el.focus({ preventScroll: true });
+  }
+
+  function flashCard(el) {
     el.scrollIntoView({ block: "nearest" });
     el.classList.remove("flash");
     void el.offsetWidth;
     el.classList.add("flash");
-    el.focus({ preventScroll: true });
   }
 
   // ---- comment mutations ----
@@ -2360,12 +2402,15 @@ const VIEWER_SCRIPT = `
   composerText.addEventListener("input", writeDraft);
   composerSave.addEventListener("click", saveFromComposer);
   $("pb-composer-cancel").addEventListener("click", () => closeComposer(true));
-  $("pb-general-btn").addEventListener("click", openGeneral);
-  $("pb-general-save").addEventListener("click", saveGeneral);
-  $("pb-general-cancel").addEventListener("click", () => {
-    closeGeneral();
-    $("pb-general-btn").focus();
-  });
+  if (generalButton) {
+    generalButton.addEventListener("click", openGeneral);
+    $("pb-general-save").addEventListener("click", saveGeneral);
+    $("pb-general-cancel").addEventListener("click", () => {
+      closeGeneral();
+      generalButton.focus();
+    });
+    general.addEventListener("keydown", onFormKeydown);
+  }
   document.addEventListener("input", (e) => {
     const form = e.target instanceof Element ? e.target.closest(".pb-form") : null;
     if (form && form.closest(".pb-review")) syncForm(form);
@@ -2399,7 +2444,7 @@ const VIEWER_SCRIPT = `
     else submit();
     return true;
   }
-  for (const host of [composer, general]) host.addEventListener("keydown", onFormKeydown);
+  composer.addEventListener("keydown", onFormKeydown);
 
   if (ident) {
     ident.addEventListener("click", (e) => {
@@ -2438,8 +2483,8 @@ const VIEWER_SCRIPT = `
     });
   }
 
-  const panelToggle = () => (mobile() ? fab : $("pb-count-btn"));
-  $("pb-count-btn").addEventListener("click", () => setPanel(!state.panelOpen));
+  const panelToggle = () => (mobile() ? fab : countButton);
+  countButton.addEventListener("click", () => setPanel(!state.panelOpen));
   fab.addEventListener("click", () => {
     if (fab.classList.contains("selecting") && state.selection) openComposer(state.selection, "");
     else setPanel(true);
@@ -2454,17 +2499,27 @@ const VIEWER_SCRIPT = `
       panelToggle().focus();
     }
   });
-  $("pb-panel-count").addEventListener("click", (e) => {
-    const target = e.target instanceof Element ? e.target.closest("[data-sect]") : null;
-    if (!target) return;
-    if (state.view === "preview") $("pb-preview-back").click();
-    const heading = list.querySelector('.pb-sect[data-sect="' + target.dataset.sect + '"]');
-    if (!heading) {
-      list.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth" });
-      return;
-    }
-    const top = heading === list.firstElementChild ? 0 : list.scrollTop + heading.getBoundingClientRect().top - list.getBoundingClientRect().top - 6;
-    list.scrollTo({ top, behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth" });
+  tabs.addEventListener("click", (e) => {
+    const button = e.target instanceof Element ? e.target.closest("[data-tab]") : null;
+    if (!button || (state.view === "list" && state.tab === button.dataset.tab)) return;
+    state.tab = button.dataset.tab;
+    state.view = "list";
+    render();
+    list.scrollTop = 0;
+  });
+  tabs.addEventListener("keydown", (e) => {
+    const index = tabButtons.indexOf(e.target);
+    if (index < 0) return;
+    const last = tabButtons.length - 1;
+    let next;
+    if (e.key === "ArrowLeft") next = index === 0 ? last : index - 1;
+    else if (e.key === "ArrowRight") next = index === last ? 0 : index + 1;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = last;
+    else return;
+    e.preventDefault();
+    tabButtons[next].click();
+    tabButtons[next].focus();
   });
 
   function onCardClick(e) {
@@ -2615,22 +2670,13 @@ const VIEWER_SCRIPT = `
     toast(ok ? "Copied " + parts + " as Markdown" : "Clipboard blocked \\u2014 copy from the preview");
     if (!ok) {
       state.view = "preview";
-      previewButton.textContent = "Comments";
       render();
     }
   });
   previewButton?.addEventListener("click", () => {
     state.view = state.view === "preview" ? "list" : "preview";
-    previewButton.textContent = state.view === "preview" ? "Comments" : "Preview";
     render();
     if (state.view === "preview") $("pb-preview-text").focus();
-  });
-  $("pb-preview-back").addEventListener("click", (e) => {
-    const hadFocus = document.activeElement === e.currentTarget;
-    state.view = "list";
-    if (previewButton) previewButton.textContent = "Preview";
-    render();
-    if (hadFocus) previewButton?.focus();
   });
 
   window.addEventListener("resize", () => {

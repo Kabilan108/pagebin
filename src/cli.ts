@@ -68,6 +68,12 @@ const OUTPUT_SCHEMA_VERSION = 1;
 
 const PUBLISH_CLAIM_MAX_AGE_MS = 10 * 60 * 1000;
 
+const WATCH_LEASE_TTL_SECONDS = 90;
+
+const WATCH_LEASE_REFRESH_MS = 45_000;
+
+const WATCH_LEASE_REQUEST_TIMEOUT_MS = 2_000;
+
 const ARTIFACT_TYPES = [
   "plan",
   "report",
@@ -2243,6 +2249,91 @@ async function assertReviewModeChangeAccepted(
   }
 }
 
+function isWatchableDocumentFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+
+  return isMarkdownFile(filePath) || lower.endsWith(".html") || lower.endsWith(".htm");
+}
+
+function startWatchLease(
+  endpoint: string,
+  id: string,
+  isBusy?: () => boolean,
+): () => Promise<void> {
+  const url = `${endpoint}/api/artifacts/${encodeURIComponent(id)}/watch-lease`;
+  const authorization = `Bearer ${readPublishToken()}`;
+  const body = JSON.stringify({ ttlSeconds: WATCH_LEASE_TTL_SECONDS });
+  const refreshOverride = Number(process.env.PAGEBIN_WATCH_LEASE_REFRESH_MS);
+
+  const refreshMs =
+    Number.isSafeInteger(refreshOverride) && refreshOverride > 0
+      ? Math.min(WATCH_LEASE_REFRESH_MS, Math.max(100, refreshOverride))
+      : WATCH_LEASE_REFRESH_MS;
+
+  let supported = true;
+  let refreshRequest: Promise<void> | undefined;
+
+  const refresh = async (): Promise<void> => {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: authorization,
+          "Content-Type": "application/json",
+          "Content-Length": String(body.length),
+        },
+        body,
+        signal: AbortSignal.timeout(WATCH_LEASE_REQUEST_TIMEOUT_MS),
+      });
+
+      if (
+        response.status === 404 ||
+        response.status === 405 ||
+        response.status === 410 ||
+        response.status === 501
+      ) {
+        supported = false;
+        clearInterval(timer);
+      }
+
+      await response.body?.cancel();
+    } catch {
+      // Lease requests are best effort. The next tick retries a failed refresh.
+    }
+  };
+
+  const refreshIfIdle = (): void => {
+    if (refreshRequest || isBusy?.()) return;
+
+    refreshRequest = refresh().finally(() => {
+      refreshRequest = undefined;
+    });
+  };
+
+  const timer = setInterval(refreshIfIdle, refreshMs);
+  refreshIfIdle();
+
+  return async () => {
+    clearInterval(timer);
+    // Let any in-flight POST finish before clearing its lease.
+    await refreshRequest;
+
+    if (!supported) return;
+
+    try {
+      const response = await fetch(url, {
+        method: "DELETE",
+        headers: { Authorization: authorization },
+        signal: AbortSignal.timeout(WATCH_LEASE_REQUEST_TIMEOUT_MS),
+      });
+
+      await response.body?.cancel();
+    } catch {
+      // The lease expires on its own if the Worker cannot be reached.
+    }
+  };
+}
+
 async function watchArtifact(options: WatchOptions): Promise<void> {
   const watchedFile = resolve(options.filePath);
   const receipt = await findReceiptByFile(options.endpoint, watchedFile);
@@ -2254,8 +2345,20 @@ async function watchArtifact(options: WatchOptions): Promise<void> {
   let timeout: ReturnType<typeof setTimeout> | null = null;
   let running = true;
   let pending = false;
+  let stopping = false;
+  let stopLease: (() => Promise<void>) | undefined;
+  const stopped = Promise.withResolvers<Error | undefined>();
+
+  const stopWatching = (error?: Error): void => {
+    stopping = true;
+    stopped.resolve(error);
+  };
+
+  const stopOnSignal = (): void => stopWatching();
 
   const runUpdate = (): void => {
+    if (stopping) return;
+
     if (!updateOptions) {
       pending = true;
 
@@ -2292,35 +2395,31 @@ async function watchArtifact(options: WatchOptions): Promise<void> {
       });
   };
 
-  const assetWatchers: ReturnType<typeof watch>[] = [];
-  let watcher: ReturnType<typeof watch>;
+  const watchers: ReturnType<typeof watch>[] = [];
 
   try {
     for (const asset of assets) {
-      assetWatchers.push(
+      watchers.push(
         watch(asset, { recursive: true }, () => {
           if (timeout) clearTimeout(timeout);
           timeout = setTimeout(runUpdate, 250);
-        }),
+        }).on("error", stopWatching),
       );
     }
 
-    watcher = watch(watchedDirectory, (eventType, filename) => {
-      if (eventType !== "rename" && filename && filename.toString() !== watchedBasename) return;
+    watchers.push(
+      watch(watchedDirectory, (eventType, filename) => {
+        if (eventType !== "rename" && filename && filename.toString() !== watchedBasename) return;
 
-      if (timeout) clearTimeout(timeout);
-      timeout = setTimeout(runUpdate, 250);
-    });
-  } catch (error) {
-    for (const assetWatcher of assetWatchers) assetWatcher.close();
-    throw error;
-  }
+        if (timeout) clearTimeout(timeout);
+        timeout = setTimeout(runUpdate, 250);
+      }).on("error", stopWatching),
+    );
 
-  console.error(
-    `Watching ${options.filePath}; press Ctrl-C to stop. Keep this process under tmux or another supervisor for long-running agent jobs.`,
-  );
+    console.error(
+      `Watching ${options.filePath}; press Ctrl-C to stop. Keep this process under tmux or another supervisor for long-running agent jobs.`,
+    );
 
-  try {
     if (options.mode === "publish") {
       const receipt = await findReceiptByFile(options.endpoint, resolve(options.filePath));
 
@@ -2375,42 +2474,50 @@ async function watchArtifact(options: WatchOptions): Promise<void> {
 
       emitWatchEvent(options.json, "updated", { ...payload, url: updateOptions.url });
     }
-  } catch (error) {
-    watcher.close();
 
-    for (const assetWatcher of assetWatchers) assetWatcher.close();
-    throw error;
-  }
+    if (!stopping) {
+      process.once("SIGINT", stopOnSignal);
+      process.once("SIGTERM", stopOnSignal);
+      running = false;
 
-  running = false;
+      if (isWatchableDocumentFile(options.filePath)) {
+        stopLease = startWatchLease(updateOptions.endpoint, updateOptions.id, () => running);
+      }
 
-  if (updateOptions) {
-    await setWatchOwnership(updateOptions.endpoint, updateOptions.id, {
-      pid: process.pid,
-      host: hostname(),
-      startedAt: new Date().toISOString(),
-    });
-  }
+      await setWatchOwnership(updateOptions.endpoint, updateOptions.id, {
+        pid: process.pid,
+        host: hostname(),
+        startedAt: new Date().toISOString(),
+      });
 
-  if (pending) {
-    pending = false;
-    runUpdate();
-  }
+      if (pending) {
+        pending = false;
+        runUpdate();
+      }
+    }
 
-  await new Promise<void>((resolve) => {
-    const stop = (): void => {
-      watcher.close();
+    const error = await stopped.promise;
 
-      for (const assetWatcher of assetWatchers) assetWatcher.close();
-      resolve();
-    };
+    if (error) throw error;
+  } finally {
+    stopping = true;
 
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
-  });
+    if (timeout) clearTimeout(timeout);
 
-  if (updateOptions) {
-    await setWatchOwnership(updateOptions.endpoint, updateOptions.id, null);
+    for (const watcher of watchers) watcher.close();
+
+    try {
+      if (stopLease) {
+        await stopLease();
+      }
+
+      if (updateOptions) {
+        await setWatchOwnership(updateOptions.endpoint, updateOptions.id, null);
+      }
+    } finally {
+      process.removeListener("SIGINT", stopOnSignal);
+      process.removeListener("SIGTERM", stopOnSignal);
+    }
   }
 }
 

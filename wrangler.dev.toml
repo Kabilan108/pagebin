@@ -18,7 +18,7 @@ enabled = false
 
 [build]
 command = "bun run scripts/build-pdf-viewer.ts"
-watch_dir = ["worker", "scripts", "shared"]
+watch_dir = ["worker", "scripts", "shared", "assets"]
 
 [assets]
 directory = "./dist/worker-assets"

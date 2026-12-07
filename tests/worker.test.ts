@@ -2275,19 +2275,43 @@ describe("worker", () => {
     });
   });
 
-  test("serves shared SVG icons on public, API, and admin origins", async () => {
-    const env = createEnv();
+  test("serves shared SVG icons and ASSETS-backed PageBin logo on public, API, and admin origins", async () => {
+    const logoSvg = await Bun.file("assets/pagebin.svg").text();
+
+    const env = {
+      ...createEnv(),
+      ASSETS: {
+        async fetch(request: Request) {
+          if (new URL(request.url).pathname === "/icons/pagebin.svg") {
+            return new Response(logoSvg, {
+              status: 200,
+              headers: { "Content-Type": "image/svg+xml" },
+            });
+          }
+
+          return new Response("Not found", { status: 404 });
+        },
+      },
+    };
 
     for (const host of ["page-bin.com", "api.page-bin.com", "admin.page-bin.com"]) {
-      for (const name of ["claudecode", "pagebin"]) {
-        const icon = await worker.fetch(
-          new Request(`https://${host}/icons/${name}.svg`),
-          env as never,
-        );
+      const claude = await worker.fetch(
+        new Request(`https://${host}/icons/claudecode.svg`),
+        env as never,
+      );
 
-        expect(icon.status).toBe(200);
-        expect(icon.headers.get("Content-Type")).toStartWith("image/svg+xml");
-        expect(await icon.text()).toContain("<svg");
+      expect(claude.status).toBe(200);
+      expect(claude.headers.get("Content-Type")).toStartWith("image/svg+xml");
+      expect(await claude.text()).toContain("<svg");
+
+      for (const path of ["/icons/pagebin.svg", "/favicon.svg", "/favicon.ico"]) {
+        const logo = await worker.fetch(new Request(`https://${host}${path}`), env as never);
+
+        expect(logo.status).toBe(200);
+        expect(logo.headers.get("Content-Type")).toBe("image/svg+xml; charset=utf-8");
+        expect(logo.headers.get("Cache-Control")).toBe("public, max-age=86400");
+        expect(logo.headers.get("X-Content-Type-Options")).toBe("nosniff");
+        expect(await logo.text()).toBe(logoSvg);
       }
 
       const unknown = await worker.fetch(
@@ -2296,6 +2320,34 @@ describe("worker", () => {
       );
 
       expect(unknown.status).toBe(404);
+    }
+
+    const withoutAssets = createEnv();
+
+    for (const path of ["/icons/pagebin.svg", "/favicon.svg", "/favicon.ico"]) {
+      expect(
+        (await worker.fetch(new Request(`https://page-bin.com${path}`), withoutAssets as never))
+          .status,
+      ).toBe(404);
+    }
+
+    const failingAssets = {
+      ...createEnv(),
+      ASSETS: {
+        async fetch() {
+          return new Response("upstream unavailable", { status: 503 });
+        },
+      },
+    };
+
+    for (const path of ["/icons/pagebin.svg", "/favicon.svg", "/favicon.ico"]) {
+      const response = await worker.fetch(
+        new Request(`https://page-bin.com${path}`),
+        failingAssets as never,
+      );
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get("Cache-Control")).toContain("no-store");
     }
   });
 

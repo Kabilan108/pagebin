@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { unzipSync } from "fflate";
 
@@ -60,4 +60,10 @@ for (const [path, bytes] of Object.entries(files)) {
   await writeFile(target, bytes);
 }
 
-console.log(`Prepared PDF.js ${version} with PDF scripting disabled.`);
+const logoTarget = "dist/worker-assets/icons/pagebin.svg";
+
+await mkdir(dirname(logoTarget), { recursive: true });
+
+await copyFile("assets/pagebin.svg", logoTarget);
+
+console.log(`Prepared PDF.js ${version} with PDF scripting disabled and copied pagebin.svg.`);

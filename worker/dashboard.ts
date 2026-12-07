@@ -1,7 +1,5 @@
 import { harnessBrand } from "./icons";
 
-export { FAVICON_SVG } from "./icons";
-
 const harnesses = [
   { match: "claude" },
   { match: "codex" },
@@ -302,11 +300,11 @@ export function dashboardHtml(): string {
     position: sticky;
     top: 0;
     z-index: 30;
-    height: var(--topbar-h);
+    min-height: var(--topbar-h);
     background: rgba(0, 0, 0, 0.9);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--line);
-    padding: 0 24px;
+    padding: 8px 24px;
     display: flex;
     align-items: center;
   }
@@ -362,6 +360,8 @@ export function dashboardHtml(): string {
     align-items: center;
     gap: 4px;
     height: 22px;
+    max-width: 100%;
+    min-width: 0;
     padding: 0 5px 0 7px;
     border-radius: 4px;
     background: var(--elevated);
@@ -375,12 +375,16 @@ export function dashboardHtml(): string {
     color: var(--accent);
     font-family: var(--mono);
     font-size: 11.5px;
+    flex-shrink: 0;
   }
 
   .token-val {
     color: var(--text);
     font-family: var(--mono);
     font-size: 11.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .token-rm {
@@ -391,6 +395,7 @@ export function dashboardHtml(): string {
     align-items: center;
     justify-content: center;
     color: var(--text-3);
+    flex-shrink: 0;
   }
   .token-rm:hover {
     color: var(--text);
@@ -547,11 +552,6 @@ export function dashboardHtml(): string {
     flex: 1;
     padding: 18px 24px 72px;
     width: 100%;
-    max-width: 1060px;
-  }
-
-  .content.wide {
-    max-width: 1400px;
   }
 
   .view-bar {
@@ -582,26 +582,6 @@ export function dashboardHtml(): string {
     font-size: 12.5px;
     color: var(--text-3);
     font-variant-numeric: tabular-nums;
-  }
-
-  /* Mobile-only active drawer filters bar (host / project) */
-  .mobile-filters {
-    display: none;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin: -4px 0 12px;
-  }
-
-  .mobile-filters .mf-clear {
-    font-size: 11.5px;
-    color: var(--text-3);
-    padding: 2px 6px;
-    border-radius: 4px;
-  }
-  .mobile-filters .mf-clear:hover {
-    color: var(--text);
-    background: var(--hover);
   }
 
   .mobile-fab-dot {
@@ -1406,13 +1386,12 @@ export function dashboardHtml(): string {
     .rail.open { visibility: visible; transform: translateY(0); }
     .rail-close { display: inline-flex; }
     .main { margin-left: 0; }
-    .topbar { padding: 0 14px; }
+    .topbar { padding: 8px 14px; }
     .content { padding: 14px 14px 86px; }
     .mobile-fab { display: inline-flex; }
     body:has(.rail.open) .mobile-fab { display: none; }
     .search-kbd { display: none; }
     .drawer-backdrop.open { display: block; }
-    .mobile-filters:not([hidden]) { display: flex; }
     .lb-meta { display: none; }
     .lb-btn { padding: 0 7px; }
     .lb-bar { padding: 0 10px; gap: 6px; }
@@ -1515,7 +1494,6 @@ export function dashboardHtml(): string {
         </div>
         <div class="media-tabs" id="mediaTabs" hidden role="tablist" aria-label="Media type"></div>
       </div>
-      <div class="mobile-filters" id="mobileFilters" hidden aria-label="Active filters"></div>
       <div id="listRoot"><div class="empty" role="status">Loading artifacts…</div></div>
     </main>
   </div>
@@ -1531,10 +1509,6 @@ export function dashboardHtml(): string {
     <span class="lb-title" id="lbTitle"></span>
     <span class="lb-meta" id="lbMeta"></span>
     <div class="lb-acts">
-      <a class="lb-btn" id="lbSharedLink" href="#" title="Open shared media player">
-        <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/></svg>
-        <span>Shared player</span>
-      </a>
       <button type="button" class="lb-btn" id="lbCopyBtn" aria-label="Copy link" title="Copy link">
         <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
       </button>
@@ -1793,10 +1767,14 @@ export function dashboardHtml(): string {
   }
 
   function formatDuration(sec) {
-    if (!sec) return "";
-    const m = Math.floor(sec / 60);
-    const s = String(sec % 60).padStart(2, "0");
-    return m + ":" + s;
+    if (!Number.isFinite(sec) || sec <= 0) return "";
+    const total = Math.max(1, Math.round(sec));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = String(total % 60).padStart(2, "0");
+    const mm = String(m).padStart(2, "0");
+    if (h > 0) return String(h).padStart(2, "0") + ":" + mm + ":" + s;
+    return mm + ":" + s;
   }
 
   function dateBucket(iso) {
@@ -1815,8 +1793,6 @@ export function dashboardHtml(): string {
     artifacts: [],
     view: "documents", // documents | review | media | files
     mediaSub: "all",   // all | image | video
-    host: "",
-    project: "",       // "" = all, "__uncat__" = uncategorized, else project name
     projSearch: "",
     tokens: [],        // [{ key, value }]
     freeText: "",
@@ -1842,11 +1818,9 @@ export function dashboardHtml(): string {
   const $searchInput = document.getElementById("searchInput");
   const $searchClear = document.getElementById("searchClear");
   const $acMenu = document.getElementById("acMenu");
-  const $content = document.getElementById("content");
   const $viewTitle = document.getElementById("viewTitle");
   const $viewCount = document.getElementById("viewCount");
   const $mediaTabs = document.getElementById("mediaTabs");
-  const $mobileFilters = document.getElementById("mobileFilters");
   const $mobileFabDot = document.getElementById("mobileFabDot");
   const $listRoot = document.getElementById("listRoot");
   const $rowMenu = document.getElementById("rowMenu");
@@ -1865,7 +1839,6 @@ export function dashboardHtml(): string {
   const $lbClose = document.getElementById("lbClose");
   const $lbPrev = document.getElementById("lbPrev");
   const $lbNext = document.getElementById("lbNext");
-  const $lbSharedLink = document.getElementById("lbSharedLink");
   const $lbDownload = document.getElementById("lbDownload");
   const $mobileFab = document.getElementById("mobileFab");
   const $toast = document.getElementById("toast");
@@ -2043,19 +2016,110 @@ export function dashboardHtml(): string {
     return true;
   }
 
+  function getToken(key) {
+    return state.tokens.find((t) => t.key === key) || null;
+  }
+
+  function isUncategorizedToken(tok) {
+    if (!tok || tok.key !== "project") return false;
+    if (tok.synthetic === true) return true;
+    if (tok.synthetic === false) return false;
+    return tok.value.toLowerCase() === "uncategorized";
+  }
+
+  function activeHost() {
+    const tok = getToken("host");
+    return tok ? tok.value.toLowerCase() : "";
+  }
+
+  function activeProject() {
+    const tok = getToken("project");
+    if (!tok) return "";
+    if (isUncategorizedToken(tok)) return "__uncat__";
+    return tok.value.toLowerCase();
+  }
+
+  function setFilterToken(key, value, synthetic) {
+    state.tokens = state.tokens.filter((t) => t.key !== key);
+    if (value) {
+      const tok = { key, value: synthetic ? "Uncategorized" : value };
+      if (key === "project" && typeof synthetic === "boolean") tok.synthetic = synthetic;
+      state.tokens.push(tok);
+    }
+  }
+
+  function toggleFilterToken(key, value, synthetic = false) {
+    const current = key === "project" ? activeProject() : activeHost();
+    const target = synthetic ? "__uncat__" : value.toLowerCase();
+    setFilterToken(key, current === target ? "" : value, synthetic);
+  }
+
+  function buildHostOptions() {
+    const curHost = activeHost();
+    const hostTok = getToken("host");
+    const hostMap = new Map();
+    for (const a of state.artifacts) {
+      if (!inCurrentView(a)) continue;
+      const h = a.attributes.sourceHost;
+      if (!h) continue;
+      const key = h.toLowerCase();
+      const prev = hostMap.get(key);
+      if (prev) prev.count += 1;
+      else hostMap.set(key, { key, label: h, count: 1 });
+    }
+    if (curHost && !hostMap.has(curHost)) {
+      hostMap.set(curHost, { key: curHost, label: hostTok ? hostTok.value : curHost, count: 0 });
+    }
+    return [...hostMap.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }
+
+  function buildProjectOptions() {
+    const curHost = activeHost();
+    const curProj = activeProject();
+    const projTok = getToken("project");
+    const scoped = state.artifacts.filter(
+      (a) => inCurrentView(a) && (!curHost || (a.attributes.sourceHost || "").toLowerCase() === curHost)
+    );
+    const projMap = new Map();
+    let uncatCount = 0;
+    for (const a of scoped) {
+      if (!a.project) { uncatCount++; continue; }
+      const key = a.project.toLowerCase();
+      const prev = projMap.get(key);
+      if (prev) prev.count += 1;
+      else projMap.set(key, { key, label: a.project, count: 1, synthetic: false });
+    }
+    if (curProj && curProj !== "__uncat__" && !projMap.has(curProj)) {
+      let matched = 0;
+      for (const a of scoped) {
+        if ((a.project || "").toLowerCase() === curProj || (a.repoLabel || "").toLowerCase() === curProj) {
+          matched += 1;
+        }
+      }
+      projMap.set(curProj, {
+        key: curProj,
+        label: projTok ? projTok.value : curProj,
+        count: matched,
+        synthetic: false
+      });
+    }
+    const named = [...projMap.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+    if (uncatCount > 0 || curProj === "__uncat__") {
+      return [{ key: "__uncat__", label: "Uncategorized", count: uncatCount, synthetic: true }, ...named];
+    }
+    return named;
+  }
+
   function matchesTokensAndText(a, mediaSub = state.mediaSub) {
     if (!inCurrentView(a)) return false;
     if (state.view === "media" && mediaSub !== "all" && a.kind !== mediaSub) return false;
-    if (state.host && (a.attributes.sourceHost || "") !== state.host) return false;
-    if (state.project === "__uncat__" && a.project) return false;
-    if (state.project && state.project !== "__uncat__" && a.project !== state.project) return false;
 
     for (const tok of state.tokens) {
       const k = tok.key;
       const v = tok.value.toLowerCase();
       if (k === "project") {
-        if (v === "uncategorized") { if (a.project) return false; }
-        else if (a.project !== v && a.repoLabel !== v) return false;
+        if (isUncategorizedToken(tok)) { if (a.project) return false; }
+        else if ((a.project || "").toLowerCase() !== v && (a.repoLabel || "").toLowerCase() !== v) return false;
       } else if (k === "host") {
         if ((a.attributes.sourceHost || "").toLowerCase() !== v) return false;
       } else if (k === "agent") {
@@ -2140,93 +2204,61 @@ export function dashboardHtml(): string {
       )
     );
 
-    const scopedForHost = state.artifacts.filter((a) => inCurrentView(a));
-    const hostMap = new Map();
-    for (const a of scopedForHost) {
-      const h = a.attributes.sourceHost;
-      if (!h) continue;
-      hostMap.set(h, (hostMap.get(h) || 0) + 1);
-    }
-    const hosts = [...hostMap.entries()].sort((a, b) => b[1] - a[1]);
-    $clearHostBtn.hidden = !state.host;
+    const curHost = activeHost();
+    const curProj = activeProject();
+    const hosts = buildHostOptions();
+    $clearHostBtn.hidden = !curHost;
 
     $hostsList.replaceChildren(
-      ...hosts.map(([host, count]) =>
+      ...hosts.map((opt) =>
         el(
           "button",
           {
             type: "button",
-            class: "nav-item" + (state.host === host ? " active" : ""),
+            class: "nav-item" + (curHost === opt.key ? " active" : ""),
             onclick: () => {
-              state.host = state.host === host ? "" : host;
+              toggleFilterToken("host", opt.label);
               setDrawer(false);
               renderAll();
             }
           },
           ICONS.host(),
-          el("span", { class: "nav-label", text: host }),
-          el("span", { class: "nav-count", text: String(count) })
+          el("span", { class: "nav-label", text: opt.label }),
+          el("span", { class: "nav-count", text: String(opt.count) })
         )
       )
     );
 
-    const scopedForProj = state.artifacts.filter((a) => inCurrentView(a) && (!state.host || a.attributes.sourceHost === state.host));
-    const projMap = new Map();
-    let uncatCount = 0;
-    for (const a of scopedForProj) {
-      if (!a.project) { uncatCount++; continue; }
-      projMap.set(a.project, (projMap.get(a.project) || 0) + 1);
-    }
     const q = state.projSearch.trim().toLowerCase();
-    const sortedProjs = [...projMap.entries()]
-      .filter(([name]) => !q || name.toLowerCase().includes(q))
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const projOpts = buildProjectOptions().filter(
+      (opt) => !q || opt.label.toLowerCase().includes(q)
+    );
 
-    $clearProjBtn.hidden = !state.project;
+    $clearProjBtn.hidden = !curProj;
 
-    const projNodes = [];
-    if ((uncatCount > 0 || state.project === "__uncat__") && (!q || "uncategorized".includes(q))) {
-      projNodes.push(
+    $projectsList.replaceChildren(
+      ...projOpts.map((opt) =>
         el(
           "button",
           {
             type: "button",
-            class: "nav-item proj-uncat" + (state.project === "__uncat__" ? " active" : ""),
+            class:
+              "nav-item" +
+              (opt.synthetic ? " proj-uncat" : "") +
+              (curProj === opt.key ? " active" : ""),
+            title: opt.synthetic ? null : opt.label,
             onclick: () => {
-              state.project = state.project === "__uncat__" ? "" : "__uncat__";
+              toggleFilterToken("project", opt.synthetic ? "__uncat__" : opt.label, opt.synthetic);
               setDrawer(false);
               renderAll();
             }
           },
           el("span", { class: "proj-dot" }),
-          el("span", { class: "nav-label", text: "Uncategorized" }),
-          el("span", { class: "nav-count", text: String(uncatCount) })
+          el("span", { class: "nav-label", text: opt.label }),
+          el("span", { class: "nav-count", text: String(opt.count) })
         )
-      );
-    }
-
-    for (const [name, count] of sortedProjs) {
-      projNodes.push(
-        el(
-          "button",
-          {
-            type: "button",
-            class: "nav-item" + (state.project === name ? " active" : ""),
-            title: name,
-            onclick: () => {
-              state.project = state.project === name ? "" : name;
-              setDrawer(false);
-              renderAll();
-            }
-          },
-          el("span", { class: "proj-dot" }),
-          el("span", { class: "nav-label", text: name }),
-          el("span", { class: "nav-count", text: String(count) })
-        )
-      );
-    }
-
-    $projectsList.replaceChildren(...projNodes);
+      )
+    );
   }
 
   // Search tokens & autocomplete
@@ -2259,7 +2291,7 @@ export function dashboardHtml(): string {
     $searchClear.classList.toggle("visible", state.tokens.length > 0 || state.freeText.length > 0);
   }
 
-  function addToken(key, value) {
+  function addToken(key, value, synthetic) {
     const k = key.toLowerCase();
     const v = value.trim();
     if (!v) return;
@@ -2275,7 +2307,9 @@ export function dashboardHtml(): string {
     state.tokens = state.tokens.filter((t) =>
       t.key !== k || (k === "posted" && t.value.toLowerCase() !== v.toLowerCase())
     );
-    state.tokens.push({ key: k, value: v });
+    const tok = { key: k, value: v };
+    if (k === "project" && typeof synthetic === "boolean") tok.synthetic = synthetic;
+    state.tokens.push(tok);
     $searchInput.value = "";
     state.freeText = "";
     closeAc();
@@ -2315,44 +2349,32 @@ export function dashboardHtml(): string {
     const lowVal = pVal.toLowerCase();
 
     if (pKey === "project" || pKey === "p") {
-      const counts = new Map();
-      let uncat = 0;
-      for (const a of state.artifacts) {
-        if (!a.project) uncat++;
-        else counts.set(a.project, (counts.get(a.project) || 0) + 1);
-      }
-      const list = [["uncategorized", uncat], ...[...counts.entries()].sort((a, b) => b[1] - a[1])]
-        .filter(([name]) => !lowVal || name.toLowerCase().includes(lowVal))
+      const list = buildProjectOptions()
+        .filter((opt) => !lowVal || opt.label.toLowerCase().includes(lowVal))
         .slice(0, 12);
       return {
         header: "project:",
-        items: list.map(([name, count]) => ({
+        items: list.map((opt) => ({
           kind: "value",
           prefix: "project:",
-          label: name,
-          count,
-          apply: () => addToken("project", name)
+          label: opt.label,
+          count: opt.count,
+          apply: () => addToken("project", opt.label, opt.synthetic)
         }))
       };
     }
 
     if (pKey === "host" || pKey === "h") {
-      const counts = new Map();
-      for (const a of state.artifacts) {
-        const h = a.attributes.sourceHost;
-        if (h) counts.set(h, (counts.get(h) || 0) + 1);
-      }
-      const list = [...counts.entries()]
-        .filter(([name]) => !lowVal || name.toLowerCase().includes(lowVal))
-        .sort((a, b) => b[1] - a[1]);
+      const list = buildHostOptions()
+        .filter((opt) => !lowVal || opt.label.toLowerCase().includes(lowVal));
       return {
         header: "host:",
-        items: list.map(([name, count]) => ({
+        items: list.map((opt) => ({
           kind: "value",
           prefix: "host:",
-          label: name,
-          count,
-          apply: () => addToken("host", name)
+          label: opt.label,
+          count: opt.count,
+          apply: () => addToken("host", opt.label)
         }))
       };
     }
@@ -2744,7 +2766,7 @@ export function dashboardHtml(): string {
         class: "meta-btn",
         title: a.repoLabel || "Filter by project",
         onclick: () => {
-          state.project = state.project === a.project ? "" : a.project;
+          toggleFilterToken("project", a.project, false);
           renderAll();
         }
       },
@@ -2926,7 +2948,7 @@ export function dashboardHtml(): string {
               class: "meta-btn desktop-row-meta",
               title: "Filter by host",
               onclick: () => {
-                state.host = state.host === sourceHost ? "" : sourceHost;
+                toggleFilterToken("host", sourceHost);
                 renderAll();
               }
             },
@@ -3029,69 +3051,7 @@ export function dashboardHtml(): string {
   }
 
   function renderMobileFilters() {
-    const active = [];
-    if (state.host) {
-      active.push({
-        key: "host",
-        value: state.host,
-        clear: () => {
-          state.host = "";
-          renderAll();
-        }
-      });
-    }
-    if (state.project) {
-      active.push({
-        key: "project",
-        value: state.project === "__uncat__" ? "Uncategorized" : state.project,
-        clear: () => {
-          state.project = "";
-          renderAll();
-        }
-      });
-    }
-
-    $mobileFabDot.hidden = active.length === 0;
-    if (!active.length) {
-      $mobileFilters.hidden = true;
-      $mobileFilters.replaceChildren();
-      return;
-    }
-
-    $mobileFilters.hidden = false;
-    const nodes = active.map((f) =>
-      el(
-        "span",
-        { class: "token-chip" },
-        el("span", { class: "token-key", text: f.key + ":" }),
-        el("span", { class: "token-val", text: f.value }),
-        el(
-          "button",
-          {
-            type: "button",
-            class: "token-rm",
-            "aria-label": "Clear " + f.key + " filter",
-            onclick: f.clear
-          },
-          ICONS.x()
-        )
-      )
-    );
-    if (active.length > 1) {
-      nodes.push(
-        el("button", {
-          type: "button",
-          class: "mf-clear",
-          text: "Clear all",
-          onclick: () => {
-            state.host = "";
-            state.project = "";
-            renderAll();
-          }
-        })
-      );
-    }
-    $mobileFilters.replaceChildren(...nodes);
+    $mobileFabDot.hidden = !(activeHost() || activeProject());
   }
 
   function mediaCard(a) {
@@ -3134,8 +3094,6 @@ export function dashboardHtml(): string {
   }
 
   function clearFilters() {
-    state.host = "";
-    state.project = "";
     state.tokens = [];
     state.freeText = "";
     state.mediaSub = "all";
@@ -3154,10 +3112,9 @@ export function dashboardHtml(): string {
     };
     $viewTitle.textContent = titles[state.view];
     $viewCount.textContent = String(items.length);
-    $content.classList.toggle("wide", state.view === "media");
 
     if (!items.length) {
-      const hasFilters = state.host || state.project || state.tokens.length || state.freeText || state.mediaSub !== "all";
+      const hasFilters = state.tokens.length > 0 || state.freeText.trim().length > 0 || state.mediaSub !== "all";
       $listRoot.replaceChildren(
         el(
           "div",
@@ -3230,10 +3187,6 @@ export function dashboardHtml(): string {
         ? el("img", { src, alt: target.title })
         : el(target.kind, { src, controls: true, playsinline: target.kind === "video" })
     );
-    $lbSharedLink.href = target.linkRecoverable ? artifactPath(target.id, "/open") : "#";
-    $lbSharedLink.onclick = (event) => {
-      if (!requireRecoverableLink(target)) event.preventDefault();
-    };
     $lbDownload.href = src + "?download=1";
     $lbDownload.setAttribute("download", target.filename);
     $lbPrev.hidden = items.length < 2;
@@ -3283,8 +3236,8 @@ export function dashboardHtml(): string {
     renderAll();
   });
 
-  document.getElementById("clearHostBtn").addEventListener("click", () => { state.host = ""; renderAll(); });
-  document.getElementById("clearProjBtn").addEventListener("click", () => { state.project = ""; renderAll(); });
+  document.getElementById("clearHostBtn").addEventListener("click", () => { setFilterToken("host", ""); renderAll(); });
+  document.getElementById("clearProjBtn").addEventListener("click", () => { setFilterToken("project", ""); renderAll(); });
   $mobileFab.addEventListener("click", () => setDrawer(!$rail.classList.contains("open")));
   document.getElementById("railClose").addEventListener("click", () => setDrawer(false));
   $drawerBackdrop.addEventListener("click", () => setDrawer(false));

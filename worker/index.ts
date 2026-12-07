@@ -25,7 +25,7 @@ import {
   type DashboardIndexEntry,
   type ReviewCountsSummary,
 } from "./dashboard-index";
-import { FAVICON_SVG, serveIconAsset } from "./icons";
+import { serveIconAsset } from "./icons";
 import { NOT_FOUND_HTML } from "./not-found";
 import { type ReviewMode } from "../shared/review";
 import {
@@ -286,12 +286,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     request.method === "GET" &&
     (url.pathname === "/favicon.svg" || url.pathname === "/favicon.ico")
   ) {
-    return serveFavicon();
+    return servePagebinLogo(request, env);
   }
 
   const iconMatch = /^\/icons\/([a-z0-9-]+)\.svg$/.exec(url.pathname);
 
   if (request.method === "GET" && iconMatch?.[1]) {
+    if (iconMatch[1] === "pagebin") {
+      return servePagebinLogo(request, env);
+    }
+
     return serveIconAsset(iconMatch[1]) ?? siteNotFound();
   }
 
@@ -2291,12 +2295,27 @@ function serveDashboard(): Response {
   });
 }
 
-function serveFavicon(): Response {
-  return new Response(FAVICON_SVG, {
+async function servePagebinLogo(request: Request, env: Env): Promise<Response> {
+  if (!env.ASSETS) return siteNotFound();
+
+  const asset = await env.ASSETS.fetch(new Request(new URL("/icons/pagebin.svg", request.url)));
+
+  if (!asset.ok) {
+    await asset.body?.cancel();
+
+    if (asset.status === 404) {
+      return siteNotFound();
+    }
+
+    return text("Asset temporarily unavailable\n", asset.status >= 500 ? asset.status : 502);
+  }
+
+  return new Response(asset.body, {
     status: 200,
     headers: {
       "Content-Type": "image/svg+xml; charset=utf-8",
       "Cache-Control": "public, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }

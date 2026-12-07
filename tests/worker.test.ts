@@ -1115,6 +1115,7 @@ describe("worker", () => {
       filename: "plan.html",
       id: published.id,
       review: true,
+      reviewMode: "owner",
       sandbox: "standard",
       size: 52,
       revision: 1,
@@ -2254,6 +2255,7 @@ describe("worker", () => {
 interface PublishFixtureOptions {
   sandbox?: "standard" | "strict";
   review?: boolean;
+  reviewMode?: "owner" | "shared";
   ttlSeconds?: string;
   attributes?: Record<string, string>;
 }
@@ -2293,6 +2295,7 @@ async function publishFixtureResponse(
     fields: {
       sandbox: options.sandbox ?? "standard",
       ...(options.review !== undefined ? { review: String(options.review) } : {}),
+      ...(options.reviewMode ? { reviewMode: options.reviewMode } : {}),
       ...(options.ttlSeconds ? { ttlSeconds: options.ttlSeconds } : {}),
       ...(options.attributes ? { attributes: JSON.stringify(options.attributes) } : {}),
     },
@@ -2484,6 +2487,7 @@ async function beginBundle(
   files: Record<string, string | Uint8Array>,
   id?: string,
   review?: boolean,
+  options: Record<string, ReviewRequestPayload> = {},
 ) {
   const manifest = Object.entries(files).map(([path, data]) => ({
     path,
@@ -2494,6 +2498,7 @@ async function beginBundle(
   const response = await uploadRequest(env, "/api/uploads", {
     ...(id ? { id } : {}),
     ...(review !== undefined ? { review } : {}),
+    ...options,
     entrypoint: Object.keys(files)[0],
     filename: Object.keys(files)[0],
     files: manifest,
@@ -3177,6 +3182,7 @@ describe("review API", () => {
     expect(payload).toEqual({
       review: { schemaVersion: 1, comments: [], decisions: [], updatedAt: null },
       version: 1,
+      mode: "owner",
     });
     expect(response.headers.get("Cache-Control")).toContain("no-store");
     expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
@@ -3546,7 +3552,7 @@ describe("review API", () => {
     );
 
     expect(removed.status).toBe(200);
-    expect(await removed.json()).toEqual({ deleted: true });
+    expect(await removed.json()).toEqual({ deleted: true, rev: expect.any(Number) });
   });
 
   test("ignores a decision write older than the same page's last write", async () => {
@@ -4180,6 +4186,1082 @@ describe("review API", () => {
     );
   });
 });
+
+describe("review modes", () => {
+  test("publishes shared review and rejects it outside the standard sandbox", async () => {
+    const env = createEnv();
+    const shared = await publishFixture(env, { reviewMode: "shared" });
+
+    expect(shared).toMatchObject({ review: true, reviewMode: "shared" });
+    expect(await readMetadataFixture(env, shared.id)).toMatchObject({ reviewMode: "shared" });
+
+    const owner = await publishFixture(env);
+
+    expect(owner).toMatchObject({ reviewMode: "owner" });
+
+    const strict = await publishFixtureResponse(env, { sandbox: "strict", reviewMode: "shared" });
+
+    expect(strict.status).toBe(400);
+    expect(await strict.json()).toEqual({
+      error: "Shared review mode requires the standard sandbox.",
+    });
+
+    expect(
+      (
+        await publishFixtureResponse(env, {
+          sandbox: "strict",
+          review: false,
+          reviewMode: "shared",
+        })
+      ).status,
+    ).toBe(201);
+
+    const strictOwner = await publishFixture(env, { sandbox: "strict" });
+
+    const strictPatch = await patchArtifact(env, strictOwner.id, { reviewMode: "shared" });
+
+    expect(strictPatch.status).toBe(400);
+    expect((await patchArtifact(env, owner.id, { reviewMode: "both" })).status).toBe(400);
+    expect((await patchArtifact(env, owner.id, { reissue: "yes" })).status).toBe(400);
+
+    const detail = await worker.fetch(
+      new Request(`https://pagebin.test/api/artifacts/${shared.id}`, {
+        headers: { Authorization: "Bearer publish-secret" },
+      }),
+      env as never,
+    );
+
+    expect(await detail.json()).toMatchObject({ review: true, reviewMode: "shared" });
+  });
+
+  test("keeps the mode across review toggles and requires a reissue to leave shared mode", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+
+    expect(await (await patchArtifact(env, published.id, { review: false })).json()).toMatchObject({
+      review: false,
+      reviewMode: "shared",
+    });
+    expect(await (await patchArtifact(env, published.id, { review: true })).json()).toMatchObject({
+      review: true,
+      reviewMode: "shared",
+    });
+
+    const refused = await patchArtifact(env, published.id, { reviewMode: "owner" });
+
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      error:
+        "Switching a shared artifact back to owner mode requires reissuing its viewer link (--reissue).",
+    });
+    expect(
+      (await patchArtifact(env, published.id, { reviewMode: "owner", reissue: false })).status,
+    ).toBe(409);
+
+    const reviewOff = await patchArtifact(env, published.id, { review: false });
+
+    expect(reviewOff.status).toBe(200);
+    expect(
+      (await patchArtifact(env, published.id, { review: true, reviewMode: "owner" })).status,
+    ).toBe(409);
+
+    const before = await readMetadataFixture(env, published.id);
+    const switched = await patchArtifact(env, published.id, { reviewMode: "owner", reissue: true });
+    const switchedPayload = (await switched.json()) as { reviewMode: string; url: string };
+    const after = await readMetadataFixture(env, published.id);
+
+    expect(switched.status).toBe(200);
+    expect(switchedPayload.reviewMode).toBe("owner");
+    expect(switchedPayload.url).toMatch(new RegExp(`/p/${published.id}/[A-Za-z0-9_-]+$`));
+    expect(switchedPayload.url).not.toBe(published.url);
+    expect(after.revision).toBe(before.revision + 1);
+    expect((await worker.fetch(new Request(published.url), env as never)).status).toBe(404);
+    expect((await worker.fetch(new Request(switchedPayload.url), env as never)).status).toBe(200);
+
+    const toShared = await patchArtifact(env, published.id, { reviewMode: "shared" });
+
+    expect(toShared.status).toBe(200);
+    expect(await toShared.json()).not.toHaveProperty("url");
+
+    const contentRefused = await updateFixtureResponse(
+      env,
+      published.id,
+      { contents: "<!doctype html><p>new</p>", filename: "plan.html" },
+      { reviewMode: "owner" },
+    );
+
+    expect(contentRefused.status).toBe(409);
+
+    const contentSwitched = await updateFixtureResponse(
+      env,
+      published.id,
+      { contents: "<!doctype html><p>new</p>", filename: "plan.html" },
+      { reviewMode: "owner", reissue: "true" },
+    );
+
+    const contentPayload = (await contentSwitched.json()) as {
+      reviewMode: string;
+      url: string;
+      version: number;
+    };
+
+    expect(contentSwitched.status).toBe(200);
+    expect(contentPayload).toMatchObject({ reviewMode: "owner", version: 2 });
+    expect((await worker.fetch(new Request(switchedPayload.url), env as never)).status).toBe(404);
+    expect((await worker.fetch(new Request(contentPayload.url), env as never)).status).toBe(200);
+
+    const plainUpdate = await updateFixtureResponse(env, published.id, {
+      contents: "<!doctype html><p>newer</p>",
+      filename: "plan.html",
+    });
+
+    expect(await plainUpdate.json()).not.toHaveProperty("url");
+  });
+
+  test("validates shared mode and the reissue guardrail for staged uploads", async () => {
+    const env = createEnv();
+
+    const pdf = await uploadRequest(env, "/api/uploads", {
+      reviewMode: "shared",
+      entrypoint: "paper.pdf",
+      filename: "paper.pdf",
+      files: [{ path: "paper.pdf", size: 4, sha256: "a".repeat(64) }],
+    });
+
+    expect(pdf.status).toBe(400);
+    expect(await pdf.json()).toEqual({
+      error: "Shared review mode is only supported for HTML/Markdown documents.",
+    });
+
+    const pdfReviewOff = await uploadRequest(env, "/api/uploads", {
+      review: false,
+      reviewMode: "shared",
+      entrypoint: "paper.pdf",
+      filename: "paper.pdf",
+      files: [{ path: "paper.pdf", size: 4, sha256: "a".repeat(64) }],
+    });
+
+    expect(pdfReviewOff.status).toBe(201);
+
+    const strict = await uploadRequest(env, "/api/uploads", {
+      sandbox: "strict",
+      reviewMode: "shared",
+      entrypoint: "index.html",
+      filename: "index.html",
+      files: [{ path: "index.html", size: 4, sha256: "a".repeat(64) }],
+    });
+
+    expect(strict.status).toBe(400);
+
+    const first = await beginBundle(env, { "index.html": "<p>one</p>" }, undefined, undefined, {
+      reviewMode: "shared",
+    });
+
+    const created = (await (await first.commit()).json()) as {
+      id: string;
+      url: string;
+      reviewMode: string;
+    };
+
+    expect(created.reviewMode).toBe("shared");
+
+    const refused = await uploadRequest(env, "/api/uploads", {
+      id: created.id,
+      reviewMode: "owner",
+      entrypoint: "index.html",
+      filename: "index.html",
+      files: [{ path: "index.html", size: 4, sha256: "a".repeat(64) }],
+    });
+
+    expect(refused.status).toBe(409);
+
+    const switching = await beginBundle(
+      env,
+      { "index.html": "<p>two</p>" },
+      created.id,
+      undefined,
+      {
+        reviewMode: "owner",
+        reissue: true,
+      },
+    );
+
+    const switched = (await (await switching.commit()).json()) as {
+      url: string;
+      rawUrl: string;
+      reviewMode: string;
+      version: number;
+    };
+
+    expect(switched).toMatchObject({ reviewMode: "owner", version: 2 });
+    expect(switched.url).not.toBe(created.url);
+    expect(switched.rawUrl).toContain(`/raw/${created.id}/`);
+    expect((await worker.fetch(new Request(created.url), env as never)).status).toBe(404);
+    expect((await worker.fetch(new Request(switched.url), env as never)).status).toBe(200);
+  });
+
+  test("shows and switches review modes from the dashboard without reading reviews", async () => {
+    const env = createEnv();
+    const shared = await publishFixture(env, { reviewMode: "shared" });
+    const owner = await publishFixture(env, { review: false });
+    let reviewReads = 0;
+    const originalGet = env.ARTIFACTS.get.bind(env.ARTIFACTS);
+
+    env.ARTIFACTS.get = async (key, options) => {
+      if (key.endsWith("/review.json")) reviewReads += 1;
+
+      return originalGet(key, options);
+    };
+
+    await reviewJsonRequest(
+      `https://pagebin.test/api/artifacts/${shared.id}/review/${viewerToken(shared.url)}/comments`,
+      "POST",
+      { anchor: null, body: "Keep", authorName: "Sarah" },
+      env,
+      "application/json",
+      { "X-PageBin-Author-Key": SARAH_KEY },
+    );
+
+    reviewReads = 0;
+
+    const list = await worker.fetch(
+      new Request("http://localhost/api/dashboard/artifacts"),
+      env as never,
+    );
+
+    const items = ((await list.json()) as { artifacts: Array<Record<string, unknown>> }).artifacts;
+
+    expect(reviewReads).toBe(0);
+    expect(items.find((item) => item.id === shared.id)).toMatchObject({
+      review: true,
+      reviewMode: "shared",
+    });
+    expect(items.find((item) => item.id === owner.id)).toMatchObject({
+      review: false,
+      reviewMode: "owner",
+    });
+
+    const dashboardPatch = (body: Record<string, ReviewRequestPayload>, mutation = true) =>
+      worker.fetch(
+        new Request(`http://localhost/api/dashboard/artifacts/${shared.id}/review`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            ...(mutation ? { "X-PageBin-Dashboard": "1" } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+        env as never,
+      );
+
+    expect((await dashboardPatch({ reviewMode: "owner", reissue: true }, false)).status).toBe(403);
+    expect((await dashboardPatch({ ttlSeconds: 60 })).status).toBe(400);
+    expect((await dashboardPatch({ reviewMode: "owner" })).status).toBe(409);
+
+    const switched = await dashboardPatch({ reviewMode: "owner", reissue: true });
+    const payload = (await switched.json()) as { reviewMode: string; url: string };
+
+    expect(switched.status).toBe(200);
+    expect(payload.reviewMode).toBe("owner");
+    expect((await worker.fetch(new Request(payload.url), env as never)).status).toBe(200);
+    expect((await worker.fetch(new Request(shared.url), env as never)).status).toBe(404);
+
+    const off = await dashboardPatch({ review: false });
+
+    expect(await off.json()).toMatchObject({ review: false, reviewMode: "owner" });
+
+    const html = await (await worker.fetch(new Request("http://localhost/"), env as never)).text();
+
+    expect(html).toContain("Shared comments");
+    expect(html).toContain("/review'");
+  });
+
+  test("passes the review mode to the viewer config and frame script", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+    const token = viewerToken(published.url);
+    const html = await (await worker.fetch(new Request(published.url), env as never)).text();
+
+    expect(html).toContain('"mode":"shared"');
+
+    const frame = await worker.fetch(
+      new Request(`https://pagebin.test/frame/${published.id}/${token}/v/1`),
+      env as never,
+    );
+
+    expect(await frame.text()).toContain('const REVIEW_MODE = "shared";');
+  });
+});
+
+describe("shared review API", () => {
+  test("polls with ETags that change with the review, version, and mode", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+    const base = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+
+    const empty = await worker.fetch(new Request(base), env as never);
+    const emptyTag = empty.headers.get("ETag");
+
+    expect(empty.status).toBe(200);
+    expect(emptyTag).toBe('"empty.v1.shared"');
+    expect(await empty.json()).toEqual({
+      review: { schemaVersion: 1, comments: [], decisions: [], updatedAt: null },
+      version: 1,
+      mode: "shared",
+    });
+
+    const notModified = await worker.fetch(
+      new Request(base, { headers: { "If-None-Match": emptyTag! } }),
+      env as never,
+    );
+
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("ETag")).toBe(emptyTag);
+    expect(notModified.headers.get("Cache-Control")).toContain("no-store");
+    expect(await notModified.text()).toBe("");
+
+    await createShared(base, env, SARAH_KEY, "Sarah", { anchor: null, body: "General" });
+
+    const changed = await worker.fetch(
+      new Request(base, { headers: { "If-None-Match": `W/${emptyTag}` } }),
+      env as never,
+    );
+
+    const changedTag = changed.headers.get("ETag")!;
+
+    expect(changed.status).toBe(200);
+    expect(changedTag).not.toBe(emptyTag);
+    expect(changedTag).toEndWith('.v1.shared"');
+    expect(
+      (
+        await worker.fetch(
+          new Request(base, { headers: { "If-None-Match": `"other", ${changedTag}` } }),
+          env as never,
+        )
+      ).status,
+    ).toBe(304);
+
+    await updateFixtureResponse(env, published.id, {
+      contents: "<!doctype html><p>v2</p>",
+      filename: "plan.html",
+    });
+
+    const afterUpdate = await worker.fetch(
+      new Request(base, { headers: { "If-None-Match": changedTag } }),
+      env as never,
+    );
+
+    expect(afterUpdate.status).toBe(200);
+    expect(afterUpdate.headers.get("ETag")).toEndWith('.v2.shared"');
+  });
+
+  test("requires named, keyed reviewers and enforces item ownership", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+    const base = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+    const anchor = { quote: "chosen", prefix: "", suffix: "", version: 1, hash: "#intro" };
+    const revs: number[] = [];
+
+    for (const [body, headers] of [
+      [{ anchor, body: "no name" }, { "X-PageBin-Author-Key": SARAH_KEY }],
+      [{ anchor, body: "no key", authorName: "Sarah" }, {}],
+      [{ anchor, body: "short key", authorName: "Sarah" }, { "X-PageBin-Author-Key": "short" }],
+      [{ anchor, body: "newline", authorName: "Sa\nrah" }, { "X-PageBin-Author-Key": SARAH_KEY }],
+      [{ anchor, body: "blank", authorName: "   " }, { "X-PageBin-Author-Key": SARAH_KEY }],
+      [
+        { anchor, body: "long", authorName: "x".repeat(REVIEW_LIMITS.authorName + 1) },
+        { "X-PageBin-Author-Key": SARAH_KEY },
+      ],
+      [
+        { anchor: { ...anchor, hash: "h".repeat(REVIEW_LIMITS.anchorHash + 1) }, body: "hash" },
+        { "X-PageBin-Author-Key": SARAH_KEY },
+      ],
+      [
+        { anchor: null, body: "bad version", authorName: "Sarah", version: 7 },
+        { "X-PageBin-Author-Key": SARAH_KEY },
+      ],
+    ] as const) {
+      const response = await reviewJsonRequest(`${base}/comments`, "POST", body, env, undefined, {
+        ...headers,
+      });
+
+      expect(response.status).toBe(400);
+    }
+
+    const created = await createShared(base, env, SARAH_KEY, " Sarah ", {
+      anchor,
+      body: "Explain this.",
+    });
+
+    revs.push(created.rev);
+
+    const comment = created.comment;
+    const sarahHash = await sha256ForTest(SARAH_KEY);
+
+    expect(comment).toMatchObject({
+      anchor,
+      author: { kind: "reviewer", id: `r_${sarahHash.slice(0, 12)}`, name: "Sarah" },
+      status: "open",
+    });
+    expect(JSON.stringify(created)).not.toContain(sarahHash);
+
+    const stored = await readReviewFixture(env, published.id);
+
+    expect(stored.comments[0]?.authorKeyHash).toBe(sarahHash);
+
+    const general = await createShared(base, env, LEE_KEY, "Lee", {
+      anchor: null,
+      body: "Overall",
+    });
+
+    revs.push(general.rev);
+    expect(general.comment).toMatchObject({ anchor: null, version: 1 });
+
+    const edit = (key: string | null, payload: Record<string, ReviewRequestPayload>) =>
+      reviewJsonRequest(
+        `${base}/comments/${comment.id}`,
+        "PATCH",
+        payload,
+        env,
+        undefined,
+        key ? { "X-PageBin-Author-Key": key } : {},
+      );
+
+    expect((await edit(LEE_KEY, { body: "hijack" })).status).toBe(403);
+    expect((await edit(null, { body: "hijack" })).status).toBe(403);
+
+    const edited = await edit(SARAH_KEY, { body: "Explain this edge case." });
+    const editedPayload = (await edited.json()) as { comment: { body: string }; rev: number };
+
+    expect(edited.status).toBe(200);
+    expect(editedPayload.comment.body).toBe("Explain this edge case.");
+    revs.push(editedPayload.rev);
+
+    const reply = await reviewJsonRequest(
+      `${base}/comments/${comment.id}/replies`,
+      "POST",
+      { body: "Agreed", authorName: "Lee" },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": LEE_KEY },
+    );
+
+    const replyPayload = (await reply.json()) as {
+      reply: { id: string; author: { name: string } };
+      comment: { replies: unknown[] };
+      rev: number;
+    };
+
+    expect(reply.status).toBe(201);
+    expect(replyPayload.reply.author.name).toBe("Lee");
+    expect(replyPayload.comment.replies).toHaveLength(1);
+    expect(JSON.stringify(replyPayload)).not.toContain("authorKeyHash");
+    revs.push(replyPayload.rev);
+
+    expect(
+      (
+        await reviewJsonRequest(
+          `${base}/comments/${comment.id}/replies`,
+          "POST",
+          { body: "anon" },
+          env,
+        )
+      ).status,
+    ).toBe(400);
+
+    const replyUrl = `${base}/comments/${comment.id}/replies/${replyPayload.reply.id}`;
+
+    expect(
+      (
+        await reviewJsonRequest(replyUrl, "PATCH", { body: "edited by Sarah" }, env, undefined, {
+          "X-PageBin-Author-Key": SARAH_KEY,
+        })
+      ).status,
+    ).toBe(403);
+
+    const replyEdit = await reviewJsonRequest(
+      replyUrl,
+      "PATCH",
+      { body: "Agreed!" },
+      env,
+      undefined,
+      {
+        "X-PageBin-Author-Key": LEE_KEY,
+      },
+    );
+
+    expect(replyEdit.status).toBe(200);
+    revs.push(((await replyEdit.json()) as { rev: number }).rev);
+
+    const blocked = await reviewDelete(`${base}/comments/${comment.id}`, env, SARAH_KEY);
+
+    expect(blocked.status).toBe(409);
+    expect((await reviewDelete(replyUrl, env, SARAH_KEY)).status).toBe(403);
+
+    const decision = await reviewJsonRequest(
+      `${base}/decisions/theme`,
+      "PUT",
+      {
+        id: "theme",
+        question: "Theme?",
+        controls: [{ name: "theme", type: "select", default: "light" }],
+        values: { theme: "dark" },
+        interacted: true,
+        answeredVersion: 1,
+      },
+      env,
+    );
+
+    expect(decision.status).toBe(403);
+    expect(await decision.json()).toEqual({
+      error: "Decisions are disabled in shared review mode.",
+    });
+
+    const replyDelete = await reviewDelete(replyUrl, env, LEE_KEY);
+
+    const replyDeletePayload = (await replyDelete.json()) as {
+      deleted: boolean;
+      comment: { replies: unknown[] };
+      rev: number;
+    };
+
+    expect(replyDelete.status).toBe(200);
+    expect(replyDeletePayload).toMatchObject({ deleted: true, comment: { replies: [] } });
+    revs.push(replyDeletePayload.rev);
+
+    expect((await reviewDelete(`${base}/comments/${comment.id}`, env, LEE_KEY)).status).toBe(403);
+
+    const deleted = await reviewDelete(`${base}/comments/${comment.id}`, env, SARAH_KEY);
+    const deletedPayload = (await deleted.json()) as { deleted: boolean; rev: number };
+
+    expect(deleted.status).toBe(200);
+    expect(deletedPayload.deleted).toBe(true);
+    revs.push(deletedPayload.rev);
+
+    expect(revs).toEqual([...revs].sort((left, right) => left - right));
+    expect(new Set(revs).size).toBe(revs.length);
+    expect((await readReviewFixture(env, published.id)).rev).toBe(revs.at(-1));
+  });
+
+  test("closes addressed threads and lets any named reviewer reopen with a reply", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+    const base = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+
+    const { comment } = await createShared(base, env, SARAH_KEY, "Sarah", {
+      anchor: null,
+      body: "Typo in intro",
+    });
+
+    const lee = await reviewJsonRequest(
+      `${base}/comments/${comment.id}/replies`,
+      "POST",
+      { body: "Also the title", authorName: "Lee" },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": LEE_KEY },
+    );
+
+    const leeReply = ((await lee.json()) as { reply: { id: string } }).reply;
+
+    const resolved = await publisherJson(env, published.id, "resolve", {
+      commentIds: [comment.id],
+      reply: "Fixed in v1",
+      authorName: "Maintainer",
+    });
+
+    const resolvedPayload = (await resolved.json()) as {
+      comments: Array<{
+        status: string;
+        replies: Array<{ author: { kind: string; id: string; name: string }; action: string }>;
+      }>;
+      rev: number;
+    };
+
+    expect(resolved.status).toBe(200);
+    expect(resolvedPayload.comments[0]).toMatchObject({ status: "addressed" });
+    expect(resolvedPayload.comments[0]?.replies.at(-1)).toMatchObject({
+      body: "Fixed in v1",
+      author: { kind: "publisher", id: "publisher", name: "Maintainer" },
+      action: "addressed",
+      version: 1,
+    });
+
+    const sarahEdit = await reviewJsonRequest(
+      `${base}/comments/${comment.id}`,
+      "PATCH",
+      { body: "Changed my mind" },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": SARAH_KEY },
+    );
+
+    expect(sarahEdit.status).toBe(409);
+
+    const leeReplyUrl = `${base}/comments/${comment.id}/replies/${leeReply.id}`;
+
+    expect(
+      (
+        await reviewJsonRequest(leeReplyUrl, "PATCH", { body: "edit" }, env, undefined, {
+          "X-PageBin-Author-Key": LEE_KEY,
+        })
+      ).status,
+    ).toBe(409);
+    expect((await reviewDelete(leeReplyUrl, env, LEE_KEY)).status).toBe(409);
+
+    expect(
+      (
+        await reviewJsonRequest(
+          `${base}/comments/${comment.id}`,
+          "PATCH",
+          { status: "open" },
+          env,
+          undefined,
+          {
+            "X-PageBin-Author-Key": LEE_KEY,
+          },
+        )
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await reviewJsonRequest(
+          `${base}/comments/${comment.id}`,
+          "PATCH",
+          { status: "open", body: "sneaky", authorName: "Sarah" },
+          env,
+          undefined,
+          { "X-PageBin-Author-Key": SARAH_KEY },
+        )
+      ).status,
+    ).toBe(409);
+
+    const reopened = await reviewJsonRequest(
+      `${base}/comments/${comment.id}`,
+      "PATCH",
+      { status: "open", authorName: "Lee", replyBody: "  Still wrong on mobile  " },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": LEE_KEY },
+    );
+
+    const reopenedPayload = (await reopened.json()) as {
+      comment: {
+        status: string;
+        body: string;
+        addressedAt?: string;
+        replies: Array<{ id: string; body: string; action?: string; author: { name: string } }>;
+      };
+      rev: number;
+    };
+
+    expect(reopened.status).toBe(200);
+    expect(reopenedPayload.rev).toBeGreaterThan(resolvedPayload.rev);
+    expect(reopenedPayload.comment).toMatchObject({ status: "open", body: "Typo in intro" });
+    expect(reopenedPayload.comment.addressedAt).toBeUndefined();
+    expect(reopenedPayload.comment.replies.at(-1)).toMatchObject({
+      body: "Still wrong on mobile",
+      action: "reopened",
+      version: 1,
+      author: { name: "Lee" },
+    });
+
+    const statusReply = reopenedPayload.comment.replies.at(-1)!;
+
+    expect(
+      (
+        await reviewJsonRequest(
+          `${base}/comments/${comment.id}/replies/${statusReply.id}`,
+          "PATCH",
+          { body: "rewrite history" },
+          env,
+          undefined,
+          { "X-PageBin-Author-Key": LEE_KEY },
+        )
+      ).status,
+    ).toBe(409);
+
+    await publisherJson(env, published.id, "resolve", { commentIds: [comment.id] });
+
+    const defaultReopen = await reviewJsonRequest(
+      `${base}/comments/${comment.id}`,
+      "PATCH",
+      { status: "open", authorName: "Sarah" },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": SARAH_KEY },
+    );
+
+    expect(
+      (
+        (await defaultReopen.json()) as { comment: { replies: Array<{ body: string }> } }
+      ).comment.replies.at(-1)?.body,
+    ).toBe("Reopened");
+
+    expect((await reviewDelete(`${base}/comments/${comment.id}`, env, SARAH_KEY)).status).toBe(409);
+  });
+
+  test("lets the publisher read, reply to, and moderate shared comments", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+    const base = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+    const now = new Date().toISOString();
+
+    await env.ARTIFACTS.put(
+      `artifacts/${published.id}/review.json`,
+      JSON.stringify({
+        schemaVersion: 1,
+        comments: [
+          {
+            id: "legacy-comment",
+            anchor: { quote: "old", prefix: "", suffix: "", version: 1 },
+            body: "From owner mode",
+            status: "open",
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        decisions: [
+          {
+            id: "theme",
+            question: "Theme?",
+            controls: [{ name: "theme", type: "select", default: "light" }],
+            values: { theme: "dark" },
+            interacted: true,
+            answeredVersion: 1,
+            updatedAt: now,
+            lastWrite: { page: "page-one-x", n: 1 },
+          },
+        ],
+        updatedAt: now,
+      }),
+    );
+
+    const viewer = (await (await worker.fetch(new Request(base), env as never)).json()) as {
+      review: ReviewRecord;
+    };
+
+    expect(viewer.review.decisions).toEqual([]);
+
+    expect(
+      (
+        await reviewJsonRequest(
+          `${base}/comments/legacy-comment`,
+          "PATCH",
+          { body: "taken over" },
+          env,
+          undefined,
+          { "X-PageBin-Author-Key": SARAH_KEY },
+        )
+      ).status,
+    ).toBe(403);
+    expect((await reviewDelete(`${base}/comments/legacy-comment`, env, SARAH_KEY)).status).toBe(
+      403,
+    );
+
+    const { comment } = await createShared(base, env, SARAH_KEY, "Sarah", {
+      anchor: null,
+      body: "Question",
+    });
+
+    const unauthorized = await worker.fetch(
+      new Request(
+        `https://pagebin.test/api/artifacts/${published.id}/review/comments/${comment.id}`,
+        {
+          method: "DELETE",
+        },
+      ),
+      env as never,
+    );
+
+    expect(unauthorized.status).toBe(401);
+
+    const reply = await publisherJson(env, published.id, "reply", {
+      commentId: comment.id,
+      body: "Answered in section 2",
+    });
+
+    const replyPayload = (await reply.json()) as {
+      reply: { author: { kind: string; name: string }; version: number; action?: string };
+      comment: { status: string; replies: unknown[] };
+      rev: number;
+    };
+
+    expect(reply.status).toBe(201);
+    expect(replyPayload.reply).toMatchObject({
+      author: { kind: "publisher", name: "Author" },
+      version: 1,
+    });
+    expect(replyPayload.reply.action).toBeUndefined();
+    expect(replyPayload.comment).toMatchObject({ status: "open" });
+
+    for (const body of [
+      { commentId: comment.id, body: "   " },
+      { commentId: "missing-comment", body: "x" },
+      { commentId: comment.id, body: "x", authorName: "a\u0007b" },
+      { commentId: comment.id, body: "x", extra: true },
+    ]) {
+      expect([400, 404]).toContain((await publisherJson(env, published.id, "reply", body)).status);
+    }
+
+    const review = await publisherReview(env, published.id);
+
+    expect(review).toMatchObject({ reviewMode: "shared" });
+    expect(review.review.decisions).toHaveLength(1);
+    expect(JSON.stringify(review)).not.toContain("authorKeyHash");
+    expect(JSON.stringify(review)).not.toContain("lastWrite");
+
+    const moderated = await worker.fetch(
+      new Request(
+        `https://pagebin.test/api/artifacts/${published.id}/review/comments/${comment.id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: "Bearer publish-secret" },
+        },
+      ),
+      env as never,
+    );
+
+    expect(moderated.status).toBe(200);
+    expect(await moderated.json()).toEqual({
+      deleted: true,
+      id: comment.id,
+      rev: replyPayload.rev + 1,
+    });
+
+    const again = await worker.fetch(
+      new Request(
+        `https://pagebin.test/api/artifacts/${published.id}/review/comments/${comment.id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: "Bearer publish-secret" },
+        },
+      ),
+      env as never,
+    );
+
+    expect(again.status).toBe(404);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request(`https://page-bin.com/api/artifacts/${published.id}/review/reply`, {
+            method: "POST",
+            headers: { Authorization: "Bearer publish-secret" },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(421);
+  });
+
+  test("keeps owner mode open to anonymous readers while closing addressed threads", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    const base = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+
+    const named = await reviewJsonRequest(
+      `${base}/comments`,
+      "POST",
+      { anchor: null, body: "General note", authorName: "Me" },
+      env,
+    );
+
+    const namedPayload = (await named.json()) as {
+      comment: { id: string; author: { id: string; name: string } };
+    };
+
+    expect(named.status).toBe(201);
+    expect(namedPayload.comment.author).toEqual({ kind: "reviewer", id: "reviewer", name: "Me" });
+
+    const reply = await reviewJsonRequest(
+      `${base}/comments/${namedPayload.comment.id}/replies`,
+      "POST",
+      { body: "Follow-up" },
+      env,
+    );
+
+    expect(reply.status).toBe(201);
+    expect(((await reply.json()) as { reply: object }).reply).not.toHaveProperty("author");
+
+    await publisherJson(env, published.id, "resolve", { commentIds: [namedPayload.comment.id] });
+
+    expect(
+      (
+        await reviewJsonRequest(
+          `${base}/comments/${namedPayload.comment.id}`,
+          "PATCH",
+          { body: "edit while addressed" },
+          env,
+        )
+      ).status,
+    ).toBe(409);
+
+    const reopened = await reviewJsonRequest(
+      `${base}/comments/${namedPayload.comment.id}`,
+      "PATCH",
+      { status: "open" },
+      env,
+    );
+
+    const reopenedComment = ((await reopened.json()) as { comment: { replies: unknown[] } })
+      .comment;
+
+    expect(reopened.status).toBe(200);
+    expect(reopenedComment.replies).toHaveLength(1);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request(`${base}/comments/${namedPayload.comment.id}`, { method: "DELETE" }),
+          env as never,
+        )
+      ).status,
+    ).toBe(200);
+  });
+
+  test("counts replies toward the review item cap", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { reviewMode: "shared" });
+    const base = `https://pagebin.test/api/artifacts/${published.id}/review/${viewerToken(published.url)}`;
+    const now = new Date().toISOString();
+
+    const comments = Array.from({ length: REVIEW_LIMITS.comments - 1 }, (_, index) => ({
+      id: `comment-${index}`,
+      anchor: null,
+      body: "body",
+      status: "open",
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+      ...(index === 0
+        ? {
+            replies: [{ id: "reply-0", body: "reply", version: 1, createdAt: now, updatedAt: now }],
+          }
+        : {}),
+    }));
+
+    await env.ARTIFACTS.put(
+      `artifacts/${published.id}/review.json`,
+      JSON.stringify({ schemaVersion: 1, rev: 9, comments, decisions: [], updatedAt: now }),
+    );
+
+    const comment = await reviewJsonRequest(
+      `${base}/comments`,
+      "POST",
+      { anchor: null, body: "one more", authorName: "Sarah" },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": SARAH_KEY },
+    );
+
+    expect(comment.status).toBe(413);
+
+    const reply = await reviewJsonRequest(
+      `${base}/comments/comment-1/replies`,
+      "POST",
+      { body: "one more", authorName: "Sarah" },
+      env,
+      undefined,
+      { "X-PageBin-Author-Key": SARAH_KEY },
+    );
+
+    expect(reply.status).toBe(413);
+    expect(
+      (
+        await publisherJson(env, published.id, "resolve", {
+          commentIds: ["comment-1"],
+          reply: "done",
+        })
+      ).status,
+    ).toBe(413);
+
+    const resolved = await publisherJson(env, published.id, "resolve", {
+      commentIds: ["comment-1"],
+      reply: "   ",
+    });
+
+    expect(resolved.status).toBe(200);
+    expect(((await resolved.json()) as { rev: number }).rev).toBe(10);
+  });
+});
+
+const SARAH_KEY = "sarah-key-0123456789abcdef";
+
+const LEE_KEY = "lee-key-fedcba9876543210";
+
+interface SharedCommentPayload {
+  comment: { id: string; anchor: unknown; version?: number };
+  rev: number;
+}
+
+async function createShared(
+  base: string,
+  env: TestEnv,
+  key: string,
+  authorName: string,
+  body: Record<string, ReviewRequestPayload>,
+): Promise<SharedCommentPayload> {
+  const response = await reviewJsonRequest(
+    `${base}/comments`,
+    "POST",
+    { ...body, authorName },
+    env,
+    undefined,
+    { "X-PageBin-Author-Key": key },
+  );
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as SharedCommentPayload;
+}
+
+async function reviewDelete(url: string, env: TestEnv, key: string): Promise<Response> {
+  return worker.fetch(
+    new Request(url, { method: "DELETE", headers: { "X-PageBin-Author-Key": key } }),
+    env as never,
+  );
+}
+
+async function publisherJson(
+  env: TestEnv,
+  id: string,
+  action: "resolve" | "reply",
+  payload: Record<string, ReviewRequestPayload>,
+): Promise<Response> {
+  return reviewJsonRequest(
+    `https://pagebin.test/api/artifacts/${id}/review/${action}`,
+    "POST",
+    payload,
+    env,
+    undefined,
+    { Authorization: "Bearer publish-secret" },
+  );
+}
+
+async function patchArtifact(
+  env: TestEnv,
+  id: string,
+  payload: Record<string, ReviewRequestPayload>,
+): Promise<Response> {
+  return worker.fetch(
+    new Request(`https://pagebin.test/api/artifacts/${id}`, {
+      method: "PATCH",
+      headers: { Authorization: "Bearer publish-secret", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+    env as never,
+  );
+}
+
+async function readReviewFixture(env: TestEnv, id: string): Promise<ReviewRecord> {
+  const object = await env.ARTIFACTS.get(`artifacts/${id}/review.json`);
+
+  if (!object) throw new Error(`Missing review for ${id}.`);
+
+  return JSON.parse(await object.text());
+}
 
 async function reviewJsonRequest(
   url: string,

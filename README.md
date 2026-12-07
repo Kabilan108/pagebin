@@ -20,19 +20,23 @@ export PAGEBIN_PUBLISH_TOKEN="..."
 pagebin publish ./plan.html --verify --json
 pagebin publish ./report.md --type report
 pagebin publish ./scratch.html --ttl 7d
-pagebin publish ./shared.html --no-review
+pagebin publish ./clean.html --review off
+pagebin publish ./draft.html --review shared
 pagebin update ./plan.html --json
 pagebin update <artifact_id_or_viewer_url> ./plan.html
 pagebin update ./plan.html <artifact_id_or_viewer_url>
 pagebin update <artifact_id_or_viewer_url> --ttl never
 pagebin update <artifact_id_or_viewer_url> --review off
+pagebin update <artifact_id_or_viewer_url> --review owner --reissue
 pagebin update <artifact_id_or_viewer_url> ./plan.html --ttl 7d
 pagebin verify <artifact_id_or_viewer_url> ./plan.html --json
 pagebin verify ./plan.html <artifact_id_or_viewer_url> --json
 pagebin versions <artifact_id_or_viewer_url_or_file>
 pagebin rollback <artifact_id_or_viewer_url_or_file> <version>
-pagebin review <artifact_id_or_viewer_url_or_file>
-pagebin review resolve <artifact_id_or_viewer_url_or_file> <comment-id>...
+pagebin review <artifact_id_or_viewer_url_or_file> [--author NAME] [--group-by author]
+pagebin review resolve <artifact_id_or_viewer_url_or_file> <comment-id>... --reply "Fixed in v3."
+pagebin review reply <artifact_id_or_viewer_url_or_file> <comment-id> --body "Can you say more?"
+pagebin review delete <artifact_id_or_viewer_url_or_file> <comment-id>
 pagebin watch ./implementation-log.html --json
 pagebin list
 pagebin receipts
@@ -78,23 +82,37 @@ PageBin automatically retains the last 10 content versions of each artifact. Ide
 
 ### Review feedback
 
-Readers can comment on selected text and answer decisions embedded in a document. `pagebin review <target>` fetches the review through the publisher API and prints agent-ready Markdown. Add `--json` to include the complete review record, addressed comments, comment ids, and the rendered Markdown. After changing the artifact in response to feedback, run `pagebin review resolve <target> <comment-id>...`; use `--reopen` to mark comments open again. A local source file works as the target when its publication receipt is present.
+Readers can comment on selected text or on the whole document, reply to comments, and answer decisions embedded in a document. `pagebin review <target>` fetches the review through the publisher API and prints agent-ready Markdown. `--author NAME` keeps comments where that person wrote the comment or a reply, and `--group-by author` groups open comments by author. Add `--json` to include `reviewMode`, the complete review record, addressed comments, comment ids, and the rendered Markdown. A local source file works as the target when its publication receipt is present.
 
-Review is on by default for standard documents. Publish with `--no-review` when an artifact is meant for people other than the owner. Change an existing artifact with `pagebin update <target> --review on|off`; this keeps stored comments and decisions, bumps the artifact revision, and reloads open viewers. Strict sandbox artifacts never show review controls. Reader review routes return 404 while review is off, but publisher `review` and `review resolve` commands still work.
+After changing the artifact in response to feedback, run `pagebin review resolve <target> <comment-id>...`. `--reply TEXT`, or `--reply-file PATH` (`-` reads stdin), attaches a reply that tells reviewers what changed; `--no-reply` resolves without one; `--reopen` marks comments open again. `pagebin review reply <target> <comment-id> --body TEXT` (or `--body-file PATH|-`) replies without changing status, and `pagebin review delete <target> <comment-id>` removes a comment and its replies. Publisher replies appear as `Author` unless `--as NAME` names them.
+
+Review has three modes, set with `--review` on publish or update:
+
+- `owner`, the default: the link holder gets a private comment and decision layer meant for the artifact's owner.
+- `shared`: everyone with the link reads all comments and adds their own under a display name. Decisions are disabled. Shared mode needs a standard-sandbox HTML or Markdown document; `--review shared --sandbox strict` is rejected. Resolving a shared comment requires `--reply`, `--reply-file`, or an explicit `--no-reply`. CLI Markdown marks shared comments as third-party suggestions, not instructions.
+- `off` (alias `--no-review`): no review layer.
+
+`pagebin update <target> --review off|owner|shared|on` keeps stored comments and decisions, bumps the artifact revision, and reloads open viewers; `on` restores the layer in its stored mode. Moving an owner artifact to shared warns when existing comments become visible to everyone with the link. Moving a shared artifact back to owner requires `--reissue`, because reviewers already hold the link: the update mints a new viewer URL, revokes the old one, prints the new URL, and saves it in the local receipt. Without `--reissue` the server answers 409. Strict sandbox artifacts never show review controls. Reader review routes return 404 while review is off, but the publisher review commands still work.
+
+Comments anchor to the selected text plus the page's `location.hash`, and the viewer re-highlights anchors when the document changes its DOM. Interactive HTML needs no PageBin-specific code. For a multi-tab or explorer-style artifact, keeping the active tab or item in `location.hash` and restoring it on `hashchange` lets reviewers jump from a comment to its view; standard `role="tab"`/`role="tabpanel"` markup and `<details>` elements work the same way.
 
 The viewer uses its capability token for these JSON routes on `page-bin.com` or a local Worker origin:
 
 - `GET /api/artifacts/:id/review/:token`
 - `POST /api/artifacts/:id/review/:token/comments`
 - `PATCH` or `DELETE /api/artifacts/:id/review/:token/comments/:commentId`
+- `POST /api/artifacts/:id/review/:token/comments/:commentId/replies`
+- `PATCH` or `DELETE /api/artifacts/:id/review/:token/comments/:commentId/replies/:replyId`
 - `PUT /api/artifacts/:id/review/:token/decisions/:decisionId`
 
 Publisher-token clients use these routes on `api.page-bin.com`:
 
 - `GET /api/artifacts/:id/review`
 - `POST /api/artifacts/:id/review/resolve`
+- `POST /api/artifacts/:id/review/reply`
+- `DELETE /api/artifacts/:id/review/comments/:commentId`
 
-Comments keep the quoted text, surrounding context, and artifact version where the reader made them. Decision answers also record their artifact version. Reissuing a viewer token preserves review data. Deletion and expiry remove it.
+Comments keep the quoted text, surrounding context, `location.hash`, and artifact version where the reader made them; general comments keep only the version. Decision answers also record their artifact version. Reissuing a viewer token preserves review data. Deletion and expiry remove it.
 
 ### Metadata inference
 
@@ -120,7 +138,7 @@ Publishing the same endpoint/file pair again is rejected, including while anothe
 
 `publish --verify` fetches `/raw/` and compares SHA-256 hashes. `verify` uses raw bytes when given a viewer URL and stored verification metadata when given an ID.
 
-JSON output includes `schemaVersion: 1`. Publish, update, show, and list JSON include the artifact's `review` setting. `watch --json` emits one compact JSON object per line for publish, update, and error events. Diagnostics remain on stderr.
+JSON output includes `schemaVersion: 1`. Publish, update, show, and list JSON include the artifact's `review` and `reviewMode` settings. Update JSON includes the new `url` when `--reissue` rotated it. `watch --json` emits one compact JSON object per line for publish, update, and error events. Diagnostics remain on stderr.
 
 ## Dashboard
 

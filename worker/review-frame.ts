@@ -1,4 +1,4 @@
-import { REVIEW_LIMITS } from "../shared/review";
+import { REVIEW_LIMITS, type ReviewMode } from "../shared/review";
 
 // Runs inside every standard document frame, before the artifact's own scripts.
 //
@@ -13,26 +13,31 @@ import { REVIEW_LIMITS } from "../shared/review";
 //   pb:ping                                       ask for pb:ready again
 //   pb:highlights       { items: [{ id, anchor, state }] }
 //   pb:draft            { anchor | null }         provisional highlight while composing
-//   pb:jump             { id }                    scroll to a highlight and emphasise it
-//   pb:jump-decision    { id }
+//   pb:jump             { id, hash? }             show a highlight, following its hash route first
+//   pb:jump-decision    { id }                    owner mode only
 //   pb:active           { id | null }             mark one comment's highlight as selected
-//   pb:decisions-apply  { values: { [id]: { [name]: value } } }  restore answers, then describe
+//   pb:decisions-apply  { values: { [id]: { [name]: value } } }  owner mode only
 //   pb:clear-selection
 // Frame -> viewer
 //   pb:ready            { path }
 //   pb:selection        { anchor | null, rect, end, start }
 //   pb:tab              { anchor, rect, end, start }  Tab pressed with text selected
-//   pb:resolved         { results: [{ id, found, start }] }
-//   pb:highlight-click  { id | null, rect, end }  id is null for a click outside every highlight
+//   pb:resolved         { results: [{ id, state, found, start }] }  sent when results change
+//   pb:jump-result      { id, ok }                ok is false when the text could not be shown
+//   pb:highlight-click  { id | null, ids, rect, end }  ids lists nested highlights, innermost first
 //   pb:active-rect      { id, rect, end, visible }  the selected highlight moved; visible is false
 //                                                 once no fragment shows in the frame viewport
 //   pb:decisions        { decisions: [{ id, question, start, controls, values, notOffered }] }
 //   pb:decision-input   { id, name, values }
 //
-// Anchors are { quote, prefix, suffix }; the viewer stamps the version. Text is compared after
-// collapsing whitespace so a quote survives re-rendering. Decisions are [data-pb-decision]
-// sections whose control names are the decision id or "<id>:<suffix>"; the authored default
-// is the agent's recommendation.
+// Anchors are { quote, prefix, suffix, hash? }; the viewer stamps the version. hash is the
+// frame's location.hash when the text was selected, so single-page apps that route by hash can
+// be navigated back to it. Text is compared after collapsing whitespace so a quote survives
+// re-rendering. Decisions are [data-pb-decision] sections whose control names are the decision
+// id or "<id>:<suffix>"; the authored default is the agent's recommendation.
+//
+// Highlights follow the document: a MutationObserver re-runs reconciliation when the artifact
+// re-renders, and reconciliation leaves the marks alone when they already match the anchors.
 const EXTERNAL_LINK_SCRIPT_BODY = `
   const navigatesFrame = (link) => ["", "_self", "_top", "_parent"].includes((link.getAttribute("target") || "").toLowerCase());
   addEventListener("click", (event) => {
@@ -46,22 +51,145 @@ const EXTERNAL_LINK_SCRIPT_BODY = `
   });
 `;
 
+export interface QuoteLocation {
+  ns: number;
+  ne: number;
+  score: number;
+}
+
+// Finds the occurrence of quote in norm whose surroundings best match the anchor's context.
+// score counts matching context characters, up to `context` on each side. Embedded in the
+// frame script.
+export function locateQuote(
+  norm: string,
+  quote: string,
+  prefix: string,
+  suffix: string,
+  context: number,
+): QuoteLocation | null {
+  if (!quote) return null;
+
+  const wantedBefore = prefix.slice(-context);
+  const wantedAfter = suffix.slice(0, context);
+  let best: QuoteLocation | null = null;
+
+  for (let at = norm.indexOf(quote); at !== -1; at = norm.indexOf(quote, at + 1)) {
+    const before = norm.slice(Math.max(0, at - context), at);
+    const after = norm.slice(at + quote.length, at + quote.length + context);
+    let score = 0;
+
+    while (
+      score < before.length &&
+      score < wantedBefore.length &&
+      before[before.length - 1 - score] === wantedBefore[wantedBefore.length - 1 - score]
+    ) {
+      score += 1;
+    }
+
+    let head = 0;
+
+    while (head < after.length && head < wantedAfter.length && after[head] === wantedAfter[head]) {
+      head += 1;
+    }
+
+    score += head;
+
+    if (!best || score > best.score) best = { ns: at, ne: at + quote.length, score };
+  }
+
+  return best;
+}
+
+// A match for an anchor made on another hash route only counts when its context agrees, so a
+// short quote such as an item id is not highlighted in a navigation list that repeats it.
+// Embedded in the frame script.
+export function contextIsStrong(score: number, contextLength: number): boolean {
+  return contextLength > 0 && score >= Math.min(12, contextLength);
+}
+
+export type FrameAnchorState = "found" | "elsewhere" | "missing";
+
+// offView: the anchor was made on another hash route. hidden: every mark is out of the layout,
+// as in a closed <details> or an inactive tab. Text that is hidden on the anchor's own route
+// still counts as found, because a jump can reveal it. Embedded in the frame script.
+export function anchorStateFor(
+  marked: boolean,
+  offView: boolean,
+  hidden: boolean,
+): FrameAnchorState {
+  if (!marked) return offView ? "elsewhere" : "missing";
+
+  return hidden && offView ? "elsewhere" : "found";
+}
+
+export interface ReapplyBudget {
+  wait: (now: number) => number;
+  record: (now: number) => boolean;
+  reset: () => void;
+}
+
+// Bounds how often document mutations may rewrite the marks. An artifact that re-renders in
+// response to the marks themselves would otherwise ping-pong forever; past `limit` rewrites in
+// `windowMs` the observer backs off, doubling up to maxBackoffMs, until the reader interacts.
+// record returns true when it started a backoff. Embedded in the frame script.
+export function createReapplyBudget(
+  limit: number,
+  windowMs: number,
+  maxBackoffMs: number,
+): ReapplyBudget {
+  let times: number[] = [];
+  let backoff = 0;
+  let until = 0;
+
+  return {
+    wait: (now) => Math.max(0, until - now),
+    record: (now) => {
+      times = times.filter((time) => now - time < windowMs);
+      times.push(now);
+
+      if (times.length <= limit) return false;
+
+      backoff = Math.min(maxBackoffMs, backoff ? backoff * 2 : windowMs);
+      until = now + backoff;
+      times = [];
+
+      return true;
+    },
+    reset: () => {
+      times = [];
+      backoff = 0;
+      until = 0;
+    },
+  };
+}
+
 const REVIEW_FRAME_SCRIPT_BODY = `
   if (window.parent === window) return;
 
   const CONTEXT = 32;
   const DEBOUNCE_MS = 140;
-  const SKIPPED = "script,style,noscript,textarea,select,option,template,svg,[data-pagebin]";
+  const RECONCILE_DELAY_MS = 90;
+  const SETTLE_QUIET_MS = 80;
+  const SETTLE_MAX_MS = 600;
+  const SHARED = REVIEW_MODE === "shared";
+  const MARK = "mark[data-pb-id]";
+  const SKIPPED = "script,style,noscript,textarea,select,option,template,svg,[contenteditable],[data-pagebin]";
   const CONTROL_SELECTOR = "input,select,textarea";
   const EDITABLE = "input,textarea,select,[contenteditable]:not([contenteditable=false]),[contenteditable]:not([contenteditable=false]) *";
+  const OBSERVED = { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden", "open", "aria-hidden", "aria-selected", "aria-expanded"] };
 
   const post = (message) => window.parent.postMessage(message, VIEWER_ORIGIN);
   const root = () => document.body;
+  const isSpace = (ch) => ch.trim() === "";
+  const isString = (value) => typeof value === "string";
 
   // ---- text index ----
+  // marked maps each highlight id to the raw range its marks cover and the non-space characters
+  // inside them, so reconciliation can tell whether the marks already match the anchors.
   function textIndex() {
     const nodes = [];
     const starts = new Map();
+    const marked = new Map();
     let raw = "";
     const body = root();
     if (body) {
@@ -70,9 +198,25 @@ const REVIEW_FRAME_SCRIPT_BODY = `
       });
       let node;
       while ((node = walker.nextNode())) {
-        nodes.push({ node, start: raw.length });
-        starts.set(node, raw.length);
+        const start = raw.length;
+        nodes.push({ node, start });
+        starts.set(node, start);
         raw += node.data;
+        let weight = -1;
+        for (let mark = node.parentElement.closest(MARK); mark; mark = mark.parentElement && mark.parentElement.closest(MARK)) {
+          if (weight === -1) weight = [...node.data].filter((ch) => !isSpace(ch)).length;
+          const id = mark.dataset.pbId;
+          const markState = mark.dataset.pbState || "open";
+          const range = marked.get(id);
+          if (!range) {
+            marked.set(id, { rs: start, re: raw.length, state: markState, weight });
+            continue;
+          }
+          range.rs = Math.min(range.rs, start);
+          range.re = Math.max(range.re, raw.length);
+          range.weight += weight;
+          if (range.state !== markState) range.state = "mixed";
+        }
       }
     }
     let norm = "";
@@ -82,7 +226,7 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     let runStart = 0;
     for (let i = 0; i < raw.length; i++) {
       const ch = raw[i];
-      if (/\\s/.test(ch)) {
+      if (isSpace(ch)) {
         if (!pendingSpace) runStart = i;
         pendingSpace = norm.length > 0;
         rawToNorm[i] = norm.length;
@@ -97,7 +241,7 @@ const REVIEW_FRAME_SCRIPT_BODY = `
       norm += ch;
       normToRaw.push(i);
     }
-    return { nodes, starts, raw, norm, normToRaw, rawToNorm };
+    return { nodes, starts, marked, raw, norm, normToRaw, rawToNorm };
   }
 
   function rawOffset(container, offset, idx) {
@@ -113,12 +257,57 @@ const REVIEW_FRAME_SCRIPT_BODY = `
 
   const normAt = (rawIndex, idx) => (rawIndex < idx.raw.length ? idx.rawToNorm[rawIndex] : idx.norm.length);
 
+  // The raw range of a normalized span, trimmed so marks start and end on visible characters.
+  function rawRange(ns, ne, idx) {
+    let rs = idx.normToRaw[ns];
+    let re = idx.normToRaw[ne - 1] + 1;
+    while (rs < re && isSpace(idx.raw[rs])) rs++;
+    while (re > rs && isSpace(idx.raw[re - 1])) re--;
+    return re > rs ? { rs, re } : null;
+  }
+
   const LETTER = /[\\p{L}\\p{N}_]/u;
   function wordCharAt(text, i) {
     const ch = text[i];
     if (ch === undefined) return false;
     if (LETTER.test(ch)) return true;
     return (ch === "'" || ch === "\\u2019") && LETTER.test(text[i - 1] || "") && LETTER.test(text[i + 1] || "");
+  }
+
+  // The text node holding a normalized character, by binary search over the index.
+  function nodeAtNorm(i, idx) {
+    const rawIndex = idx.normToRaw[i];
+    let low = 0;
+    let high = idx.nodes.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (idx.nodes[mid].start <= rawIndex) low = mid;
+      else high = mid - 1;
+    }
+    return idx.nodes[low] ? idx.nodes[low].node : null;
+  }
+
+  const blockCache = new Map();
+  function blockOf(node) {
+    let el = node.parentElement;
+    while (el && el !== document.body) {
+      if (!blockCache.has(el)) {
+        const display = getComputedStyle(el).display;
+        blockCache.set(el, !display.startsWith("inline") && display !== "contents");
+      }
+      if (blockCache.get(el)) return el;
+      el = el.parentElement;
+    }
+    return el;
+  }
+
+  // Markup such as <h2>id</h2><p>The…</p> has no space between blocks, so a word only grows
+  // across characters that share a block.
+  function sameWord(a, b, idx) {
+    if (!wordCharAt(idx.norm, a) || !wordCharAt(idx.norm, b)) return false;
+    const left = nodeAtNorm(a, idx);
+    const right = nodeAtNorm(b, idx);
+    return left === right || (!!left && !!right && blockOf(left) === blockOf(right));
   }
 
   function pickRect(r) {
@@ -139,106 +328,243 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     while (ne > ns && idx.norm[ne - 1] === " ") ne--;
     if (ne - ns < 1) return null;
     // Anchors cover whole words, so a drag that clips a word still quotes something readable.
-    while (ns > 0 && wordCharAt(idx.norm, ns - 1) && wordCharAt(idx.norm, ns)) ns--;
-    while (ne < idx.norm.length && wordCharAt(idx.norm, ne - 1) && wordCharAt(idx.norm, ne)) ne++;
+    while (ns > 0 && sameWord(ns - 1, ns, idx)) ns--;
+    while (ne < idx.norm.length && sameWord(ne - 1, ne, idx)) ne++;
+    blockCache.clear();
     if (ne - ns > QUOTE_LIMIT) ne = ns + QUOTE_LIMIT;
     const rects = range.getClientRects();
+    const anchor = {
+      quote: idx.norm.slice(ns, ne),
+      prefix: idx.norm.slice(Math.max(0, ns - CONTEXT), ns),
+      suffix: idx.norm.slice(ne, ne + CONTEXT),
+    };
+    if (location.hash) anchor.hash = location.hash.slice(0, HASH_LIMIT);
     return {
-      anchor: {
-        quote: idx.norm.slice(ns, ne),
-        prefix: idx.norm.slice(Math.max(0, ns - CONTEXT), ns),
-        suffix: idx.norm.slice(ne, ne + CONTEXT),
-      },
+      anchor,
       rect: pickRect(range.getBoundingClientRect()),
       end: pickRect(rects[rects.length - 1] || range.getBoundingClientRect()),
       start: ns,
     };
   }
 
-  function overlapTail(a, b) {
-    let n = 0;
-    while (n < a.length && n < b.length && a[a.length - 1 - n] === b[b.length - 1 - n]) n++;
-    return n;
-  }
+  const selectingText = () => {
+    const sel = document.getSelection();
+    return !!sel && sel.rangeCount > 0 && !sel.isCollapsed;
+  };
 
-  function overlapHead(a, b) {
-    let n = 0;
-    while (n < a.length && n < b.length && a[n] === b[n]) n++;
-    return n;
-  }
-
-  function locate(anchor, idx) {
-    const q = anchor && typeof anchor.quote === "string" ? anchor.quote : "";
-    if (!q) return null;
-    let best = -1;
-    let bestScore = -1;
-    for (let i = idx.norm.indexOf(q); i !== -1; i = idx.norm.indexOf(q, i + 1)) {
-      const before = idx.norm.slice(Math.max(0, i - CONTEXT), i);
-      const after = idx.norm.slice(i + q.length, i + q.length + CONTEXT);
-      const score = overlapTail(before, anchor.prefix || "") + overlapHead(after, anchor.suffix || "");
-      if (score > bestScore) {
-        best = i;
-        bestScore = score;
+  // ---- marks ----
+  // Splits each indexed text node once at every range boundary, then wraps every covered piece
+  // in one mark per covering range, longest range outermost, so overlapping comments nest.
+  // Pieces that are only whitespace stay unwrapped. parents collects nodes to normalize.
+  function wrapRanges(ranges, idx, parents) {
+    const sorted = [...ranges].sort((a, b) => a.rs - b.rs || b.re - a.re);
+    let next = 0;
+    let active = [];
+    for (const entry of idx.nodes) {
+      const start = entry.start;
+      const end = start + entry.node.data.length;
+      while (next < sorted.length && sorted[next].rs < end) active.push(sorted[next++]);
+      active = active.filter((range) => range.re > start);
+      if (active.length === 0) continue;
+      const cuts = new Set();
+      for (const range of active) {
+        if (range.rs > start && range.rs < end) cuts.add(range.rs - start);
+        if (range.re > start && range.re < end) cuts.add(range.re - start);
+      }
+      const offsets = [0, ...[...cuts].sort((a, b) => a - b), end - start];
+      const pieces = [];
+      let node = entry.node;
+      for (let i = 1; i < offsets.length; i++) {
+        const piece = node;
+        if (i < offsets.length - 1) node = node.splitText(offsets[i] - offsets[i - 1]);
+        pieces.push({ node: piece, from: start + offsets[i - 1], to: start + offsets[i] });
+      }
+      if (cuts.size > 0 && entry.node.parentNode) parents.add(entry.node.parentNode);
+      for (const piece of pieces) {
+        if (!piece.node.data.trim()) continue;
+        const covering = active
+          .filter((range) => range.rs <= piece.from && range.re >= piece.to)
+          .sort((a, b) => b.re - b.rs - (a.re - a.rs) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        if (covering.length === 0) continue;
+        let outer = null;
+        let host = null;
+        for (const range of covering) {
+          const mark = document.createElement("mark");
+          for (const [key, value] of Object.entries(range.attrs)) mark.setAttribute(key, value);
+          if (host) host.appendChild(mark);
+          else outer = mark;
+          host = mark;
+        }
+        piece.node.parentNode.insertBefore(outer, piece.node);
+        host.appendChild(piece.node);
       }
     }
-    return best === -1 ? null : { ns: best, ne: best + q.length };
+  }
+
+  // Moves a mark's children out without merging text nodes, so an index built before the call
+  // still describes every text node.
+  function unwrapOnly(mark) {
+    const parentNode = mark.parentNode;
+    if (!parentNode) return null;
+    while (mark.firstChild) parentNode.insertBefore(mark.firstChild, mark);
+    mark.remove();
+    return parentNode;
+  }
+
+  function normalizeAll(parents) {
+    for (const node of parents) if (node.isConnected) node.normalize();
+  }
+
+  // ---- mutation tracking ----
+  // Our own mark writes run with the observer disconnected, so they never schedule a pass.
+  let lastMutationAt = 0;
+  let reconcileTimer = 0;
+  let deferred = false;
+  const budget = createReapplyBudget(8, 4000, 30000);
+  const observer = new MutationObserver((records) => noteMutations(records));
+  const ownElement = (node) => node instanceof Element && node.matches("mark[data-pb-id],mark[data-pb-draft],[data-pagebin]");
+
+  function noteMutations(records) {
+    if (!records.some((record) => !(record.type === "attributes" && ownElement(record.target)))) return;
+    lastMutationAt = performance.now();
+    scheduleReconcile();
+  }
+
+  function observe() {
+    const body = root();
+    if (body) observer.observe(body, OBSERVED);
+  }
+
+  function quietly(change) {
+    const pending = observer.takeRecords();
+    observer.disconnect();
+    try {
+      change();
+    } finally {
+      observer.takeRecords();
+      observe();
+    }
+    if (pending.length > 0) noteMutations(pending);
+  }
+
+  function scheduleReconcile() {
+    if (reconcileTimer) return;
+    reconcileTimer = setTimeout(runScheduledReconcile, Math.max(RECONCILE_DELAY_MS, budget.wait(Date.now())));
+  }
+
+  function runScheduledReconcile() {
+    const wait = budget.wait(Date.now());
+    if (wait > 0) {
+      reconcileTimer = setTimeout(runScheduledReconcile, wait);
+      return;
+    }
+    reconcileTimer = 0;
+    if (reconcile(false)) budget.record(Date.now());
+  }
+
+  function cancelScheduledReconcile() {
+    clearTimeout(reconcileTimer);
+    reconcileTimer = 0;
   }
 
   // ---- highlights ----
-  function wrap(ns, ne, idx, attrs) {
-    const rawStart = idx.normToRaw[ns];
-    const rawEnd = idx.normToRaw[ne - 1] + 1;
-    const pieces = [];
-    for (const { node, start } of idx.nodes) {
-      const end = start + node.data.length;
-      if (end <= rawStart) continue;
-      if (start >= rawEnd) break;
-      const from = Math.max(rawStart, start) - start;
-      const to = Math.min(rawEnd, end) - start;
-      if (!node.data.slice(from, to).trim()) continue;
-      pieces.push({ node, from, to });
+  let items = [];
+  let lastResolved = "";
+
+  const validItem = (item) => !!item && isString(item.id) && !!item.anchor && isString(item.anchor.quote) && item.anchor.quote.length > 0;
+  const isHidden = (mark) => mark.closest("[hidden]") !== null || mark.getClientRects().length === 0;
+
+  function marksById() {
+    const byId = new Map();
+    for (const mark of document.querySelectorAll(MARK)) {
+      const id = mark.dataset.pbId;
+      if (!byId.has(id)) byId.set(id, []);
+      byId.get(id).push(mark);
     }
-    for (const piece of pieces) {
-      let target = piece.node;
-      if (piece.to < target.data.length) target.splitText(piece.to);
-      if (piece.from > 0) target = target.splitText(piece.from);
-      const mark = document.createElement("mark");
-      for (const [key, value] of Object.entries(attrs)) mark.setAttribute(key, value);
-      target.parentNode.insertBefore(mark, target);
-      mark.appendChild(target);
-    }
+    return byId;
   }
 
-  function unwrap(mark) {
-    const parentNode = mark.parentNode;
-    while (mark.firstChild) parentNode.insertBefore(mark.firstChild, mark);
-    mark.remove();
-    parentNode.normalize();
+  function sameMarks(plans, marked) {
+    if (plans.length !== marked.size) return false;
+    return plans.every((plan) => {
+      const range = marked.get(plan.id);
+      return !!range && range.rs === plan.rs && range.re === plan.re && range.state === plan.state && range.weight === plan.weight;
+    });
   }
 
-  function applyHighlights(items) {
-    document.querySelectorAll("mark[data-pb-id]").forEach(unwrap);
-    const results = [];
-    for (const item of Array.isArray(items) ? items : []) {
-      if (!item || typeof item.id !== "string") continue;
-      const idx = textIndex();
-      const loc = locate(item.anchor, idx);
-      if (!loc) {
-        results.push({ id: item.id, found: false, start: null });
-        continue;
-      }
-      wrap(loc.ns, loc.ne, idx, { "data-pb-id": item.id, "data-pb-state": item.state === "addressed" ? "addressed" : "open" });
-      results.push({ id: item.id, found: true, start: loc.ns });
+  // One pass: index the text once, locate every anchor, rewrite the marks only when they differ
+  // from the plan, then report each anchor's state. A pass waits while the reader is selecting
+  // text, because rewriting marks would destroy the selection. Returns whether marks changed.
+  function reconcile(announce) {
+    if (selectingText()) {
+      deferred = true;
+      return false;
     }
-    applyActive();
-    post({ type: "pb:resolved", results });
+    deferred = false;
+    const idx = textIndex();
+    const hash = location.hash;
+    const outcomes = [];
+    const plans = [];
+    for (const item of items) {
+      const anchor = item.anchor;
+      const prefix = isString(anchor.prefix) ? anchor.prefix : "";
+      const suffix = isString(anchor.suffix) ? anchor.suffix : "";
+      const offView = isString(anchor.hash) && anchor.hash !== "" && anchor.hash !== hash;
+      const loc = locateQuote(idx.norm, anchor.quote, prefix, suffix, CONTEXT);
+      const contextLength = Math.min(prefix.length, CONTEXT) + Math.min(suffix.length, CONTEXT);
+      const range = loc && (!offView || contextIsStrong(loc.score, contextLength)) ? rawRange(loc.ns, loc.ne, idx) : null;
+      outcomes.push({ id: item.id, offView, ns: range ? loc.ns : null });
+      if (!range) continue;
+      const markState = item.state === "addressed" ? "addressed" : "open";
+      plans.push({
+        id: item.id,
+        key: item.id,
+        rs: range.rs,
+        re: range.re,
+        state: markState,
+        weight: [...idx.raw.slice(range.rs, range.re)].filter((ch) => !isSpace(ch)).length,
+        attrs: { "data-pb-id": item.id, "data-pb-state": markState },
+      });
+    }
+    const rewrite = !sameMarks(plans, idx.marked);
+    if (rewrite) {
+      quietly(() => {
+        const parents = new Set();
+        for (const mark of document.querySelectorAll(MARK)) {
+          const parentNode = unwrapOnly(mark);
+          if (parentNode) parents.add(parentNode);
+        }
+        wrapRanges(plans, idx, parents);
+        normalizeAll(parents);
+      });
+      applyActive();
+    }
+    const byId = marksById();
+    const results = outcomes.map((outcome) => {
+      const marks = outcome.ns === null ? [] : byId.get(outcome.id) || [];
+      const state = anchorStateFor(marks.length > 0, outcome.offView, marks.length > 0 && marks.every(isHidden));
+      return { id: outcome.id, state, found: state === "found", start: state === "found" ? outcome.ns : null };
+    });
+    const json = JSON.stringify(results);
+    if (announce || json !== lastResolved) {
+      lastResolved = json;
+      post({ type: "pb:resolved", results });
+    }
+    return rewrite;
+  }
+
+  function applyHighlights(next) {
+    items = Array.isArray(next) ? next.filter(validItem) : [];
+    budget.reset();
+    cancelScheduledReconcile();
+    reconcile(true);
   }
 
   let activeId = null;
-  const marksOf = (id) => [...document.querySelectorAll("mark[data-pb-id]")].filter((mark) => mark.dataset.pbId === id);
+  const marksOf = (id) => [...document.querySelectorAll(MARK)].filter((mark) => mark.dataset.pbId === id);
 
   function applyActive() {
-    for (const mark of document.querySelectorAll("mark[data-pb-id]")) mark.toggleAttribute("data-pb-active", mark.dataset.pbId === activeId);
+    for (const mark of document.querySelectorAll(MARK)) mark.toggleAttribute("data-pb-active", mark.dataset.pbId === activeId);
   }
 
   function marksRect(marks) {
@@ -282,12 +608,20 @@ const REVIEW_FRAME_SCRIPT_BODY = `
   }
 
   function applyDraft(anchor) {
-    document.querySelectorAll("mark[data-pb-draft]").forEach(unwrap);
+    quietly(() => {
+      const parents = new Set();
+      for (const mark of document.querySelectorAll("mark[data-pb-draft]")) {
+        const parentNode = unwrapOnly(mark);
+        if (parentNode) parents.add(parentNode);
+      }
+      normalizeAll(parents);
+      if (!anchor || !isString(anchor.quote)) return;
+      const idx = textIndex();
+      const loc = locateQuote(idx.norm, anchor.quote, isString(anchor.prefix) ? anchor.prefix : "", isString(anchor.suffix) ? anchor.suffix : "", CONTEXT);
+      const range = loc && rawRange(loc.ns, loc.ne, idx);
+      if (range) wrapRanges([{ ...range, key: "", attrs: { "data-pb-draft": "" } }], idx, new Set());
+    });
     if (!anchor) return;
-    const idx = textIndex();
-    const loc = locate(anchor, idx);
-    if (!loc) return;
-    wrap(loc.ns, loc.ne, idx, { "data-pb-draft": "" });
     const sel = document.getSelection();
     if (sel) sel.removeAllRanges();
   }
@@ -303,11 +637,90 @@ const REVIEW_FRAME_SCRIPT_BODY = `
 
   const smooth = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
 
-  function jump(id) {
+  // ---- jump ----
+  // A newer jump cancels an older one that is still waiting for the document to settle.
+  let jumpSeq = 0;
+  const nextFrame = () => new Promise((resolve) => {
+    requestAnimationFrame(() => resolve());
+    setTimeout(resolve, 50);
+  });
+
+  // Resolves once the document has been quiet for SETTLE_QUIET_MS, or after SETTLE_MAX_MS.
+  // Resolves false when a newer jump took over.
+  function settle(seq) {
+    const started = performance.now();
+    return new Promise((resolve) => {
+      const check = () => {
+        if (seq !== jumpSeq) return resolve(false);
+        const now = performance.now();
+        if (now - Math.max(lastMutationAt, started) >= SETTLE_QUIET_MS || now - started >= SETTLE_MAX_MS) return resolve(true);
+        setTimeout(check, 20);
+      };
+      setTimeout(check, 20);
+    });
+  }
+
+  function tabFor(panel) {
+    if (panel.id) {
+      const tab = document.querySelector('[role="tab"][aria-controls~="' + CSS.escape(panel.id) + '"]');
+      if (tab) return tab;
+    }
+    for (const id of (panel.getAttribute("aria-labelledby") || "").split(" ")) {
+      const label = id ? document.getElementById(id) : null;
+      if (label && label.getAttribute("role") === "tab") return label;
+    }
+    return null;
+  }
+
+  // Opens closed <details> ancestors and selects the tab of a hidden tab panel. Returns whether
+  // anything changed.
+  function reveal(mark) {
+    let changed = false;
+    for (let el = mark.parentElement; el; el = el.parentElement) {
+      if (el.tagName === "DETAILS" && !el.open) {
+        el.open = true;
+        changed = true;
+      }
+      if (el.getAttribute("role") === "tabpanel" && (el.hidden || el.getClientRects().length === 0)) {
+        const tab = tabFor(el);
+        if (tab) {
+          tab.click();
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  async function jump(id, hash) {
+    const seq = ++jumpSeq;
+    budget.reset();
+    const sel = document.getSelection();
+    if (sel && !sel.isCollapsed) sel.removeAllRanges();
+    if (hash && location.hash !== hash) {
+      lastMutationAt = performance.now();
+      // replace fires hashchange without adding a Back entry to the reader's history.
+      location.replace(hash);
+      if (!(await settle(seq))) return;
+      cancelScheduledReconcile();
+      reconcile(false);
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const marks = marksOf(id);
+      if (marks.length === 0 || marks.some((mark) => !isHidden(mark)) || !reveal(marks[0])) break;
+      await nextFrame();
+      if (!(await settle(seq))) return;
+      cancelScheduledReconcile();
+      reconcile(false);
+    }
+    if (seq !== jumpSeq) return;
     const marks = marksOf(id);
-    if (marks.length === 0) return;
-    marks[0].scrollIntoView({ block: "center", behavior: smooth() });
-    emphasise(marks);
+    const shown = marks.find((mark) => !isHidden(mark));
+    if (shown) {
+      shown.scrollIntoView({ block: "center", behavior: smooth() });
+      emphasise(marks);
+    }
+    post({ type: "pb:jump-result", id, ok: !!shown });
   }
 
   function jumpDecision(id) {
@@ -499,6 +912,7 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     selectionTimer = setTimeout(() => {
       post({ type: "pb:selection", ...(currentSelection() || { anchor: null, rect: null, end: null, start: null }) });
     }, DEBOUNCE_MS);
+    if (deferred && !selectingText()) scheduleReconcile();
   }
 
   let scrollFrame = 0;
@@ -523,6 +937,22 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     post({ type: "pb:tab", ...current });
   }
 
+  // Nested marks belong to overlapping comments; ids lists them innermost first.
+  function highlightClick(event) {
+    const mark = event.target instanceof Element ? event.target.closest(MARK) : null;
+    if (!mark) {
+      post({ type: "pb:highlight-click", id: null, ids: [], rect: null, end: null });
+      return;
+    }
+    if (mark.closest("label")) event.preventDefault();
+    const ids = [];
+    for (let el = mark; el; el = el.parentElement && el.parentElement.closest(MARK)) {
+      if (!ids.includes(el.dataset.pbId)) ids.push(el.dataset.pbId);
+    }
+    const box = marksRect(marksOf(ids[0])) || { rect: pickRect(mark.getBoundingClientRect()), end: null };
+    post({ type: "pb:highlight-click", id: ids[0], ids, ...box });
+  }
+
   function start() {
     const style = document.createElement("style");
     style.setAttribute("data-pagebin", "review");
@@ -534,17 +964,16 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     window.addEventListener("scroll", announceOnScroll, { passive: true, capture: true });
     window.addEventListener("resize", announceOnScroll);
     document.addEventListener("keydown", handOffTab, true);
-    document.addEventListener("click", (event) => {
-      const mark = event.target instanceof Element ? event.target.closest("mark[data-pb-id]") : null;
-      if (!mark) {
-        post({ type: "pb:highlight-click", id: null, rect: null, end: null });
-        return;
-      }
-      if (mark.closest("label")) event.preventDefault();
-      const box = marksRect(marksOf(mark.dataset.pbId)) || { rect: pickRect(mark.getBoundingClientRect()), end: null };
-      post({ type: "pb:highlight-click", id: mark.dataset.pbId, ...box });
+    document.addEventListener("click", highlightClick);
+    // A reader acting on the page lifts any backoff the observer is in.
+    for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, () => budget.reset(), { capture: true, passive: true });
+    window.addEventListener("hashchange", () => {
+      lastMutationAt = performance.now();
+      budget.reset();
+      scheduleReconcile();
     });
-    for (const type of ["input", "change", "click"]) document.addEventListener(type, reportDecisionInput);
+    if (!SHARED) for (const type of ["input", "change", "click"]) document.addEventListener(type, reportDecisionInput);
+    observe();
 
     window.addEventListener("message", (event) => {
       if (event.source !== window.parent) return;
@@ -561,18 +990,22 @@ const REVIEW_FRAME_SCRIPT_BODY = `
         case "pb:draft":
           applyDraft(msg.anchor || null);
           break;
-        case "pb:jump":
-          jump(msg.id);
+        case "pb:jump": {
+          if (!isString(msg.id)) break;
+          // Only a fragment may be followed: the hash comes from another reader's comment.
+          const hash = isString(msg.hash) && msg.hash.startsWith("#") && msg.hash.length <= HASH_LIMIT ? msg.hash : "";
+          jump(msg.id, hash);
           break;
+        }
         case "pb:jump-decision":
-          jumpDecision(msg.id);
+          if (!SHARED) jumpDecision(msg.id);
           break;
         case "pb:active":
           activeId = typeof msg.id === "string" ? msg.id : null;
           applyActive();
           break;
         case "pb:decisions-apply":
-          applyDecisionValues(msg.values);
+          if (!SHARED) applyDecisionValues(msg.values);
           break;
         case "pb:clear-selection": {
           const sel = document.getSelection();
@@ -589,8 +1022,11 @@ const REVIEW_FRAME_SCRIPT_BODY = `
   else start();
 `;
 
+// Highlights stay neutral for every author: amber while open, green dotted once addressed,
+// dashed while a comment is being written. Nested marks deepen where comments overlap.
 const REVIEW_FRAME_CSS = [
   "mark[data-pb-id],mark[data-pb-draft]{color:inherit;padding:.06em 0;border-radius:2px;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background .2s}",
+  "mark[data-pb-id] mark[data-pb-id]{padding:0}",
   "mark[data-pb-id]{--pb-mark:rgba(214,152,70,.12);--pb-mark-deep:rgba(214,152,70,.55);background:var(--pb-mark);border-bottom:1.5px solid rgba(190,124,52,.42);cursor:pointer}",
   "mark[data-pb-id]:hover{background:rgba(214,152,70,.26)}",
   "mark[data-pb-id][data-pb-active]{--pb-mark:rgba(214,152,70,.36);background:var(--pb-mark);border-bottom-color:rgba(190,110,40,.9)}",
@@ -607,18 +1043,31 @@ const REVIEW_FRAME_CSS = [
 
 // viewerOrigin is the exact origin of the viewer page, or "*" when the frame is served on the
 // viewer's host with an opaque origin; there `frame-ancestors 'self'` already pins the parent.
-export function frameScriptTag(viewerOrigin: string, review = true): string {
+export function frameScriptTag(
+  viewerOrigin: string,
+  review = true,
+  mode: ReviewMode = "owner",
+): string {
   if (!review) {
     return `<script data-pagebin="frame">(() => {\n${EXTERNAL_LINK_SCRIPT_BODY}})();</script>`;
   }
 
   const constants = [
     `const VIEWER_ORIGIN = ${scriptLiteral(viewerOrigin)};`,
+    `const REVIEW_MODE = ${scriptLiteral(mode)};`,
     `const QUOTE_LIMIT = ${REVIEW_LIMITS.quote};`,
+    `const HASH_LIMIT = ${REVIEW_LIMITS.anchorHash};`,
     `const REVIEW_FRAME_CSS = ${scriptLiteral(REVIEW_FRAME_CSS)};`,
   ].join("\n  ");
 
-  return `<script data-pagebin="frame">(() => {\n  ${constants}\n${EXTERNAL_LINK_SCRIPT_BODY}${REVIEW_FRAME_SCRIPT_BODY}})();</script>`;
+  const helpers = embeddedFunctions([
+    ["locateQuote", locateQuote],
+    ["contextIsStrong", contextIsStrong],
+    ["anchorStateFor", anchorStateFor],
+    ["createReapplyBudget", createReapplyBudget],
+  ]);
+
+  return `<script data-pagebin="frame">(() => {\n  ${constants}\n${helpers}\n${EXTERNAL_LINK_SCRIPT_BODY}${REVIEW_FRAME_SCRIPT_BODY}})();</script>`;
 }
 
 // Emits a self-contained function's source as a const declaration. Wrangler bundles with
@@ -630,14 +1079,23 @@ export function embeddedFunction(name: string, fn: { toString(): string }): stri
   return `${keepNames}const ${name} = ${source};`;
 }
 
+// Joins several embedded functions, keeping only the first __name shim declaration.
+export function embeddedFunctions(entries: [string, { toString(): string }][]): string {
+  const lines = entries
+    .map(([name, fn]) => embeddedFunction(name, fn))
+    .join("\n")
+    .split("\n");
+
+  return lines
+    .filter((line, index) => !line.startsWith("const __name =") || lines.indexOf(line) === index)
+    .join("\n");
+}
+
 function scriptLiteral(value: string): string {
   return escapeScriptText(JSON.stringify(value));
 }
 
 // JSON placed inside a <script> element must not be able to close it or break a JS string.
 export function escapeScriptText(json: string): string {
-  return json
-    .replaceAll("<", "\\u003c")
-    .replaceAll("\u2028", "\\u2028")
-    .replaceAll("\u2029", "\\u2029");
+  return json.replaceAll("<", "\\u003c").replaceAll(" ", "\\u2028").replaceAll(" ", "\\u2029");
 }

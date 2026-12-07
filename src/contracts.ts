@@ -4,9 +4,12 @@ import {
   type DecisionOption,
   type DecisionValue,
   type ReviewAnchor,
+  type ReviewAuthor,
   type ReviewComment,
   type ReviewDecision,
+  type ReviewMode,
   type ReviewRecord,
+  type ReviewReply,
   REVIEW_LIMITS,
 } from "../shared/review";
 import { isAbsolute } from "node:path";
@@ -25,6 +28,7 @@ export interface PublishResponse {
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   revision: number;
   version: number;
   contentSha256: string;
@@ -39,14 +43,19 @@ export interface ReissueResponse {
   revision: number;
 }
 
+// url, rawUrl, and downloadUrl are present only when the update reissued the viewer link.
 export interface UpdateResponse {
   entrypoint?: string;
   id: string;
+  url?: string;
+  rawUrl?: string;
+  downloadUrl?: string;
   filename: string;
   updatedAt: string;
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   size: number;
   revision: number;
   version: number;
@@ -70,6 +79,7 @@ export interface ListedArtifact {
   expiresAt: string | null;
   sandbox: SandboxMode;
   review: boolean;
+  reviewMode: ReviewMode;
   size: number;
   revision: number;
   contentSha256: string | null;
@@ -126,6 +136,7 @@ export interface ArtifactReceipt {
   updatedAt: string;
   revision: number;
   review?: boolean;
+  reviewMode?: ReviewMode;
   contentSha256: string | null;
   attributes: ArtifactAttributes;
   watch?: WatchOwnership;
@@ -175,11 +186,25 @@ export interface ReviewResponse {
   version: number;
   title: string;
   filename: string;
+  reviewMode: ReviewMode;
   review: ReviewRecord;
 }
 
 export interface ResolveReviewResponse {
   comments: ReviewComment[];
+  rev?: number;
+}
+
+export interface ReplyReviewResponse {
+  reply: ReviewReply;
+  comment: ReviewComment;
+  rev?: number;
+}
+
+export interface DeleteReviewCommentResponse {
+  deleted: true;
+  id: string;
+  rev?: number;
 }
 
 // This module validates untrusted JSON at the CLI's API and receipt boundaries.
@@ -250,6 +275,14 @@ function isSandbox(value: unknown): value is SandboxMode {
   return value === "standard" || value === "strict";
 }
 
+function isReviewMode(value: unknown): value is ReviewMode {
+  return value === "owner" || value === "shared";
+}
+
+function isOptionalReviewMode(value: unknown): boolean {
+  return value === undefined || isReviewMode(value);
+}
+
 function isArtifactType(value: unknown): value is ArtifactType {
   return (
     value === "plan" ||
@@ -315,6 +348,7 @@ function isPublishResponse(value: unknown): value is PublishResponse {
     (value.expiresAt === null || isDate(value.expiresAt)) &&
     isSandbox(value.sandbox) &&
     (value.review === undefined || typeof value.review === "boolean") &&
+    isOptionalReviewMode(value.reviewMode) &&
     isRevision(value.revision) &&
     isRevision(value.version) &&
     isHash(value.contentSha256) &&
@@ -344,12 +378,17 @@ function isUpdateResponse(value: unknown): value is UpdateResponse {
     (value.expiresAt === null || isDate(value.expiresAt)) &&
     isSandbox(value.sandbox) &&
     (value.review === undefined || typeof value.review === "boolean") &&
+    isOptionalReviewMode(value.reviewMode) &&
     isSize(value.size) &&
     isRevision(value.revision) &&
     isRevision(value.version) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&
     isAttributes(value.attributes) &&
-    (value.entrypoint === undefined || (isString(value.entrypoint) && validPath(value.entrypoint)))
+    (value.entrypoint === undefined ||
+      (isString(value.entrypoint) && validPath(value.entrypoint))) &&
+    (value.url === undefined || isArtifactUrl(value.url, value.id, "p")) &&
+    (value.rawUrl === undefined || isArtifactUrl(value.rawUrl, value.id, "raw")) &&
+    (value.downloadUrl === undefined || isArtifactUrl(value.downloadUrl, value.id, "download"))
   );
 }
 
@@ -366,6 +405,7 @@ function isListedArtifact(value: unknown): value is ListedArtifact {
     (value.expiresAt === null || isDate(value.expiresAt)) &&
     isSandbox(value.sandbox) &&
     (value.review === undefined || typeof value.review === "boolean") &&
+    isOptionalReviewMode(value.reviewMode) &&
     isSize(value.size) &&
     isRevision(value.revision) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&
@@ -443,6 +483,7 @@ function isArtifactReceipt(value: unknown): value is ArtifactReceipt {
     isDate(value.updatedAt) &&
     isRevision(value.revision) &&
     (value.review === undefined || typeof value.review === "boolean") &&
+    isOptionalReviewMode(value.reviewMode) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&
     isAttributes(value.attributes) &&
     (value.assets === undefined || (Array.isArray(value.assets) && value.assets.every(isString))) &&
@@ -482,19 +523,57 @@ function isReviewAnchor(value: unknown): value is ReviewAnchor {
     value.prefix.length <= REVIEW_LIMITS.anchorContext &&
     isString(value.suffix) &&
     value.suffix.length <= REVIEW_LIMITS.anchorContext &&
-    isRevision(value.version)
+    isRevision(value.version) &&
+    (value.hash === undefined ||
+      (isString(value.hash) && value.hash.length <= REVIEW_LIMITS.anchorHash))
   );
 }
 
+function isReviewItemId(value: unknown): value is string {
+  return isString(value) && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+function isReviewBody(value: unknown): value is string {
+  return isString(value) && value.length <= REVIEW_LIMITS.commentBody;
+}
+
+function isReviewAuthor(value: unknown): value is ReviewAuthor {
+  return (
+    isObject(value) &&
+    (value.kind === "reviewer" || value.kind === "publisher") &&
+    isString(value.id) &&
+    /^[A-Za-z0-9_-]{1,64}$/.test(value.id) &&
+    isString(value.name) &&
+    value.name.length > 0 &&
+    value.name.length <= REVIEW_LIMITS.authorName
+  );
+}
+
+function isReviewReply(value: unknown): value is ReviewReply {
+  return (
+    isObject(value) &&
+    isReviewItemId(value.id) &&
+    isReviewBody(value.body) &&
+    (value.author === undefined || isReviewAuthor(value.author)) &&
+    (value.action === undefined || value.action === "addressed" || value.action === "reopened") &&
+    (value.version === undefined || isRevision(value.version)) &&
+    isDate(value.createdAt) &&
+    isDate(value.updatedAt)
+  );
+}
+
+// A general comment has a null anchor and records its artifact version in version.
 function isReviewComment(value: unknown): value is ReviewComment {
   return (
     isObject(value) &&
-    isString(value.id) &&
-    /^[A-Za-z0-9_-]+$/.test(value.id) &&
-    isReviewAnchor(value.anchor) &&
-    isString(value.body) &&
-    value.body.length <= REVIEW_LIMITS.commentBody &&
+    isReviewItemId(value.id) &&
+    (value.anchor === null || isReviewAnchor(value.anchor)) &&
+    isReviewBody(value.body) &&
     (value.status === "open" || value.status === "addressed") &&
+    (value.author === undefined || isReviewAuthor(value.author)) &&
+    (value.replies === undefined ||
+      (Array.isArray(value.replies) && value.replies.every(isReviewReply))) &&
+    (value.version === undefined || isRevision(value.version)) &&
     isDate(value.createdAt) &&
     isDate(value.updatedAt) &&
     (value.addressedAt === undefined || isDate(value.addressedAt))
@@ -550,6 +629,7 @@ function isReviewRecord(value: unknown): value is ReviewRecord {
   return (
     isObject(value) &&
     value.schemaVersion === 1 &&
+    (value.rev === undefined || isSize(value.rev)) &&
     Array.isArray(value.comments) &&
     value.comments.length <= REVIEW_LIMITS.comments &&
     value.comments.every(isReviewComment) &&
@@ -568,12 +648,41 @@ function isReviewResponse(value: unknown): value is ReviewResponse {
     isRevision(value.version) &&
     isString(value.title) &&
     isString(value.filename) &&
+    isOptionalReviewMode(value.reviewMode) &&
     isReviewRecord(value.review)
   );
 }
 
 function isResolveReviewResponse(value: unknown): value is ResolveReviewResponse {
-  return isObject(value) && Array.isArray(value.comments) && value.comments.every(isReviewComment);
+  return (
+    isObject(value) &&
+    Array.isArray(value.comments) &&
+    value.comments.every(isReviewComment) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
+function isReplyReviewResponse(value: unknown): value is ReplyReviewResponse {
+  return (
+    isObject(value) &&
+    isReviewReply(value.reply) &&
+    isReviewComment(value.comment) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
+function isDeleteReviewCommentResponse(value: unknown): value is DeleteReviewCommentResponse {
+  return (
+    isObject(value) &&
+    value.deleted === true &&
+    isReviewItemId(value.id) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
+// Older Workers omit review settings; they predate both toggles, so review was on in owner mode.
+function withReviewDefaults<T extends { review: boolean; reviewMode: ReviewMode }>(value: T): T {
+  return { ...value, review: value.review ?? true, reviewMode: value.reviewMode ?? "owner" };
 }
 
 function parseContract<T>(value: unknown, guard: (value: unknown) => value is T, name: string): T {
@@ -586,7 +695,7 @@ function parseContract<T>(value: unknown, guard: (value: unknown) => value is T,
 export function parsePublishResponse(value: unknown): PublishResponse {
   const parsed = parseContract(value, isPublishResponse, "publish response");
 
-  return { ...parsed, review: parsed.review ?? true };
+  return withReviewDefaults(parsed);
 }
 
 export function parseReissueResponse(value: unknown): ReissueResponse {
@@ -596,7 +705,7 @@ export function parseReissueResponse(value: unknown): ReissueResponse {
 export function parseUpdateResponse(value: unknown): UpdateResponse {
   const parsed = parseContract(value, isUpdateResponse, "update response");
 
-  return { ...parsed, review: parsed.review ?? true };
+  return withReviewDefaults(parsed);
 }
 
 export function parseDeleteResponse(value: unknown): DeleteResponse {
@@ -607,17 +716,14 @@ export function parseListResponse(value: unknown): ListResponse {
   const parsed = parseContract(value, isListResponse, "list response");
 
   return {
-    artifacts: parsed.artifacts.map((artifact) => ({
-      ...artifact,
-      review: artifact.review ?? true,
-    })),
+    artifacts: parsed.artifacts.map(withReviewDefaults),
   };
 }
 
 export function parseArtifactDetailResponse(value: unknown): ArtifactDetailResponse {
   const parsed = parseContract(value, isArtifactDetailResponse, "artifact detail response");
 
-  return { ...parsed, review: parsed.review ?? true };
+  return withReviewDefaults(parsed);
 }
 
 export function parseManifestResponse(value: unknown): ManifestResponse {
@@ -633,10 +739,20 @@ export function parseUploadSessionResponse(value: unknown): UploadSessionRespons
 }
 
 export function parseReviewResponse(value: unknown): ReviewResponse {
-  return parseContract(value, isReviewResponse, "review response");
+  const parsed = parseContract(value, isReviewResponse, "review response");
+
+  return { ...parsed, reviewMode: parsed.reviewMode ?? "owner" };
 }
 
 export function parseResolveReviewResponse(value: unknown): ResolveReviewResponse {
   return parseContract(value, isResolveReviewResponse, "review resolve response");
+}
+
+export function parseReplyReviewResponse(value: unknown): ReplyReviewResponse {
+  return parseContract(value, isReplyReviewResponse, "review reply response");
+}
+
+export function parseDeleteReviewCommentResponse(value: unknown): DeleteReviewCommentResponse {
+  return parseContract(value, isDeleteReviewCommentResponse, "review comment delete response");
 }
 // oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type

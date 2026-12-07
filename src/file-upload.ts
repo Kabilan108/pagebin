@@ -11,6 +11,7 @@ import {
   validPath,
   manifestSource,
 } from "../shared/content";
+import { type ReviewMode } from "../shared/review";
 
 export interface LocalFile extends ContentFile {
   blob: Blob;
@@ -107,6 +108,8 @@ interface BundleUploadOptions {
   id?: string;
   sandbox?: "standard" | "strict";
   review?: boolean;
+  reviewMode?: ReviewMode;
+  reissue?: boolean;
   ttlSeconds?: number | null | undefined;
   attributes: ArtifactAttributes;
 }

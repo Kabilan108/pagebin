@@ -1,0 +1,1380 @@
+export interface AuthEnv {
+  ARTIFACTS: R2Bucket;
+  PAGEBIN_PUBLISH_TOKEN?: string;
+  PAGEBIN_GOOGLE_CLIENT_ID?: string;
+  PAGEBIN_GOOGLE_CLIENT_SECRET?: string;
+  PAGEBIN_SESSION_SECRET?: string;
+  PAGEBIN_SESSION_VERSION?: string;
+  PAGEBIN_SESSION_COOKIE_DOMAIN?: string;
+  PAGEBIN_ADMIN_GOOGLE_EMAILS?: string;
+  PAGEBIN_ADMIN_GOOGLE_SUBS?: string;
+  PAGEBIN_ADMIN_ORIGIN?: string;
+}
+
+export interface SessionPayload {
+  sub: string;
+  email?: string;
+  role: "admin";
+  iat: number;
+  exp: number;
+  v: string;
+}
+
+export interface GoogleIdTokenClaims {
+  sub: string;
+  email?: string;
+  email_verified?: boolean;
+  iss: string;
+  aud: string | string[];
+  exp: number;
+  iat?: number;
+  nbf?: number;
+  nonce?: string;
+}
+
+interface OAuthStatePayload {
+  state: string;
+  nonce: string;
+  codeVerifier: string;
+  next: string;
+  exp: number;
+}
+
+interface LoginLinkRecord {
+  tokenHash: string;
+  expiresAt: string;
+  createdAt: string;
+  usedAt?: string;
+}
+
+interface GoogleJwtHeader {
+  alg: "RS256";
+  kid: string;
+}
+
+const SESSION_COOKIE_NAME = "pb_session";
+
+const OAUTH_STATE_COOKIE_NAME = "pb_oauth_state";
+
+const SESSION_SIGNING_CONTEXT = "pb_session.v1.";
+
+const OAUTH_STATE_SIGNING_CONTEXT = "pb_oauth_state.v1.";
+
+const SESSION_TTL_SECONDS = 30 * 86400;
+
+const SESSION_RENEWAL_THRESHOLD_SECONDS = 7 * 86400;
+
+const OAUTH_STATE_TTL_SECONDS = 600;
+
+const LOGIN_LINK_TTL_MS = 120 * 1000;
+
+const LOGIN_LINK_PREFIX = "_auth/login-links/";
+
+const LOGIN_LINK_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
+
+const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+const MIN_SESSION_SECRET_BYTES = 32;
+
+const CLOCK_SKEW_SECONDS = 60;
+
+const GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+
+const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+
+const GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs";
+
+const GOOGLE_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+
+const GOOGLE_KEY_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const GOOGLE_KEY_CACHE_MAX_ENTRIES = 64;
+
+const LOGIN_PAGE_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+const googleKeyCache = new Map<string, { key: CryptoKey; expiresAt: number }>();
+
+export async function mintSessionCookie(
+  request: Request,
+  env: AuthEnv,
+  identity: { sub: string; email?: string },
+): Promise<string> {
+  const key = await importSessionHmacKey(env, ["sign"]);
+
+  if (!key) {
+    throw new Error("PAGEBIN_SESSION_SECRET must be set and at least 32 UTF-8 bytes.");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+
+  const payload: SessionPayload = {
+    sub: identity.sub,
+    ...(identity.email ? { email: identity.email } : {}),
+    role: "admin",
+    iat: now,
+    exp: now + SESSION_TTL_SECONDS,
+    v: configuredSessionVersion(env),
+  };
+
+  const token = await signHmacToken(key, SESSION_SIGNING_CONTEXT, payload);
+
+  return formatSessionSetCookie(request, env, token, SESSION_TTL_SECONDS);
+}
+
+export function clearSessionCookie(request: Request, env: AuthEnv): string {
+  return formatSessionSetCookie(request, env, "", 0);
+}
+
+export async function readSessionCookie(
+  request: Request,
+  env: AuthEnv,
+): Promise<{ session: SessionPayload; refreshedCookie?: string } | null> {
+  const key = await importSessionHmacKey(env, ["verify"]);
+
+  if (!key) {
+    return null;
+  }
+
+  const candidates = readAllCookies(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const expectedVersion = configuredSessionVersion(env);
+  const now = Math.floor(Date.now() / 1000);
+
+  for (const token of candidates) {
+    const raw = await verifyHmacToken(key, SESSION_SIGNING_CONTEXT, token);
+
+    if (raw === null) {
+      continue;
+    }
+
+    const session = parseSessionPayload(raw);
+
+    if (!session) {
+      continue;
+    }
+
+    if (
+      session.role !== "admin" ||
+      session.v !== expectedVersion ||
+      session.exp <= now ||
+      session.iat > now + CLOCK_SKEW_SECONDS ||
+      session.exp <= session.iat
+    ) {
+      continue;
+    }
+
+    if (now - session.iat >= SESSION_RENEWAL_THRESHOLD_SECONDS) {
+      const refreshedCookie = await mintSessionCookie(request, env, {
+        sub: session.sub,
+        ...(session.email ? { email: session.email } : {}),
+      });
+
+      return { session, refreshedCookie };
+    }
+
+    return { session };
+  }
+
+  return null;
+}
+
+export async function verifyGoogleIdToken(
+  token: string,
+  options: { expectedAudiences: string[]; expectedNonce?: string; jwksUrl?: string },
+): Promise<GoogleIdTokenClaims | null> {
+  try {
+    const expectedAudiences = options.expectedAudiences.flatMap((value) => {
+      const trimmed = value.trim();
+
+      return trimmed ? [trimmed] : [];
+    });
+
+    if (expectedAudiences.length === 0) {
+      return null;
+    }
+
+    const parts = token.split(".");
+
+    if (parts.length !== 3) {
+      return null;
+    }
+
+    const [encodedHeader, encodedPayload, encodedSignature] = parts;
+
+    if (!encodedHeader || !encodedPayload || !encodedSignature) {
+      return null;
+    }
+
+    const headerBytes = decodeBase64Url(encodedHeader);
+    const payloadBytes = decodeBase64Url(encodedPayload);
+    const signature = decodeBase64Url(encodedSignature);
+
+    if (!headerBytes || !payloadBytes || !signature) {
+      return null;
+    }
+
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+    const header = parseGoogleJwtHeader(JSON.parse(decoder.decode(headerBytes)));
+    const claims = parseGoogleIdTokenClaims(JSON.parse(decoder.decode(payloadBytes)));
+
+    if (!header || !claims) {
+      return null;
+    }
+
+    const now = Date.now() / 1000;
+
+    if (
+      !GOOGLE_ISSUERS.has(claims.iss) ||
+      claims.exp <= now - CLOCK_SKEW_SECONDS ||
+      (claims.nbf !== undefined && claims.nbf > now + CLOCK_SKEW_SECONDS) ||
+      (claims.iat !== undefined && claims.iat > now + CLOCK_SKEW_SECONDS)
+    ) {
+      return null;
+    }
+
+    const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+
+    if (!audiences.some((aud) => expectedAudiences.includes(aud))) {
+      return null;
+    }
+
+    if (options.expectedNonce !== undefined) {
+      if (claims.nonce === undefined || !constantTimeEqual(claims.nonce, options.expectedNonce)) {
+        return null;
+      }
+    }
+
+    const jwksUrl = options.jwksUrl ?? GOOGLE_JWKS_URL;
+    const cacheKey = `${jwksUrl}\0${header.kid}`;
+    const hadCachedKey = (googleKeyCache.get(cacheKey)?.expiresAt ?? 0) > Date.now();
+    let key = await fetchGoogleSigningKey(jwksUrl, header.kid, false);
+
+    if (!key) {
+      return null;
+    }
+
+    const signedBytes = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
+
+    let valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedBytes);
+
+    if (!valid && hadCachedKey) {
+      key = await fetchGoogleSigningKey(jwksUrl, header.kid, true);
+
+      if (key) {
+        valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedBytes);
+      }
+    }
+
+    return valid ? claims : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isAllowedAdminGoogleIdentity(claims: GoogleIdTokenClaims, env: AuthEnv): boolean {
+  const allowedSubs = parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_SUBS, false);
+  const allowedEmails = parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_EMAILS, true);
+
+  if (allowedSubs.length === 0 && allowedEmails.length === 0) {
+    return false;
+  }
+
+  if (allowedSubs.includes(claims.sub)) {
+    return true;
+  }
+
+  if (claims.email_verified === true && claims.email !== undefined) {
+    const normalizedEmail = claims.email.trim().toLowerCase();
+
+    if (normalizedEmail.length > 0 && allowedEmails.includes(normalizedEmail)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export async function routeAuth(
+  request: Request,
+  env: AuthEnv,
+  url: URL,
+): Promise<Response | null> {
+  if (request.method === "GET" && url.pathname === "/auth/login") {
+    return handleAuthLogin(request, env, url);
+  }
+
+  if (request.method === "GET" && url.pathname === "/auth/google") {
+    return handleAuthGoogle(request, env, url);
+  }
+
+  if (request.method === "GET" && url.pathname === "/auth/callback") {
+    return handleAuthCallback(request, env, url);
+  }
+
+  if (request.method === "POST" && url.pathname === "/auth/logout") {
+    return handleAuthLogout(request, env);
+  }
+
+  if (request.method === "GET" && url.pathname === "/auth/redeem") {
+    return handleAuthRedeem(request, env, url);
+  }
+
+  return null;
+}
+
+export async function handleCreateLoginLink(
+  request: Request,
+  env: AuthEnv,
+  url: URL,
+): Promise<Response> {
+  const publishToken = env.PAGEBIN_PUBLISH_TOKEN?.trim();
+
+  if (!publishToken) {
+    return authJson({ error: "Not found." }, 404);
+  }
+
+  if (!(await isValidPublishBearer(request, publishToken))) {
+    return authJson({ error: "Unauthorized." }, 401);
+  }
+
+  if (!hasValidSessionSecret(env)) {
+    return authJson({ error: "Session authentication is not configured." }, 503);
+  }
+
+  const adminOrigin = resolveAdminOrigin(env, url);
+
+  if (!adminOrigin) {
+    return authJson({ error: "Invalid PAGEBIN_ADMIN_ORIGIN configuration." }, 500);
+  }
+
+  const id = randomBase64Url(16);
+  const token = randomBase64Url(32);
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + LOGIN_LINK_TTL_MS).toISOString();
+
+  const record: LoginLinkRecord = {
+    tokenHash: await sha256Hex(token),
+    expiresAt,
+    createdAt,
+  };
+
+  await env.ARTIFACTS.put(loginLinkKey(id), JSON.stringify(record), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
+
+  return authJson(
+    {
+      url: `${adminOrigin}/auth/redeem?id=${encodeURIComponent(id)}&token=${encodeURIComponent(token)}`,
+      expiresAt,
+    },
+    201,
+  );
+}
+
+export async function cleanupExpiredLoginLinks(env: AuthEnv): Promise<void> {
+  let cursor: string | undefined;
+
+  do {
+    const options: R2ListOptions = cursor
+      ? { cursor, prefix: LOGIN_LINK_PREFIX }
+      : { prefix: LOGIN_LINK_PREFIX };
+
+    const result = await env.ARTIFACTS.list(options);
+
+    cursor = result.truncated ? result.cursor : undefined;
+
+    for (const object of result.objects) {
+      try {
+        const stored = await env.ARTIFACTS.get(object.key);
+
+        if (!stored) {
+          continue;
+        }
+
+        const record = parseLoginLinkRecord(JSON.parse(await stored.text()));
+        const expiresAtMs = record ? Date.parse(record.expiresAt) : Number.NaN;
+
+        if (!record || record.usedAt || Number.isNaN(expiresAtMs) || Date.now() >= expiresAtMs) {
+          await env.ARTIFACTS.delete(object.key);
+        }
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          await env.ARTIFACTS.delete(object.key).catch((deleteError) => {
+            console.error("Failed to delete malformed login link.", object.key, deleteError);
+          });
+          continue;
+        }
+
+        console.error("Failed to clean up login link.", object.key, error);
+      }
+    }
+  } while (cursor);
+}
+
+async function handleAuthLogin(request: Request, env: AuthEnv, url: URL): Promise<Response> {
+  const next = sanitizeNextPath(url.searchParams.get("next"));
+  const existing = await readSessionCookie(request, env);
+
+  if (existing) {
+    const headers = authSecureHeaders({ Location: next });
+
+    if (existing.refreshedCookie) {
+      headers.append("Set-Cookie", existing.refreshedCookie);
+    }
+
+    return new Response(null, { status: 302, headers });
+  }
+
+  const errorCode = url.searchParams.get("error");
+
+  return renderLoginPageResponse(errorCode, next, 200);
+}
+
+async function handleAuthGoogle(request: Request, env: AuthEnv, url: URL): Promise<Response> {
+  const clientId = env.PAGEBIN_GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = env.PAGEBIN_GOOGLE_CLIENT_SECRET?.trim();
+  const key = await importSessionHmacKey(env, ["sign"]);
+
+  if (!clientId || !clientSecret || !key || !hasAdminGoogleAllowlist(env)) {
+    return redirectResponse("/auth/login?error=config");
+  }
+
+  const state = randomBase64Url(32);
+  const nonce = randomBase64Url(32);
+  const codeVerifier = randomBase64Url(32);
+  const codeChallenge = await sha256Base64Url(codeVerifier);
+  const next = sanitizeNextPath(url.searchParams.get("next"));
+  const now = Math.floor(Date.now() / 1000);
+
+  const statePayload: OAuthStatePayload = {
+    state,
+    nonce,
+    codeVerifier,
+    next,
+    exp: now + OAUTH_STATE_TTL_SECONDS,
+  };
+
+  const signedState = await signHmacToken(key, OAUTH_STATE_SIGNING_CONTEXT, statePayload);
+
+  const googleUrl = new URL(GOOGLE_AUTH_URL);
+  googleUrl.searchParams.set("client_id", clientId);
+  googleUrl.searchParams.set("redirect_uri", `${url.origin}/auth/callback`);
+  googleUrl.searchParams.set("response_type", "code");
+  googleUrl.searchParams.set("scope", "openid email");
+  googleUrl.searchParams.set("state", state);
+  googleUrl.searchParams.set("nonce", nonce);
+  googleUrl.searchParams.set("code_challenge", codeChallenge);
+  googleUrl.searchParams.set("code_challenge_method", "S256");
+  googleUrl.searchParams.set("prompt", "select_account");
+
+  const headers = authSecureHeaders({ Location: googleUrl.toString() });
+  headers.append(
+    "Set-Cookie",
+    formatOAuthStateSetCookie(request, signedState, OAUTH_STATE_TTL_SECONDS),
+  );
+
+  return new Response(null, { status: 302, headers });
+}
+
+async function handleAuthCallback(request: Request, env: AuthEnv, url: URL): Promise<Response> {
+  const clearState = formatOAuthStateSetCookie(request, "", 0);
+
+  const failRedirect = (errorCode: string): Response => {
+    const headers = authSecureHeaders({ Location: `/auth/login?error=${errorCode}` });
+    headers.append("Set-Cookie", clearState);
+
+    return new Response(null, { status: 302, headers });
+  };
+
+  const clientId = env.PAGEBIN_GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = env.PAGEBIN_GOOGLE_CLIENT_SECRET?.trim();
+  const verifyKey = await importSessionHmacKey(env, ["verify"]);
+
+  if (!clientId || !clientSecret || !verifyKey || !hasAdminGoogleAllowlist(env)) {
+    return failRedirect("config");
+  }
+
+  const oauthError = url.searchParams.get("error");
+
+  if (oauthError) {
+    return failRedirect(oauthError === "access_denied" ? "access_denied" : "exchange_failed");
+  }
+
+  const stateParam = url.searchParams.get("state");
+  const codeParam = url.searchParams.get("code");
+  const stateCookie = readFirstCookie(request.headers.get("Cookie"), OAUTH_STATE_COOKIE_NAME);
+
+  if (!stateParam || !codeParam || !stateCookie) {
+    return failRedirect("invalid_state");
+  }
+
+  const rawState = await verifyHmacToken(verifyKey, OAUTH_STATE_SIGNING_CONTEXT, stateCookie);
+  const statePayload = rawState === null ? null : parseOAuthStatePayload(rawState);
+  const now = Math.floor(Date.now() / 1000);
+
+  if (
+    !statePayload ||
+    statePayload.exp <= now ||
+    !constantTimeEqual(stateParam, statePayload.state)
+  ) {
+    return failRedirect("invalid_state");
+  }
+
+  const tokenBody = new URLSearchParams({
+    code: codeParam,
+    client_id: clientId,
+    client_secret: clientSecret,
+    redirect_uri: `${url.origin}/auth/callback`,
+    grant_type: "authorization_code",
+    code_verifier: statePayload.codeVerifier,
+  });
+
+  let idToken: string | null = null;
+
+  try {
+    const tokenResponse = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokenBody.toString(),
+    });
+
+    if (!tokenResponse.ok) {
+      return failRedirect("exchange_failed");
+    }
+
+    idToken = parseTokenEndpointIdToken(await tokenResponse.json());
+  } catch {
+    return failRedirect("exchange_failed");
+  }
+
+  if (!idToken) {
+    return failRedirect("exchange_failed");
+  }
+
+  const claims = await verifyGoogleIdToken(idToken, {
+    expectedAudiences: [clientId],
+    expectedNonce: statePayload.nonce,
+  });
+
+  if (!claims) {
+    return failRedirect("exchange_failed");
+  }
+
+  if (!isAllowedAdminGoogleIdentity(claims, env)) {
+    const response = renderLoginPageResponse("unauthorized", "/", 403);
+    const headers = new Headers(response.headers);
+    headers.append("Set-Cookie", clearState);
+
+    return new Response(response.body, { status: 403, headers });
+  }
+
+  const sessionCookie = await mintSessionCookie(request, env, {
+    sub: claims.sub,
+    ...(claims.email ? { email: claims.email } : {}),
+  });
+
+  const next = sanitizeNextPath(statePayload.next);
+  const headers = authSecureHeaders({ Location: next });
+  headers.append("Set-Cookie", clearState);
+  headers.append("Set-Cookie", sessionCookie);
+
+  return new Response(null, { status: 302, headers });
+}
+
+function handleAuthLogout(request: Request, env: AuthEnv): Response {
+  if (request.headers.get("X-PageBin-Dashboard") !== "1") {
+    return authJson({ error: "Missing dashboard mutation header." }, 403);
+  }
+
+  const headers = authSecureHeaders({ "Content-Type": "application/json; charset=utf-8" });
+  headers.append("Set-Cookie", clearSessionCookie(request, env));
+
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+}
+
+async function handleAuthRedeem(request: Request, env: AuthEnv, url: URL): Promise<Response> {
+  if (!env.PAGEBIN_PUBLISH_TOKEN?.trim() || !hasValidSessionSecret(env)) {
+    return new Response("Not found.\n", {
+      status: 404,
+      headers: authSecureHeaders({ "Content-Type": "text/plain; charset=utf-8" }),
+    });
+  }
+
+  const id = url.searchParams.get("id");
+  const token = url.searchParams.get("token");
+
+  if (!id || !token || !LOGIN_LINK_ID_PATTERN.test(id) || token.length < 16 || token.length > 256) {
+    return redirectResponse("/auth/login?error=redeem_failed");
+  }
+
+  const key = loginLinkKey(id);
+  const object = await env.ARTIFACTS.get(key);
+
+  if (!object) {
+    return redirectResponse("/auth/login?error=redeem_failed");
+  }
+
+  let record: LoginLinkRecord | null = null;
+
+  try {
+    record = parseLoginLinkRecord(JSON.parse(await object.text()));
+  } catch {
+    record = null;
+  }
+
+  const expiresAtMs = record ? Date.parse(record.expiresAt) : Number.NaN;
+
+  if (
+    !record ||
+    record.usedAt ||
+    Number.isNaN(expiresAtMs) ||
+    Date.now() >= expiresAtMs ||
+    !constantTimeEqual(await sha256Hex(token), record.tokenHash)
+  ) {
+    return redirectResponse("/auth/login?error=redeem_failed");
+  }
+
+  const consumed: LoginLinkRecord = {
+    ...record,
+    usedAt: new Date().toISOString(),
+  };
+
+  const claimed = await env.ARTIFACTS.put(key, JSON.stringify(consumed), {
+    onlyIf: { etagMatches: object.etag },
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
+
+  if (!claimed) {
+    return redirectResponse("/auth/login?error=redeem_failed");
+  }
+
+  await env.ARTIFACTS.delete(key).catch(() => undefined);
+
+  const sessionCookie = await mintSessionCookie(request, env, { sub: "login-link" });
+  const headers = authSecureHeaders({ Location: "/" });
+  headers.append("Set-Cookie", sessionCookie);
+
+  return new Response(null, { status: 302, headers });
+}
+
+function loginErrorMessage(code: string | null): string | undefined {
+  switch (code) {
+    case "access_denied":
+      return "Google sign-in was cancelled or denied.";
+    case "unauthorized":
+      return "This Google account is not authorized to access PageBin.";
+    case "invalid_state":
+      return "Sign-in session expired or did not match. Please try again.";
+    case "config":
+      return "Google sign-in is not configured for this environment.";
+    case "redeem_failed":
+      return "Login link is invalid, expired, or has already been used.";
+    case "exchange_failed":
+      return "Unable to complete Google sign-in. Please try again.";
+    default:
+      return undefined;
+  }
+}
+
+function renderLoginPageResponse(errorCode: string | null, next: string, status: number): Response {
+  const safeError = loginErrorMessage(errorCode);
+
+  const googleHref =
+    next !== "/" ? `/auth/google?next=${encodeURIComponent(next)}` : "/auth/google";
+
+  const errorBlock = safeError ? `<p class="error" role="alert">${escapeHtml(safeError)}</p>` : "";
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<title>Sign in · PageBin</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{min-height:100dvh;margin:0;display:grid;place-items:center;padding:24px;background:#000000;color:#fafafa;font:14px/1.5 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+main{width:min(100%,380px);padding:32px;border:1px solid #1e1e24;border-radius:12px;background:#09090b}
+.brand{display:inline-flex;align-items:center;gap:8px;margin-bottom:20px;font-size:15px;font-weight:600;letter-spacing:-.02em;color:#fafafa}
+.brand img{width:20px;height:20px;display:block;border-radius:5px}
+h1{margin:0 0 8px;font-size:20px;font-weight:600;line-height:1.2;letter-spacing:-.02em}
+p{margin:0 0 22px;color:#a1a1aa}
+.error{margin:0 0 18px;padding:10px 12px;border:1px solid rgba(248,113,113,.32);border-radius:8px;background:rgba(248,113,113,.1);color:#fca5a5;font-size:13px}
+.btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;height:40px;padding:0 16px;border:1px solid #2c2c36;border-radius:8px;background:#121216;color:#fafafa;font-size:14px;font-weight:500;text-decoration:none;transition:background-color 120ms ease,border-color 120ms ease}
+.btn:hover{background:#17171d;border-color:#60a5fa}
+.btn:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+<div class="brand"><img src="/icons/pagebin.svg" alt="" width="20" height="20"><span>PageBin</span></div>
+<h1>Admin sign in</h1>
+<p>Sign in with your authorized Google account to manage artifacts.</p>
+${errorBlock}
+<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>
+</main>
+</body>
+</html>`;
+
+  return new Response(html, {
+    status,
+    headers: authSecureHeaders({
+      "Content-Security-Policy": LOGIN_PAGE_CSP,
+      "Content-Type": "text/html; charset=utf-8",
+    }),
+  });
+}
+
+function redirectResponse(location: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: authSecureHeaders({ Location: location }),
+  });
+}
+
+function authJson<T>(payload: T, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: authSecureHeaders({ "Content-Type": "application/json; charset=utf-8" }),
+  });
+}
+
+function authSecureHeaders(headers: HeadersInit = {}): Headers {
+  const next = new Headers(headers);
+
+  next.set("Cache-Control", "private, max-age=0, no-store, no-transform");
+  next.set("Referrer-Policy", "no-referrer");
+  next.set("X-Content-Type-Options", "nosniff");
+  next.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+  next.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+
+  return next;
+}
+
+function sanitizeNextPath(raw: string | null | undefined): string {
+  if (!raw) {
+    return "/";
+  }
+
+  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
+    return "/";
+  }
+
+  if (hasControlCharacter(raw)) {
+    return "/";
+  }
+
+  try {
+    const parsed = new URL(raw, "https://pagebin.invalid");
+
+    if (parsed.origin !== "https://pagebin.invalid") {
+      return "/";
+    }
+
+    if (parsed.pathname.startsWith("//")) {
+      return "/";
+    }
+
+    if (parsed.pathname === "/auth" || parsed.pathname.startsWith("/auth/")) {
+      return "/";
+    }
+
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
+function formatSessionSetCookie(
+  request: Request,
+  env: AuthEnv,
+  value: string,
+  maxAge: number,
+): string {
+  const url = new URL(request.url);
+  const parts = [`${SESSION_COOKIE_NAME}=${value}`, "HttpOnly", "Path=/", "SameSite=Lax"];
+
+  if (url.protocol === "https:") {
+    parts.push("Secure");
+  }
+
+  const domain = sessionCookieDomain(url.hostname, env);
+
+  if (domain) {
+    parts.push(`Domain=${domain}`);
+  }
+
+  parts.push(`Max-Age=${maxAge}`);
+
+  return parts.join("; ");
+}
+
+function formatOAuthStateSetCookie(request: Request, value: string, maxAge: number): string {
+  const url = new URL(request.url);
+  const parts = [`${OAUTH_STATE_COOKIE_NAME}=${value}`, "HttpOnly", "Path=/auth", "SameSite=Lax"];
+
+  if (url.protocol === "https:") {
+    parts.push("Secure");
+  }
+
+  parts.push(`Max-Age=${maxAge}`);
+
+  return parts.join("; ");
+}
+
+function sessionCookieDomain(requestHostname: string, env: AuthEnv): string | null {
+  const configured = env.PAGEBIN_SESSION_COOKIE_DOMAIN?.trim().toLowerCase().replace(/^\.+/, "");
+
+  if (!configured || !configured.includes(".") || isIpOrLocalhost(configured)) {
+    return null;
+  }
+
+  if (configured === "workers.dev" || configured.endsWith(".workers.dev")) {
+    return null;
+  }
+
+  const host = requestHostname.toLowerCase().replace(/\.+$/, "");
+
+  if (!host || isIpOrLocalhost(host) || host === "workers.dev" || host.endsWith(".workers.dev")) {
+    return null;
+  }
+
+  if (host === configured || host.endsWith(`.${configured}`)) {
+    return configured;
+  }
+
+  return null;
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function isIpOrLocalhost(hostname: string): boolean {
+  if (hostname === "localhost" || hostname.endsWith(".localhost")) {
+    return true;
+  }
+
+  if (hostname.includes(":") || hostname.startsWith("[")) {
+    return true;
+  }
+
+  return /^\d+(?:\.\d+){3}$/.test(hostname);
+}
+
+function configuredSessionVersion(env: AuthEnv): string {
+  return env.PAGEBIN_SESSION_VERSION?.trim() || "1";
+}
+
+function hasValidSessionSecret(env: AuthEnv): boolean {
+  const secret = env.PAGEBIN_SESSION_SECRET;
+
+  if (!secret || secret.trim().length === 0) {
+    return false;
+  }
+
+  return new TextEncoder().encode(secret).byteLength >= MIN_SESSION_SECRET_BYTES;
+}
+
+function hasAdminGoogleAllowlist(env: AuthEnv): boolean {
+  return (
+    parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_SUBS, false).length > 0 ||
+    parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_EMAILS, true).length > 0
+  );
+}
+
+async function importSessionHmacKey(
+  env: AuthEnv,
+  usages: ("sign" | "verify")[],
+): Promise<CryptoKey | null> {
+  if (!hasValidSessionSecret(env) || !env.PAGEBIN_SESSION_SECRET) {
+    return null;
+  }
+
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(env.PAGEBIN_SESSION_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    usages,
+  );
+}
+
+async function signHmacToken<T>(key: CryptoKey, context: string, payload: T): Promise<string> {
+  const encodedPayload = base64Url(new TextEncoder().encode(JSON.stringify(payload)));
+  const signingInput = new TextEncoder().encode(`${context}${encodedPayload}`);
+  const signature = await crypto.subtle.sign("HMAC", key, signingInput);
+
+  return `${encodedPayload}.${base64Url(new Uint8Array(signature))}`;
+}
+
+// Verifies HMAC-SHA256 signature and decodes JSON payload for subsequent strict schema validation.
+// oxlint-disable-next-line anti-slop/no-unknown-returns -- Callers pass the decoded JSON value directly into a strict validator.
+async function verifyHmacToken(key: CryptoKey, context: string, token: string): Promise<unknown> {
+  const parts = token.split(".");
+
+  if (parts.length !== 2) {
+    return null;
+  }
+
+  const [encodedPayload, encodedSignature] = parts;
+
+  if (!encodedPayload || !encodedSignature) {
+    return null;
+  }
+
+  const signature = decodeBase64Url(encodedSignature);
+  const payloadBytes = decodeBase64Url(encodedPayload);
+
+  if (!signature || !payloadBytes) {
+    return null;
+  }
+
+  const signingInput = new TextEncoder().encode(`${context}${encodedPayload}`);
+  const valid = await crypto.subtle.verify("HMAC", key, signature, signingInput);
+
+  if (!valid) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(payloadBytes),
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGoogleSigningKey(
+  jwksUrl: string,
+  kid: string,
+  forceRefresh: boolean,
+): Promise<CryptoKey | null> {
+  const cacheKey = `${jwksUrl}\0${kid}`;
+  const nowMs = Date.now();
+
+  if (!forceRefresh) {
+    const cached = googleKeyCache.get(cacheKey);
+
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.key;
+    }
+
+    if (cached) {
+      googleKeyCache.delete(cacheKey);
+    }
+  }
+
+  const certsResponse = await fetch(jwksUrl, {
+    cf: forceRefresh ? { cacheTtl: 0 } : { cacheTtl: 3600, cacheEverything: true },
+  });
+
+  if (!certsResponse.ok) {
+    return null;
+  }
+
+  const jwk = parseGoogleJwk(await certsResponse.json(), kid);
+
+  if (!jwk) {
+    return null;
+  }
+
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+
+  setBoundedCache(
+    googleKeyCache,
+    cacheKey,
+    { key, expiresAt: nowMs + GOOGLE_KEY_CACHE_TTL_MS },
+    GOOGLE_KEY_CACHE_MAX_ENTRIES,
+  );
+
+  return key;
+}
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
+
+  cache.set(key, value);
+}
+
+function resolveAdminOrigin(env: AuthEnv, url: URL): string | null {
+  const configured = env.PAGEBIN_ADMIN_ORIGIN?.trim();
+
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+
+      return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.origin : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (url.hostname === "api.page-bin.com") {
+    return "https://admin.page-bin.com";
+  }
+
+  return url.origin;
+}
+
+async function isValidPublishBearer(request: Request, expectedToken: string): Promise<boolean> {
+  const header = request.headers.get("Authorization") ?? "";
+  const match = header.match(/^Bearer\s+(.+)$/i);
+
+  if (!match?.[1]) {
+    return false;
+  }
+
+  const providedHash = await sha256Hex(match[1]);
+  const expectedHash = await sha256Hex(expectedToken);
+
+  return constantTimeEqual(providedHash, expectedHash);
+}
+
+function loginLinkKey(id: string): string {
+  return `${LOGIN_LINK_PREFIX}${id}.json`;
+}
+
+function parseCommaList(raw: string | undefined, lowercase: boolean): string[] {
+  if (!raw) {
+    return [];
+  }
+
+  const entries: string[] = [];
+
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+
+    if (trimmed) {
+      entries.push(lowercase ? trimmed.toLowerCase() : trimmed);
+    }
+  }
+
+  return entries;
+}
+
+function readAllCookies(header: string | null, name: string): string[] {
+  if (!header) {
+    return [];
+  }
+
+  const values: string[] = [];
+
+  for (const part of header.split(";")) {
+    const eqIndex = part.indexOf("=");
+
+    if (eqIndex <= 0) {
+      continue;
+    }
+
+    const key = part.slice(0, eqIndex).trim();
+
+    if (key === name) {
+      const value = part.slice(eqIndex + 1).trim();
+
+      if (value) {
+        values.push(value);
+      }
+    }
+  }
+
+  return values;
+}
+
+function readFirstCookie(header: string | null, name: string): string | null {
+  return readAllCookies(header, name)[0] ?? null;
+}
+
+// Validate untrusted JSON structures from cookies, OIDC tokens, JWKS responses, and R2 login links.
+// oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseSessionPayload(value: unknown): SessionPayload | null {
+  if (
+    !isPlainObject(value) ||
+    typeof value.sub !== "string" ||
+    !value.sub ||
+    value.role !== "admin" ||
+    typeof value.iat !== "number" ||
+    !Number.isFinite(value.iat) ||
+    typeof value.exp !== "number" ||
+    !Number.isFinite(value.exp) ||
+    typeof value.v !== "string" ||
+    !value.v
+  ) {
+    return null;
+  }
+
+  if (value.email !== undefined && typeof value.email !== "string") {
+    return null;
+  }
+
+  return {
+    sub: value.sub,
+    ...(value.email !== undefined ? { email: value.email } : {}),
+    role: "admin",
+    iat: value.iat,
+    exp: value.exp,
+    v: value.v,
+  };
+}
+
+function parseOAuthStatePayload(value: unknown): OAuthStatePayload | null {
+  if (
+    !isPlainObject(value) ||
+    typeof value.state !== "string" ||
+    !value.state ||
+    typeof value.nonce !== "string" ||
+    !value.nonce ||
+    typeof value.codeVerifier !== "string" ||
+    !value.codeVerifier ||
+    typeof value.next !== "string" ||
+    typeof value.exp !== "number" ||
+    !Number.isFinite(value.exp)
+  ) {
+    return null;
+  }
+
+  return {
+    state: value.state,
+    nonce: value.nonce,
+    codeVerifier: value.codeVerifier,
+    next: value.next,
+    exp: value.exp,
+  };
+}
+
+function parseGoogleJwtHeader(value: unknown): GoogleJwtHeader | null {
+  if (
+    !isPlainObject(value) ||
+    value.alg !== "RS256" ||
+    typeof value.kid !== "string" ||
+    !value.kid
+  ) {
+    return null;
+  }
+
+  return { alg: "RS256", kid: value.kid };
+}
+
+function parseGoogleIdTokenClaims(value: unknown): GoogleIdTokenClaims | null {
+  if (
+    !isPlainObject(value) ||
+    typeof value.sub !== "string" ||
+    !value.sub ||
+    typeof value.iss !== "string" ||
+    typeof value.exp !== "number" ||
+    !Number.isFinite(value.exp)
+  ) {
+    return null;
+  }
+
+  const aud = value.aud;
+
+  if (
+    typeof aud !== "string" &&
+    !(Array.isArray(aud) && aud.every((item): item is string => typeof item === "string"))
+  ) {
+    return null;
+  }
+
+  if (value.email !== undefined && typeof value.email !== "string") {
+    return null;
+  }
+
+  if (value.email_verified !== undefined && typeof value.email_verified !== "boolean") {
+    return null;
+  }
+
+  if (value.nonce !== undefined && typeof value.nonce !== "string") {
+    return null;
+  }
+
+  if (value.iat !== undefined && (typeof value.iat !== "number" || !Number.isFinite(value.iat))) {
+    return null;
+  }
+
+  if (value.nbf !== undefined && (typeof value.nbf !== "number" || !Number.isFinite(value.nbf))) {
+    return null;
+  }
+
+  return {
+    sub: value.sub,
+    iss: value.iss,
+    aud,
+    exp: value.exp,
+    ...(value.email !== undefined ? { email: value.email } : {}),
+    ...(value.email_verified !== undefined ? { email_verified: value.email_verified } : {}),
+    ...(value.iat !== undefined ? { iat: value.iat } : {}),
+    ...(value.nbf !== undefined ? { nbf: value.nbf } : {}),
+    ...(value.nonce !== undefined ? { nonce: value.nonce } : {}),
+  };
+}
+
+function parseGoogleJwk(value: unknown, kid: string): JsonWebKey | null {
+  if (!isPlainObject(value) || !Array.isArray(value.keys)) {
+    return null;
+  }
+
+  const key = value.keys.find((entry) => isPlainObject(entry) && entry.kid === kid);
+
+  if (
+    !isPlainObject(key) ||
+    key.kty !== "RSA" ||
+    typeof key.n !== "string" ||
+    typeof key.e !== "string"
+  ) {
+    return null;
+  }
+
+  if (key.use !== undefined && key.use !== "sig") {
+    return null;
+  }
+
+  if (key.alg !== undefined && key.alg !== "RS256") {
+    return null;
+  }
+
+  return { kty: "RSA", n: key.n, e: key.e };
+}
+
+function parseTokenEndpointIdToken(value: unknown): string | null {
+  if (!isPlainObject(value) || typeof value.id_token !== "string" || !value.id_token) {
+    return null;
+  }
+
+  return value.id_token;
+}
+
+function parseLoginLinkRecord(value: unknown): LoginLinkRecord | null {
+  if (
+    !isPlainObject(value) ||
+    typeof value.tokenHash !== "string" ||
+    !value.tokenHash ||
+    typeof value.expiresAt !== "string" ||
+    typeof value.createdAt !== "string"
+  ) {
+    return null;
+  }
+
+  if (value.usedAt !== undefined && typeof value.usedAt !== "string") {
+    return null;
+  }
+
+  return {
+    tokenHash: value.tokenHash,
+    expiresAt: value.expiresAt,
+    createdAt: value.createdAt,
+    ...(value.usedAt !== undefined ? { usedAt: value.usedAt } : {}),
+  };
+}
+// oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
+
+function randomBase64Url(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+
+  return base64Url(bytes);
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256Base64Url(value: string): Promise<string> {
+  const bytes = new TextEncoder().encode(value);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+
+  return base64Url(new Uint8Array(digest));
+}
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = "";
+
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+function decodeBase64Url(value: string): Uint8Array<ArrayBuffer> | null {
+  if (!value || !BASE64URL_PATTERN.test(value)) {
+    return null;
+  }
+
+  try {
+    const padded = value
+      .replaceAll("-", "+")
+      .replaceAll("_", "/")
+      .padEnd(Math.ceil(value.length / 4) * 4, "=");
+
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function constantTimeEqual(left: string, right: string): boolean {
+  const leftBytes = new TextEncoder().encode(left);
+  const rightBytes = new TextEncoder().encode(right);
+  const length = Math.max(leftBytes.length, rightBytes.length);
+  let difference = leftBytes.length ^ rightBytes.length;
+
+  for (let index = 0; index < length; index += 1) {
+    difference |= (leftBytes[index] ?? 0) ^ (rightBytes[index] ?? 0);
+  }
+
+  return difference === 0;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}

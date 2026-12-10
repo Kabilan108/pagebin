@@ -368,7 +368,7 @@ describe("worker", () => {
       if (!signatureValid) signature[0] = (signature[0] ?? 0) ^ 1;
 
       return worker.fetch(
-        new Request("https://admin.page-bin.com/", {
+        new Request("https://admin.page-bin.com/api/dashboard/artifacts", {
           headers: {
             "Cf-Access-Jwt-Assertion": `${message}.${base64UrlForTest(signature)}${suffix}`,
           },
@@ -2457,8 +2457,16 @@ describe("worker", () => {
         )
       ).status,
     ).toBe(404);
+    const adminRoot = await worker.fetch(new Request("https://admin.page-bin.com/"), env as never);
+    expect(adminRoot.status).toBe(302);
+    expect(adminRoot.headers.get("Location")).toBe("/auth/login");
     expect(
-      (await worker.fetch(new Request("https://admin.page-bin.com/"), env as never)).status,
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/api/dashboard/artifacts"),
+          env as never,
+        )
+      ).status,
     ).toBe(401);
   });
 

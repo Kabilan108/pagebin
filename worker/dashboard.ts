@@ -285,6 +285,48 @@ export function dashboardHtml(): string {
     border-color: var(--line-strong);
   }
 
+  .rail-foot {
+    padding: 8px 10px 10px;
+    border-top: 1px solid var(--line);
+    flex-shrink: 0;
+  }
+
+  .sign-out-btn {
+    width: 100%;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-3);
+    text-align: left;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .sign-out-btn:hover {
+    background: var(--elevated);
+    color: var(--text);
+  }
+
+  .sign-out-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .sign-out-btn svg {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+    opacity: 0.75;
+  }
+
   /* Main area */
   .main {
     margin-left: var(--rail-w);
@@ -1228,7 +1270,9 @@ export function dashboardHtml(): string {
     font-size: 13.5px;
   }
 
-  .empty button {
+  .empty button,
+  .empty a.empty-action {
+    display: inline-block;
     margin-top: 12px;
     padding: 6px 12px;
     border-radius: 6px;
@@ -1237,7 +1281,8 @@ export function dashboardHtml(): string {
     background: var(--elevated);
     font-size: 12.5px;
   }
-  .empty button:hover { border-color: var(--accent); }
+  .empty button:hover,
+  .empty a.empty-action:hover { border-color: var(--accent); }
 
   /* Lightbox for Media gallery */
   .lightbox {
@@ -1511,6 +1556,13 @@ export function dashboardHtml(): string {
         </div>
         <div id="projectsList"></div>
       </section>
+    </div>
+
+    <div class="rail-foot">
+      <button type="button" class="sign-out-btn" id="signOutBtn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        <span>Sign out</span>
+      </button>
     </div>
   </aside>
 
@@ -1845,6 +1897,7 @@ export function dashboardHtml(): string {
     acIndex: 0,
     acItems: [],
     lightboxId: null,
+    sessionExpired: false,
     toastTimer: 0
   };
 
@@ -1885,6 +1938,7 @@ export function dashboardHtml(): string {
   const $lbNext = document.getElementById("lbNext");
   const $lbDownload = document.getElementById("lbDownload");
   const $mobileFab = document.getElementById("mobileFab");
+  const $signOutBtn = document.getElementById("signOutBtn");
   const $toast = document.getElementById("toast");
   const ARTIFACTS_ENDPOINT = "/api/dashboard/artifacts";
   let mutationPending = false;
@@ -1936,8 +1990,38 @@ export function dashboardHtml(): string {
     };
   }
 
+  function loginHref() {
+    const next = location.pathname + location.search;
+    return next && next !== "/" ? "/auth/login?next=" + encodeURIComponent(next) : "/auth/login";
+  }
+
+  function renderSessionExpired() {
+    $listRoot.replaceChildren(
+      el(
+        "div",
+        { class: "empty", role: "status" },
+        el("div", { text: "Session expired." }),
+        el("a", { class: "empty-action", href: loginHref(), text: "Sign in" })
+      )
+    );
+  }
+
+  function markSessionExpired() {
+    state.sessionExpired = true;
+    thumbUploadQueue.length = 0;
+    closeRowMenu();
+    closeLightbox();
+    renderSessionExpired();
+  }
+
   async function requestJson(path, failureMessage, options) {
     const response = await fetch(path, options);
+    if (response.status === 401) {
+      markSessionExpired();
+      const error = new Error("Session expired");
+      error.status = 401;
+      throw error;
+    }
     const data = await response.json().catch(() => null);
     if (!response.ok || !data) throw new Error(data?.error || failureMessage);
     return data;
@@ -1946,6 +2030,7 @@ export function dashboardHtml(): string {
   let refreshInFlight = false;
   let artifactsEtag = null;
   async function loadArtifacts(options = {}) {
+    if (state.sessionExpired) return;
     if (options.background && (refreshInFlight || activeRowMenu || state.lightboxId)) return;
     refreshInFlight = true;
     try {
@@ -1953,6 +2038,10 @@ export function dashboardHtml(): string {
         ? { headers: { "If-None-Match": artifactsEtag } }
         : undefined;
       const response = await fetch(ARTIFACTS_ENDPOINT, fetchOptions);
+      if (response.status === 401) {
+        markSessionExpired();
+        return;
+      }
       if (response.status === 304) {
         renderAll();
         return;
@@ -3209,6 +3298,10 @@ export function dashboardHtml(): string {
             },
             body: job.blob
           });
+          if (response.status === 401) {
+            markSessionExpired();
+            return;
+          }
           if (response.ok) {
             job.artifact.thumbnailVersion = version;
             if (job.artifact.kind === "video" && Number.isFinite(job.duration) && job.duration > 0) {
@@ -3583,6 +3676,10 @@ export function dashboardHtml(): string {
 
   function renderList() {
     closeRowMenu();
+    if (state.sessionExpired) {
+      renderSessionExpired();
+      return;
+    }
     const items = filteredArtifacts();
     const titles = {
       documents: "Documents",
@@ -3743,6 +3840,19 @@ export function dashboardHtml(): string {
   document.getElementById("railClose").addEventListener("click", () => setDrawer(false));
   $drawerBackdrop.addEventListener("click", () => setDrawer(false));
 
+  $signOutBtn.addEventListener("click", async () => {
+    $signOutBtn.disabled = true;
+    try {
+      await fetch("/auth/logout", {
+        method: "POST",
+        headers: { "X-PageBin-Dashboard": "1" }
+      });
+    } catch {
+      // Redirect to login even if the logout request fails.
+    }
+    location.assign("/auth/login");
+  });
+
   $projFilter.addEventListener("input", () => {
     state.projSearch = $projFilter.value;
     renderSidebar();
@@ -3853,15 +3963,15 @@ export function dashboardHtml(): string {
     await loadArtifacts();
 
     const itemParam = params.get("item");
-    if (state.view === "media" && itemParam) {
+    if (!state.sessionExpired && state.view === "media" && itemParam) {
       if (!openLightbox(itemParam)) syncUrl();
     }
 
     setInterval(() => {
-      if (!document.hidden) loadArtifacts({ background: true });
+      if (!document.hidden && !state.sessionExpired) loadArtifacts({ background: true });
     }, 35000);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) loadArtifacts({ background: true });
+      if (!document.hidden && !state.sessionExpired) loadArtifacts({ background: true });
     });
   }
 

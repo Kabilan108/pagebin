@@ -23,6 +23,7 @@ PAGEBIN_USERCONTENT_ORIGIN = "https://{label}.pagebin-usercontent.com"
 PAGEBIN_CAPABILITY_KEY_VERSION = "v1"
 PAGEBIN_ACCESS_TEAM_DOMAIN = "stochastic-ape.cloudflareaccess.com"
 PAGEBIN_ACCESS_AUD = "7d9a15dcd0594c4a1cb3247c8ca6f4057e716aa0b6f8b9c1faaaba4bf2fda797"
+PAGEBIN_SESSION_COOKIE_DOMAIN = ".page-bin.com"
 
 [triggers]
 crons = ["0 0 * * SUN"]

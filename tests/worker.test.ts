@@ -14,6 +14,7 @@ import {
 interface StoredObject {
   bytes: ArrayBuffer;
   customMetadata?: Record<string, string>;
+  httpMetadata?: { contentType?: string };
   etag: string;
   uploaded: Date;
 }
@@ -39,10 +40,13 @@ class MemoryR2Bucket {
   metadataGetDelayMs = 0;
   pauseBeforeNextMetadataPut: BucketPause | null = null;
   pauseBeforeNextReviewPut: BucketPause | null = null;
+  pauseBeforeNextThumbnailHead: BucketPause | null = null;
+  pauseBeforeNextThumbnailPut: BucketPause | null = null;
   pauseNextMetadataGetAfterRead: BucketPause | null = null;
   reviewObjectsFirstOnNextList = false;
   listPageSize = Number.POSITIVE_INFINITY;
   listRequestCount = 0;
+  headRequestCount = 0;
   private activeMetadataGets = 0;
   private etagSequence = 0;
 
@@ -51,6 +55,7 @@ class MemoryR2Bucket {
     value: string | ArrayBuffer | ArrayBufferView | ReadableStream,
     options: {
       customMetadata?: Record<string, string>;
+      httpMetadata?: { contentType?: string };
       onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
       sha256?: string;
     } = {},
@@ -73,6 +78,13 @@ class MemoryR2Bucket {
     if (options.onlyIf && key.endsWith("/review.json") && this.pauseBeforeNextReviewPut) {
       const pause = this.pauseBeforeNextReviewPut;
       this.pauseBeforeNextReviewPut = null;
+      pause.started();
+      await pause.release;
+    }
+
+    if (key.endsWith("/thumbnail") && this.pauseBeforeNextThumbnailPut) {
+      const pause = this.pauseBeforeNextThumbnailPut;
+      this.pauseBeforeNextThumbnailPut = null;
       pause.started();
       await pause.release;
     }
@@ -113,6 +125,7 @@ class MemoryR2Bucket {
       this.objects.set(key, {
         bytes,
         ...(options.customMetadata ? { customMetadata: options.customMetadata } : {}),
+        ...(options.httpMetadata ? { httpMetadata: options.httpMetadata } : {}),
         etag,
         uploaded: new Date(),
       });
@@ -127,6 +140,7 @@ class MemoryR2Bucket {
       this.objects.set(key, {
         bytes,
         ...(options.customMetadata ? { customMetadata: options.customMetadata } : {}),
+        ...(options.httpMetadata ? { httpMetadata: options.httpMetadata } : {}),
         etag,
         uploaded: new Date(),
       });
@@ -139,6 +153,7 @@ class MemoryR2Bucket {
     this.objects.set(key, {
       bytes: value,
       ...(options.customMetadata ? { customMetadata: options.customMetadata } : {}),
+      ...(options.httpMetadata ? { httpMetadata: options.httpMetadata } : {}),
       etag,
       uploaded: new Date(),
     });
@@ -147,10 +162,25 @@ class MemoryR2Bucket {
   }
 
   async head(key: string) {
+    this.headRequestCount += 1;
+
+    if (key.endsWith("/thumbnail") && this.pauseBeforeNextThumbnailHead) {
+      const pause = this.pauseBeforeNextThumbnailHead;
+      this.pauseBeforeNextThumbnailHead = null;
+      pause.started();
+      await pause.release;
+    }
+
     const object = this.objects.get(key);
 
     return object
-      ? { size: object.bytes.byteLength, etag: object.etag, httpEtag: `"${object.etag}"` }
+      ? {
+          size: object.bytes.byteLength,
+          etag: object.etag,
+          httpEtag: `"${object.etag}"`,
+          ...(object.customMetadata ? { customMetadata: object.customMetadata } : {}),
+          ...(object.httpMetadata ? { httpMetadata: object.httpMetadata } : {}),
+        }
       : null;
   }
 
@@ -162,7 +192,10 @@ class MemoryR2Bucket {
     text: () => Promise<string>;
     arrayBuffer: () => Promise<ArrayBuffer>;
     etag: string;
+    httpEtag: string;
+    size: number;
     customMetadata?: Record<string, string>;
+    httpMetadata?: { contentType?: string };
   } | null> {
     const tracksConcurrency = key.endsWith("/metadata.json");
 
@@ -200,7 +233,10 @@ class MemoryR2Bucket {
           : object.bytes,
       ).body,
       ...(object.customMetadata ? { customMetadata: object.customMetadata } : {}),
+      ...(object.httpMetadata ? { httpMetadata: object.httpMetadata } : {}),
       etag: object.etag,
+      httpEtag: `"${object.etag}"`,
+      size: object.bytes.byteLength,
       text: async () => new TextDecoder().decode(object.bytes),
     };
   }
@@ -343,9 +379,12 @@ describe("worker", () => {
 
     try {
       expect((await requestWithClaims(baseClaims)).status).toBe(200);
+      expect(keyRequests).toBe(1);
+      expect((await requestWithClaims(baseClaims)).status).toBe(200);
       expect(
         (await requestWithClaims({ ...baseClaims, aud: ["other", "pagebin-test"] })).status,
       ).toBe(200);
+      expect(keyRequests).toBe(1);
       expect((await requestWithClaims(baseClaims, false)).status).toBe(401);
       expect((await requestWithClaims({ ...baseClaims, aud: "other" })).status).toBe(401);
       expect((await requestWithClaims({ ...baseClaims, exp: 1 })).status).toBe(401);
@@ -3213,11 +3252,490 @@ describe("file and bundle artifacts", () => {
 
     const dashboard = await worker.fetch(new Request("http://localhost/"), env as never);
     expect(dashboard.headers.get("Content-Security-Policy")).toContain("media-src 'self'");
+    expect(dashboard.headers.get("Content-Security-Policy")).toContain("img-src 'self' blob:");
 
     expect(
       (await uploadRequest(env, `/api/artifacts/${session.id}`, undefined, "DELETE")).status,
     ).toBe(200);
     expect((await media()).status).toBe(404);
+  });
+
+  test("caches versioned dashboard media, skips R2 head on GET/Range, and supports 304", async () => {
+    const env = createEnv();
+    const session = await beginBundle(env, { "clip.mp4": "video bytes" });
+    const committed = await session.commit();
+    expect(committed.status).toBe(201);
+    const { contentSha256 } = (await committed.json()) as { contentSha256: string };
+    const path = `/api/dashboard/artifacts/${session.id}/media`;
+
+    env.ARTIFACTS.headRequestCount = 0;
+
+    const versioned = await worker.fetch(
+      new Request(`http://localhost${path}?v=${contentSha256}`),
+      env as never,
+    );
+
+    expect(versioned.status).toBe(200);
+    expect(versioned.headers.get("Cache-Control")).toBe(
+      "private, max-age=604800, immutable, no-transform",
+    );
+    expect(env.ARTIFACTS.headRequestCount).toBe(0);
+    const etag = versioned.headers.get("ETag");
+    expect(etag).toBeTruthy();
+    expect(await versioned.text()).toBe("video bytes");
+
+    const range = await worker.fetch(
+      new Request(`http://localhost${path}?v=${contentSha256}`, {
+        headers: { Range: "bytes=0-4" },
+      }),
+      env as never,
+    );
+
+    expect(range.status).toBe(206);
+    expect(range.headers.get("Content-Range")).toBe("bytes 0-4/11");
+    expect(range.headers.get("Cache-Control")).toBe(
+      "private, max-age=604800, immutable, no-transform",
+    );
+    expect(env.ARTIFACTS.headRequestCount).toBe(0);
+    expect(await range.text()).toBe("video");
+
+    const notModified = await worker.fetch(
+      new Request(`http://localhost${path}?v=${contentSha256}`, {
+        headers: { "If-None-Match": etag! },
+      }),
+      env as never,
+    );
+
+    expect(notModified.status).toBe(304);
+    expect(await notModified.text()).toBe("");
+
+    const unversioned = await worker.fetch(new Request(`http://localhost${path}`), env as never);
+    expect(unversioned.headers.get("Cache-Control")).toContain("no-store");
+
+    const download = await worker.fetch(
+      new Request(`http://localhost${path}?v=${contentSha256}&download=1`),
+      env as never,
+    );
+
+    expect(download.headers.get("Cache-Control")).toContain("no-store");
+  });
+
+  test("stores, serves, validates, rebuilds, and invalidates dashboard media thumbnails", async () => {
+    const env = createEnv();
+    const session = await beginBundle(env, { "demo.mp4": "video payload" });
+    const committed = await session.commit();
+    expect(committed.status).toBe(201);
+    const { contentSha256 } = (await committed.json()) as { contentSha256: string };
+    const thumbPath = `/api/dashboard/artifacts/${session.id}/thumbnail`;
+
+    const webpBytes = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+      0x20,
+    ]);
+
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+
+    // Missing thumbnail returns 404.
+    expect(
+      (await worker.fetch(new Request(`http://localhost${thumbPath}`), env as never)).status,
+    ).toBe(404);
+
+    // PUT requires dashboard auth and CSRF header.
+    expect(
+      (
+        await worker.fetch(
+          new Request(`https://admin.page-bin.com${thumbPath}?v=${contentSha256}`, {
+            method: "PUT",
+            headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+            body: webpBytes,
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request(`http://localhost${thumbPath}?v=${contentSha256}`, {
+            method: "PUT",
+            headers: { "Content-Type": "image/webp" },
+            body: webpBytes,
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Rejects stale version, unsafe MIME, bad magic bytes, and invalid duration.
+    expect(
+      (
+        await worker.fetch(
+          new Request(`http://localhost${thumbPath}?v=wrong-sha`, {
+            method: "PUT",
+            headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+            body: webpBytes,
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(409);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request(`http://localhost${thumbPath}?v=${contentSha256}`, {
+            method: "PUT",
+            headers: { "Content-Type": "image/svg+xml", "X-PageBin-Dashboard": "1" },
+            body: "<svg/>",
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(415);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request(`http://localhost${thumbPath}?v=${contentSha256}`, {
+            method: "PUT",
+            headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+            body: "not-a-webp",
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(400);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request(`http://localhost${thumbPath}?v=${contentSha256}&duration=-5`, {
+            method: "PUT",
+            headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+            body: webpBytes,
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(400);
+
+    // Store valid WebP thumbnail + video duration.
+    const stored = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${contentSha256}&duration=14.567`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+        body: webpBytes,
+      }),
+      env as never,
+    );
+
+    expect(stored.status).toBe(200);
+    expect(await stored.json()).toEqual({
+      id: session.id,
+      thumbnailVersion: contentSha256,
+      mediaDuration: 14.57,
+    });
+
+    // Dashboard list exposes thumbnailVersion, mediaDuration, and conditional ETag 304.
+    const listFirst = await worker.fetch(
+      new Request("http://localhost/api/dashboard/artifacts"),
+      env as never,
+    );
+
+    expect(listFirst.status).toBe(200);
+    const listEtag = listFirst.headers.get("ETag");
+    expect(listEtag).toBeTruthy();
+    const listPayload = (await listFirst.json()) as { artifacts: DashboardIndexEntry[] };
+    expect(listPayload.artifacts[0]).toMatchObject({
+      id: session.id,
+      thumbnailVersion: contentSha256,
+      mediaDuration: 14.57,
+    });
+
+    const listNotModified = await worker.fetch(
+      new Request("http://localhost/api/dashboard/artifacts", {
+        headers: { "If-None-Match": listEtag! },
+      }),
+      env as never,
+    );
+
+    expect(listNotModified.status).toBe(304);
+
+    // GET/HEAD serve immutable cached thumbnail and support 304.
+    const fetched = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${contentSha256}`),
+      env as never,
+    );
+
+    expect(fetched.status).toBe(200);
+    expect(fetched.headers.get("Content-Type")).toBe("image/webp");
+    expect(fetched.headers.get("Cache-Control")).toBe(
+      "private, max-age=604800, immutable, no-transform",
+    );
+    const thumbEtag = fetched.headers.get("ETag");
+    expect(new Uint8Array(await fetched.arrayBuffer())).toEqual(webpBytes);
+
+    const thumbHead = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${contentSha256}`, { method: "HEAD" }),
+      env as never,
+    );
+
+    expect(thumbHead.status).toBe(200);
+    expect(thumbHead.headers.get("Content-Length")).toBe(String(webpBytes.byteLength));
+
+    const thumbNotModified = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${contentSha256}`, {
+        headers: { "If-None-Match": thumbEtag! },
+      }),
+      env as never,
+    );
+
+    expect(thumbNotModified.status).toBe(304);
+
+    // Rebuilding the dashboard index recovers thumbnailVersion & mediaDuration from R2.
+    await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY);
+    const rebuilt = await readDashboardEntries(env);
+    expect(rebuilt[0]).toMatchObject({
+      id: session.id,
+      thumbnailVersion: contentSha256,
+      mediaDuration: 14.57,
+    });
+
+    // Replacing video content deletes the old thumbnail and clears index fields.
+    const replaced = await beginBundle(env, { "demo.mp4": "new video payload" }, session.id);
+    const replacedResp = await replaced.commit();
+    expect(replacedResp.status).toBe(200);
+    const { contentSha256: nextSha } = (await replacedResp.json()) as { contentSha256: string };
+    expect(
+      (await worker.fetch(new Request(`http://localhost${thumbPath}`), env as never)).status,
+    ).toBe(404);
+    const afterReplace = await readDashboardEntries(env);
+    expect(afterReplace[0]?.thumbnailVersion).toBeUndefined();
+    expect(afterReplace[0]?.mediaDuration).toBeUndefined();
+
+    // JPEG thumbnails work too.
+    const jpegPut = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${nextSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/jpeg", "X-PageBin-Dashboard": "1" },
+        body: jpegBytes,
+      }),
+      env as never,
+    );
+
+    expect(jpegPut.status).toBe(200);
+
+    const jpegGet = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${nextSha}`),
+      env as never,
+    );
+
+    expect(jpegGet.status).toBe(200);
+    expect(jpegGet.headers.get("Content-Type")).toBe("image/jpeg");
+
+    // Delayed thumbnail PUT from an older version must not overwrite a replacement's thumbnail.
+    let releaseStaleBody!: () => void;
+    let bodyReadStarted!: () => void;
+
+    const staleBodyStarted = new Promise<void>((resolve) => {
+      bodyReadStarted = resolve;
+    });
+
+    const staleStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        bodyReadStarted();
+        await new Promise<void>((resolve) => {
+          releaseStaleBody = resolve;
+        });
+        controller.enqueue(webpBytes);
+        controller.close();
+      },
+    });
+
+    const stalePutPromise = worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${nextSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+        body: staleStream,
+      }),
+      env as never,
+    );
+
+    await staleBodyStarted;
+
+    const thirdUpload = await beginBundle(env, { "demo.mp4": "third video payload" }, session.id);
+    const thirdCommit = await thirdUpload.commit();
+    expect(thirdCommit.status).toBe(200);
+    const { contentSha256: thirdSha } = (await thirdCommit.json()) as { contentSha256: string };
+
+    const freshPut = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${thirdSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/jpeg", "X-PageBin-Dashboard": "1" },
+        body: jpegBytes,
+      }),
+      env as never,
+    );
+
+    expect(freshPut.status).toBe(200);
+
+    releaseStaleBody();
+    const stalePut = await stalePutPromise;
+    expect(stalePut.status).toBe(409);
+
+    const preservedThumb = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${thirdSha}`),
+      env as never,
+    );
+
+    expect(preservedThumb.status).toBe(200);
+    expect(preservedThumb.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(new Uint8Array(await preservedThumb.arrayBuffer())).toEqual(jpegBytes);
+
+    // Delayed thumbnail R2.put() after the metadata recheck must also not overwrite a replacement.
+    const fourthUpload = await beginBundle(env, { "demo.mp4": "fourth video payload" }, session.id);
+    const fourthCommit = await fourthUpload.commit();
+    expect(fourthCommit.status).toBe(200);
+    const { contentSha256: fourthSha } = (await fourthCommit.json()) as { contentSha256: string };
+
+    let releasePut!: () => void;
+    let putStarted!: () => void;
+
+    const thumbPutPaused = new Promise<void>((resolve) => {
+      putStarted = resolve;
+    });
+
+    env.ARTIFACTS.pauseBeforeNextThumbnailPut = {
+      started: putStarted,
+      release: new Promise<void>((resolve) => {
+        releasePut = resolve;
+      }),
+    };
+
+    const pausedPutPromise = worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${fourthSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+        body: webpBytes,
+      }),
+      env as never,
+    );
+
+    await thumbPutPaused;
+
+    const fifthUpload = await beginBundle(env, { "demo.mp4": "fifth video payload" }, session.id);
+    const fifthCommit = await fifthUpload.commit();
+    expect(fifthCommit.status).toBe(200);
+    const { contentSha256: fifthSha } = (await fifthCommit.json()) as { contentSha256: string };
+
+    const fifthThumbPut = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${fifthSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/jpeg", "X-PageBin-Dashboard": "1" },
+        body: jpegBytes,
+      }),
+      env as never,
+    );
+
+    expect(fifthThumbPut.status).toBe(200);
+
+    releasePut();
+    const pausedPut = await pausedPutPromise;
+    expect(pausedPut.status).toBe(409);
+
+    const fifthThumbGet = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${fifthSha}`),
+      env as never,
+    );
+
+    expect(fifthThumbGet.status).toBe(200);
+    expect(fifthThumbGet.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(new Uint8Array(await fifthThumbGet.arrayBuffer())).toEqual(jpegBytes);
+
+    // Delayed thumbnail head() must happen before the final metadata recheck so it cannot capture
+    // a replacement's ETag while pairing it with stale metadata.
+    const sixthUpload = await beginBundle(env, { "demo.mp4": "sixth video payload" }, session.id);
+    const sixthCommit = await sixthUpload.commit();
+    expect(sixthCommit.status).toBe(200);
+    const { contentSha256: sixthSha } = (await sixthCommit.json()) as { contentSha256: string };
+
+    let releaseHead!: () => void;
+    let headStarted!: () => void;
+
+    const thumbHeadPaused = new Promise<void>((resolve) => {
+      headStarted = resolve;
+    });
+
+    env.ARTIFACTS.pauseBeforeNextThumbnailHead = {
+      started: headStarted,
+      release: new Promise<void>((resolve) => {
+        releaseHead = resolve;
+      }),
+    };
+
+    const pausedHeadPutPromise = worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${sixthSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+        body: webpBytes,
+      }),
+      env as never,
+    );
+
+    await thumbHeadPaused;
+
+    const seventhUpload = await beginBundle(
+      env,
+      { "demo.mp4": "seventh video payload" },
+      session.id,
+    );
+
+    const seventhCommit = await seventhUpload.commit();
+    expect(seventhCommit.status).toBe(200);
+    const { contentSha256: seventhSha } = (await seventhCommit.json()) as { contentSha256: string };
+
+    const seventhThumbPut = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${seventhSha}`, {
+        method: "PUT",
+        headers: { "Content-Type": "image/jpeg", "X-PageBin-Dashboard": "1" },
+        body: jpegBytes,
+      }),
+      env as never,
+    );
+
+    expect(seventhThumbPut.status).toBe(200);
+
+    releaseHead();
+    const pausedHeadPut = await pausedHeadPutPromise;
+    expect(pausedHeadPut.status).toBe(409);
+
+    const seventhThumbGet = await worker.fetch(
+      new Request(`http://localhost${thumbPath}?v=${seventhSha}`),
+      env as never,
+    );
+
+    expect(seventhThumbGet.status).toBe(200);
+    expect(seventhThumbGet.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(new Uint8Array(await seventhThumbGet.arrayBuffer())).toEqual(jpegBytes);
+
+    // Non-media document rejects thumbnail upload.
+    const doc = await publishFixture(env);
+    expect(
+      (
+        await worker.fetch(
+          new Request(
+            `http://localhost/api/dashboard/artifacts/${doc.id}/thumbnail?v=${doc.contentSha256}`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "image/webp", "X-PageBin-Dashboard": "1" },
+              body: webpBytes,
+            },
+          ),
+          env as never,
+        )
+      ).status,
+    ).toBe(400);
   });
 
   test("disables media reviews and replaces media in place with one version", async () => {

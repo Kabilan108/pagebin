@@ -19,6 +19,7 @@ import {
   rebuildDashboardIndex,
   removeDashboardIndexEntry,
   summarizeReviewRecord,
+  updateDashboardIndexThumbnail,
   updateDashboardIndexWatchLease,
   upsertDashboardIndexEntry,
   type DashboardIndex,
@@ -224,6 +225,22 @@ const ORPHAN_CONTENT_GRACE_MS = 60 * 60 * 1000;
 const MAX_ARTIFACT_VERSIONS = 10;
 
 const METADATA_READ_CONCURRENCY = 6;
+
+const IMMUTABLE_PRIVATE_CACHE = "private, max-age=604800, immutable, no-transform";
+
+const MAX_THUMBNAIL_BYTES = 256 * 1024;
+
+const MAX_MEDIA_DURATION_SECONDS = 86400 * 30;
+
+const ACCESS_KEY_CACHE_TTL_MS = 10 * 60 * 1000;
+
+const ACCESS_JWT_CACHE_TTL_MS = 60 * 1000;
+
+const ACCESS_CACHE_MAX_ENTRIES = 64;
+
+const accessKeyCache = new Map<string, { key: CryptoKey; expiresAt: number }>();
+
+const verifiedAccessJwtCache = new Map<string, number>();
 
 const STANDARD_SANDBOX =
   "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals";
@@ -549,7 +566,27 @@ async function routeDashboard(
   }
 
   if (request.method === "GET" && url.pathname === "/api/dashboard/artifacts") {
-    return dashboardArtifacts(env, url);
+    return dashboardArtifacts(request, env, url);
+  }
+
+  const thumbnailMatch = /^\/api\/dashboard\/artifacts\/([^/]+)\/thumbnail$/.exec(url.pathname);
+
+  if (thumbnailMatch?.[1]) {
+    const id = thumbnailMatch[1];
+
+    if (!isValidId(id)) return notFound();
+
+    if (request.method === "GET" || request.method === "HEAD") {
+      return serveDashboardThumbnail(request, env, id, url);
+    }
+
+    if (request.method === "PUT") {
+      if (!hasDashboardMutationHeader(request)) {
+        return json({ error: "Missing dashboard mutation header." }, 403);
+      }
+
+      return putDashboardThumbnail(request, env, id, url);
+    }
   }
 
   const mediaMatch = /^\/api\/dashboard\/artifacts\/([^/]+)\/media$/.exec(url.pathname);
@@ -571,13 +608,18 @@ async function routeDashboard(
 
     if (isDocumentEntry(entry)) return json({ error: "Document previews use the viewer." }, 400);
 
+    const download = url.searchParams.get("download") === "1";
+
+    const immutable = !download && url.searchParams.get("v") === mediaVersionToken(stored.metadata);
+
     return serveFile(
       request,
       env,
       stored.metadata,
       entry,
       undefined,
-      url.searchParams.get("download") === "1" ? "download" : "raw",
+      download ? "download" : "raw",
+      immutable ? IMMUTABLE_PRIVATE_CACHE : undefined,
     );
   }
 
@@ -653,14 +695,15 @@ function devAdminHostnames(env: Env): string[] {
     .filter(Boolean);
 }
 
-async function dashboardArtifacts(env: Env, url: URL): Promise<Response> {
+async function dashboardArtifacts(request: Request, env: Env, url: URL): Promise<Response> {
   const search = url.searchParams.get("search")?.trim().toLowerCase() ?? "";
   const project = url.searchParams.get("project")?.trim() ?? "";
   const sourceHost = url.searchParams.get("sourceHost")?.trim() ?? "";
   const now = Date.now();
 
   const stored = await readDashboardIndex(env.ARTIFACTS);
-  const index = stored?.index ?? (await rebuildDashboardIndexFromStorage(env));
+  const loaded = stored ?? (await rebuildDashboardIndexFromStorage(env));
+  const { index } = loaded;
 
   const page = Object.values(index.entries)
     .filter((artifact) => {
@@ -683,7 +726,292 @@ async function dashboardArtifacts(env: Env, url: URL): Promise<Response> {
     })
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
-  return json({ artifacts: page, nextCursor: null, total: page.length });
+  const etagSeed = `${loaded.etag ?? index.updatedAt}|${page.length}|${search}|${project}|${sourceHost}`;
+  const etag = `W/"${(await sha256Hex(etagSeed)).slice(0, 24)}"`;
+
+  if (etagHeaderMatches(request.headers.get("If-None-Match"), etag)) {
+    return new Response(null, { status: 304, headers: secureHeaders({ ETag: etag }) });
+  }
+
+  return json({ artifacts: page, nextCursor: null, total: page.length }, 200, { ETag: etag });
+}
+
+function mediaVersionToken(metadata: ArtifactMetadata): string {
+  return metadata.contentSha256 ?? String(metadata.revision);
+}
+
+function parseMediaDuration(raw: string | null | undefined): number | undefined | null {
+  if (raw === null || raw === undefined || raw === "") return undefined;
+
+  const value = Number(raw);
+
+  if (!Number.isFinite(value) || value <= 0 || value > MAX_MEDIA_DURATION_SECONDS) {
+    return null;
+  }
+
+  return Math.round(value * 100) / 100;
+}
+
+function isValidThumbnailContentType(value: string): value is "image/webp" | "image/jpeg" {
+  return value === "image/webp" || value === "image/jpeg";
+}
+
+function isValidThumbnailBytes(bytes: Uint8Array, type: "image/webp" | "image/jpeg"): boolean {
+  if (type === "image/webp") {
+    return (
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46 &&
+      bytes[8] === 0x57 &&
+      bytes[9] === 0x45 &&
+      bytes[10] === 0x42 &&
+      bytes[11] === 0x50
+    );
+  }
+
+  return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+}
+
+async function readBoundedBytes(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<{ bytes: Uint8Array } | { tooLarge: true }> {
+  if (!body) return { bytes: new Uint8Array(0) };
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+
+      if (done) break;
+
+      total += value.byteLength;
+
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+
+        return { tooLarge: true };
+      }
+
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { bytes: combined };
+}
+
+function isR2ObjectBody(value: R2Object | R2ObjectBody | null): value is R2ObjectBody {
+  return value !== null && "body" in value;
+}
+
+async function serveDashboardThumbnail(
+  request: Request,
+  env: Env,
+  id: string,
+  url: URL,
+): Promise<Response> {
+  const isHead = request.method === "HEAD";
+
+  const [stored, thumb]: [StoredArtifactMetadata | null, R2Object | R2ObjectBody | null] =
+    await Promise.all([
+      readStoredMetadata(env, id),
+      isHead ? env.ARTIFACTS.head(thumbnailKey(id)) : env.ARTIFACTS.get(thumbnailKey(id)),
+    ]);
+
+  const cancelThumb = async (): Promise<void> => {
+    if (isR2ObjectBody(thumb)) {
+      await thumb.body.cancel().catch(() => undefined);
+    }
+  };
+
+  if (
+    !stored ||
+    stored.metadata.deletedAt ||
+    (stored.metadata.expiresAt && Date.now() >= Date.parse(stored.metadata.expiresAt))
+  ) {
+    await cancelThumb();
+
+    return notFound();
+  }
+
+  const entry = artifactHead(stored.metadata);
+  const kind = contentKind(entrypointFile(entry)?.contentType ?? "text/html");
+
+  if (kind !== "image" && kind !== "video") {
+    await cancelThumb();
+
+    return notFound();
+  }
+
+  const version = mediaVersionToken(stored.metadata);
+
+  if (!thumb || thumb.customMetadata?.version !== version) {
+    await cancelThumb();
+
+    return notFound();
+  }
+
+  const storedType = thumb.httpMetadata?.contentType ?? "image/webp";
+  const resolvedType = isValidThumbnailContentType(storedType) ? storedType : "image/webp";
+  const immutable = url.searchParams.get("v") === version;
+
+  const headers = secureHeaders({
+    "Content-Type": resolvedType,
+    "Content-Length": String(thumb.size),
+    ETag: thumb.httpEtag,
+    "Content-Security-Policy": "sandbox; default-src 'none'",
+  });
+
+  if (immutable) {
+    headers.set("Cache-Control", IMMUTABLE_PRIVATE_CACHE);
+  }
+
+  if (etagHeaderMatches(request.headers.get("If-None-Match"), thumb.httpEtag)) {
+    await cancelThumb();
+
+    return new Response(null, { status: 304, headers });
+  }
+
+  if (isHead || !isR2ObjectBody(thumb)) {
+    return new Response(null, { status: 200, headers });
+  }
+
+  return new Response(thumb.body, { status: 200, headers });
+}
+
+async function putDashboardThumbnail(
+  request: Request,
+  env: Env,
+  id: string,
+  url: URL,
+): Promise<Response> {
+  const stored = await readStoredMetadata(env, id);
+
+  if (
+    !stored ||
+    stored.metadata.deletedAt ||
+    (stored.metadata.expiresAt && Date.now() >= Date.parse(stored.metadata.expiresAt))
+  ) {
+    return notFound();
+  }
+
+  const entry = artifactHead(stored.metadata);
+  const kind = contentKind(entrypointFile(entry)?.contentType ?? "text/html");
+
+  if (kind !== "image" && kind !== "video") {
+    return json({ error: "Thumbnails are only supported for image and video artifacts." }, 400);
+  }
+
+  const version = mediaVersionToken(stored.metadata);
+
+  if (url.searchParams.get("v") !== version) {
+    return conflict();
+  }
+
+  const rawType =
+    (request.headers.get("Content-Type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+
+  if (!isValidThumbnailContentType(rawType)) {
+    return json({ error: "Thumbnail Content-Type must be image/webp or image/jpeg." }, 415);
+  }
+
+  const parsedDuration = parseMediaDuration(url.searchParams.get("duration"));
+
+  if (parsedDuration === null) {
+    return json({ error: "Invalid duration." }, 400);
+  }
+
+  const mediaDuration = kind === "video" ? parsedDuration : undefined;
+  const declaredLength = request.headers.get("Content-Length");
+
+  if (declaredLength !== null) {
+    const length = Number(declaredLength);
+
+    if (!Number.isSafeInteger(length) || length <= 0 || length > MAX_THUMBNAIL_BYTES) {
+      return json({ error: "Thumbnail must be between 1 byte and 256 KiB." }, 413);
+    }
+  }
+
+  const body = await readBoundedBytes(request.body, MAX_THUMBNAIL_BYTES);
+
+  if ("tooLarge" in body) {
+    return json({ error: "Thumbnail exceeds the 256 KiB limit." }, 413);
+  }
+
+  if (body.bytes.byteLength === 0 || !isValidThumbnailBytes(body.bytes, rawType)) {
+    return json({ error: "Invalid thumbnail image payload." }, 400);
+  }
+
+  const prior = await env.ARTIFACTS.head(thumbnailKey(id));
+  const latest = await readStoredMetadata(env, id);
+
+  if (
+    !latest ||
+    latest.metadata.deletedAt ||
+    (latest.metadata.expiresAt && Date.now() >= Date.parse(latest.metadata.expiresAt)) ||
+    mediaVersionToken(latest.metadata) !== version
+  ) {
+    return conflict();
+  }
+
+  if (prior?.customMetadata?.version === version) {
+    const existingDuration = parseMediaDuration(prior.customMetadata.duration);
+
+    const resolvedDuration =
+      kind === "video" && existingDuration !== undefined && existingDuration !== null
+        ? existingDuration
+        : mediaDuration;
+
+    await updateDashboardIndexThumbnail(env.ARTIFACTS, id, version, resolvedDuration).catch(
+      (error) => invalidateDashboardIndex(env, error),
+    );
+
+    return json({
+      id,
+      thumbnailVersion: version,
+      ...(resolvedDuration === undefined ? {} : { mediaDuration: resolvedDuration }),
+    });
+  }
+
+  const customMetadata = {
+    version,
+    ...(mediaDuration === undefined ? {} : { duration: String(mediaDuration) }),
+  };
+
+  const written = await env.ARTIFACTS.put(thumbnailKey(id), body.bytes, {
+    httpMetadata: { contentType: rawType },
+    customMetadata,
+    onlyIf: prior ? { etagMatches: prior.etag } : { etagDoesNotMatch: "*" },
+  });
+
+  if (!written) {
+    return conflict();
+  }
+
+  await updateDashboardIndexThumbnail(env.ARTIFACTS, id, version, mediaDuration).catch((error) =>
+    invalidateDashboardIndex(env, error),
+  );
+
+  return json({
+    id,
+    thumbnailVersion: version,
+    ...(mediaDuration === undefined ? {} : { mediaDuration }),
+  });
 }
 
 function toDashboardIndexEntry(
@@ -721,7 +1049,8 @@ function isDashboardSnapshotKey(key: string): boolean {
   return (
     key.endsWith("/metadata.json") ||
     key.endsWith("/review.json") ||
-    key.endsWith("/watch-lease.json")
+    key.endsWith("/watch-lease.json") ||
+    key.endsWith("/thumbnail")
   );
 }
 
@@ -758,12 +1087,15 @@ function etagMapsMatch(left: Map<string, string>, right: Map<string, string>): b
   return true;
 }
 
-async function rebuildDashboardIndexFromStorage(env: Env): Promise<DashboardIndex> {
-  let lastIndex: DashboardIndex | null = null;
+async function rebuildDashboardIndexFromStorage(
+  env: Env,
+): Promise<{ index: DashboardIndex; etag: string | null }> {
+  let lastResult: { index: DashboardIndex; etag: string | null } | null = null;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const observedEtags = new Map<string, string>();
     const leaseKeys = new Set<string>();
+    const thumbnailKeys = new Set<string>();
     const artifacts: ArtifactMetadata[] = [];
     let cursor: string | undefined;
 
@@ -783,6 +1115,8 @@ async function rebuildDashboardIndexFromStorage(env: Env): Promise<DashboardInde
 
         if (object.key.endsWith("/watch-lease.json")) {
           leaseKeys.add(object.key);
+        } else if (object.key.endsWith("/thumbnail")) {
+          thumbnailKeys.add(object.key);
         }
       }
 
@@ -821,6 +1155,43 @@ async function rebuildDashboardIndexFromStorage(env: Env): Promise<DashboardInde
       );
     }
 
+    const thumbnailEntriesToHead = entries.filter(
+      (entry) =>
+        (entry.kind === "image" || entry.kind === "video") &&
+        thumbnailKeys.has(thumbnailKey(entry.id)),
+    );
+
+    if (thumbnailEntriesToHead.length > 0) {
+      let nextThumb = 0;
+
+      const readNextThumbnail = async (): Promise<void> => {
+        while (nextThumb < thumbnailEntriesToHead.length) {
+          const entry = thumbnailEntriesToHead[nextThumb];
+          nextThumb += 1;
+
+          if (!entry) continue;
+
+          const key = thumbnailKey(entry.id);
+          const head = await env.ARTIFACTS.head(key);
+
+          if (!head) continue;
+
+          observedEtags.set(key, head.etag);
+
+          if (head.customMetadata) {
+            applyThumbnailCustomMetadata(entry, head.customMetadata);
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from(
+          { length: Math.min(METADATA_READ_CONCURRENCY, thumbnailEntriesToHead.length) },
+          readNextThumbnail,
+        ),
+      );
+    }
+
     const built = await rebuildDashboardIndex(env.ARTIFACTS, entries, {
       readReviewRecord: async (id) => {
         const loaded = await readReviewRecordForIndex(env, id);
@@ -833,14 +1204,14 @@ async function rebuildDashboardIndexFromStorage(env: Env): Promise<DashboardInde
         etagMapsMatch(observedEtags, await listDashboardSnapshotEtags(env)),
     });
 
-    lastIndex = built.index;
+    lastResult = { index: built.index, etag: built.etag };
 
     if (!built.stale) {
-      return built.index;
+      return lastResult;
     }
   }
 
-  return lastIndex!;
+  return lastResult!;
 }
 
 async function indexDashboardUpdate(
@@ -1179,12 +1550,86 @@ function parseAccessKey(value: unknown, kid: string): JsonWebKey | null {
 }
 // oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters
 
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+
+  cache.set(key, value);
+}
+
+async function fetchAccessSigningKey(
+  expectedIssuer: string,
+  kid: string,
+  forceRefresh: boolean,
+): Promise<CryptoKey | null> {
+  const cacheKey = `${expectedIssuer}\0${kid}`;
+  const nowMs = Date.now();
+
+  if (!forceRefresh) {
+    const cached = accessKeyCache.get(cacheKey);
+
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.key;
+    }
+
+    if (cached) accessKeyCache.delete(cacheKey);
+  }
+
+  const certsResponse = await fetch(`${expectedIssuer}/cdn-cgi/access/certs`, {
+    cf: { cacheTtl: 3600, cacheEverything: true },
+  });
+
+  if (!certsResponse.ok) {
+    return null;
+  }
+
+  const jwk = parseAccessKey(await certsResponse.json(), kid);
+
+  if (!jwk) {
+    return null;
+  }
+
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    jwk,
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+
+  setBoundedCache(
+    accessKeyCache,
+    cacheKey,
+    { key, expiresAt: nowMs + ACCESS_KEY_CACHE_TTL_MS },
+    ACCESS_CACHE_MAX_ENTRIES,
+  );
+
+  return key;
+}
+
 async function validateAccessJwt(
   token: string,
   teamDomain: string,
   audience: string,
 ): Promise<boolean> {
   try {
+    const nowMs = Date.now();
+    const jwtCacheKey = `${teamDomain}\0${audience}\0${token}`;
+    const cachedUntil = verifiedAccessJwtCache.get(jwtCacheKey);
+
+    if (cachedUntil !== undefined) {
+      if (cachedUntil > nowMs) {
+        return true;
+      }
+
+      verifiedAccessJwtCache.delete(jwtCacheKey);
+    }
+
     const parts = token.split(".");
 
     if (parts.length !== 3) return false;
@@ -1204,7 +1649,7 @@ async function validateAccessJwt(
 
     if (!header || !payload) return false;
 
-    const now = Date.now() / 1000;
+    const now = nowMs / 1000;
     const clockSkewSeconds = 60;
 
     if (
@@ -1225,34 +1670,34 @@ async function validateAccessJwt(
       return false;
     }
 
-    const certsResponse = await fetch(`${expectedIssuer}/cdn-cgi/access/certs`, {
-      cf: { cacheTtl: 3600, cacheEverything: true },
-    });
+    const cacheKey = `${expectedIssuer}\0${header.kid}`;
+    const hadCachedKey = (accessKeyCache.get(cacheKey)?.expiresAt ?? 0) > nowMs;
+    let key = await fetchAccessSigningKey(expectedIssuer, header.kid, false);
 
-    if (!certsResponse.ok) {
-      return false;
+    if (!key) return false;
+
+    const signature = decodeBase64Url(encodedSignature);
+    const signedBytes = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
+
+    let valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedBytes);
+
+    if (!valid && hadCachedKey) {
+      key = await fetchAccessSigningKey(expectedIssuer, header.kid, true);
+
+      if (key) {
+        valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedBytes);
+      }
     }
 
-    const jwk = parseAccessKey(await certsResponse.json(), header.kid);
+    if (valid) {
+      const validUntil = Math.min(payload.exp * 1000, nowMs + ACCESS_JWT_CACHE_TTL_MS);
 
-    if (!jwk) {
-      return false;
+      if (validUntil > nowMs) {
+        setBoundedCache(verifiedAccessJwtCache, jwtCacheKey, validUntil, ACCESS_CACHE_MAX_ENTRIES);
+      }
     }
 
-    const key = await crypto.subtle.importKey(
-      "jwk",
-      jwk,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["verify"],
-    );
-
-    return crypto.subtle.verify(
-      "RSASSA-PKCS1-v1_5",
-      key,
-      decodeBase64Url(encodedSignature),
-      new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`),
-    );
+    return valid;
   } catch {
     return false;
   }
@@ -2290,7 +2735,7 @@ async function deleteArtifact(request: Request, env: Env, id: string): Promise<R
 function serveDashboard(): Response {
   return text(dashboardHtml(), 200, {
     "Content-Security-Policy":
-      "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     "Content-Type": "text/html; charset=utf-8",
   });
 }
@@ -3127,6 +3572,29 @@ function watchLeaseKey(id: string): string {
   return `artifacts/${id}/watch-lease.json`;
 }
 
+function thumbnailKey(id: string): string {
+  return `artifacts/${id}/thumbnail`;
+}
+
+function applyThumbnailCustomMetadata(
+  entry: DashboardIndexEntry,
+  customMetadata: Record<string, string>,
+): void {
+  const expectedVersion = entry.contentSha256 ?? String(entry.revision);
+
+  if (customMetadata.version !== expectedVersion) return;
+
+  entry.thumbnailVersion = expectedVersion;
+
+  if (entry.kind === "video") {
+    const duration = parseMediaDuration(customMetadata.duration);
+
+    if (duration !== undefined && duration !== null) {
+      entry.mediaDuration = duration;
+    }
+  }
+}
+
 function versionedHtmlKey(id: string, revision: number): string {
   return `artifacts/${id}/content/${revision}-${randomBase64Url(8)}.html`;
 }
@@ -3483,13 +3951,27 @@ function escapeHtml(value: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function json<T>(payload: T, status = 200): Response {
+function json<T>(payload: T, status = 200, headers: HeadersInit = {}): Response {
   return new Response(JSON.stringify(payload), {
     status,
     headers: secureHeaders({
+      ...headers,
       "Content-Type": "application/json; charset=utf-8",
     }),
   });
+}
+
+function etagHeaderMatches(headerValue: string | null, currentEtag: string): boolean {
+  if (!headerValue) return false;
+
+  const trimmed = headerValue.trim();
+
+  if (trimmed === "*") return true;
+
+  const normalize = (value: string): string => value.trim().replace(/^W\//, "");
+  const target = normalize(currentEtag);
+
+  return trimmed.split(",").some((candidate) => normalize(candidate) === target);
 }
 
 function text(body: string, status = 200, headers: HeadersInit = {}): Response {
@@ -3746,6 +4228,24 @@ function viewerFrame(
   return `<iframe id="pagebin-frame"${sandbox}${iframePermissionsAttribute(metadata.sandbox)} src="${escapeHtml(src)}" title="${title}"></iframe>`;
 }
 
+function parseByteRange(
+  requested: string,
+  size: number,
+): { offset: number; length: number; start: number; end: number } | "invalid" | null {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(requested);
+
+  if (!match || (!match[1] && !match[2])) return null;
+
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= size) {
+    return "invalid";
+  }
+
+  return { offset: start, length: end - start + 1, start, end };
+}
+
 async function serveFile(
   request: Request,
   env: Env,
@@ -3753,6 +4253,7 @@ async function serveFile(
   entry: ArtifactVersion,
   encodedPath: string | undefined,
   route: FileRoute,
+  cacheControl?: string,
 ): Promise<Response> {
   const download = route === "download";
   let path: string;
@@ -3797,10 +4298,6 @@ async function serveFile(
     });
   }
 
-  const head = await env.ARTIFACTS.head(file.objectKey);
-
-  if (!head) return siteNotFound();
-
   const safeInline =
     file.contentType === "application/pdf" ||
     /^(image\/(png|jpeg|gif|webp|avif|svg\+xml)|video\/(mp4|webm|quicktime)|audio\/(mpeg|wav|ogg|mp4))$/.test(
@@ -3808,29 +4305,44 @@ async function serveFile(
     ) ||
     /^(text\/(html|css|javascript|plain))(;|$)/.test(file.contentType);
 
-  const headers = secureHeaders({
-    "Content-Type": safeInline ? file.contentType : "application/octet-stream",
-    "Content-Disposition": `${download || !safeInline ? "attachment" : "inline"}; filename="download"; filename*=UTF-8''${encodeURIComponent(path.split("/").pop()!).replaceAll("'", "%27")}`,
-    "Content-Length": String(head.size),
-    "Accept-Ranges": "bytes",
-    ETag: head.httpEtag,
-    "Content-Security-Policy": isDocument
-      ? route === "frame"
-        ? frameDocumentCsp(request, env)
-        : rawSandboxCsp(metadata.sandbox)
-      : "sandbox; default-src 'none'; style-src 'unsafe-inline'",
-  });
+  const buildHeaders = (size?: number, httpEtag?: string): Headers => {
+    const headers = secureHeaders({
+      "Content-Type": safeInline ? file.contentType : "application/octet-stream",
+      "Content-Disposition": `${download || !safeInline ? "attachment" : "inline"}; filename="download"; filename*=UTF-8''${encodeURIComponent(path.split("/").pop()!).replaceAll("'", "%27")}`,
+      "Content-Security-Policy": isDocument
+        ? route === "frame"
+          ? frameDocumentCsp(request, env)
+          : rawSandboxCsp(metadata.sandbox)
+        : "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+    });
+
+    if (cacheControl) {
+      headers.set("Cache-Control", cacheControl);
+    }
+
+    if (size !== undefined) {
+      headers.set("Content-Length", String(size));
+      headers.set("Accept-Ranges", "bytes");
+    }
+
+    if (httpEtag !== undefined) {
+      headers.set("ETag", httpEtag);
+    }
+
+    return headers;
+  };
 
   const injectsFrameScript = route === "frame" && isDocument;
 
-  if (injectsFrameScript) {
-    // The injected script changes the length and identity of the stored bytes.
-    headers.delete("Content-Length");
-    headers.delete("Accept-Ranges");
-    headers.delete("ETag");
-  }
+  if (request.method === "HEAD") {
+    const head = await env.ARTIFACTS.head(file.objectKey);
 
-  if (request.method === "HEAD") return new Response(null, { headers });
+    if (!head) return siteNotFound();
+
+    const headers = injectsFrameScript ? buildHeaders() : buildHeaders(head.size, head.httpEtag);
+
+    return new Response(null, { headers });
+  }
 
   if (injectsFrameScript) {
     const object = await env.ARTIFACTS.get(file.objectKey);
@@ -3838,36 +4350,87 @@ async function serveFile(
     if (!object) return siteNotFound();
 
     return withFrameScript(
-      new Response(object.body, { status: 200, headers }),
+      new Response(object.body, { status: 200, headers: buildHeaders() }),
       frameScriptTag(frameViewerOrigin(request, env), metadata.review, metadata.reviewMode),
     );
   }
 
-  let range: { offset: number; length: number } | undefined;
   const requested = request.headers.get("Range");
   const ifRange = request.headers.get("If-Range");
+  const ifNoneMatch = request.headers.get("If-None-Match");
 
-  if (requested && (!ifRange || ifRange === head.httpEtag)) {
-    const match = /^bytes=(\d*)-(\d*)$/.exec(requested);
+  if (!requested) {
+    if (ifNoneMatch) {
+      const head = await env.ARTIFACTS.head(file.objectKey);
 
-    if (match && (match[1] || match[2])) {
-      const start = match[1] ? Number(match[1]) : Math.max(0, head.size - Number(match[2]));
-      const end = match[1] && match[2] ? Math.min(head.size - 1, Number(match[2])) : head.size - 1;
+      if (!head) return siteNotFound();
 
-      if (
-        !Number.isSafeInteger(start) ||
-        !Number.isSafeInteger(end) ||
-        start > end ||
-        start >= head.size
-      ) {
-        headers.set("Content-Range", `bytes */${head.size}`);
-        headers.set("Content-Length", "0");
+      const headers = buildHeaders(head.size, head.httpEtag);
 
-        return new Response(null, { status: 416, headers });
+      if (etagHeaderMatches(ifNoneMatch, head.httpEtag)) {
+        return new Response(null, { status: 304, headers });
       }
 
-      range = { offset: start, length: end - start + 1 };
-      headers.set("Content-Range", `bytes ${start}-${end}/${head.size}`);
+      const object = await env.ARTIFACTS.get(file.objectKey);
+
+      if (!object) return siteNotFound();
+
+      return new Response(object.body, { status: 200, headers });
+    }
+
+    const object = await env.ARTIFACTS.get(file.objectKey);
+
+    if (!object) return siteNotFound();
+
+    const size = object.size ?? file.size;
+    const headers = buildHeaders(size, object.httpEtag);
+
+    return new Response(object.body, { status: 200, headers });
+  }
+
+  if (!ifRange && file.size > 0) {
+    const parsed = parseByteRange(requested, file.size);
+
+    if (parsed !== null && parsed !== "invalid") {
+      const object = await env.ARTIFACTS.get(file.objectKey, {
+        range: { offset: parsed.offset, length: parsed.length },
+      });
+
+      if (!object) return siteNotFound();
+
+      const actualSize = object.size ?? file.size;
+
+      if (actualSize === file.size) {
+        const headers = buildHeaders(parsed.length, object.httpEtag);
+        headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${actualSize}`);
+
+        return new Response(object.body, { status: 206, headers });
+      }
+
+      await object.body?.cancel().catch(() => undefined);
+    }
+  }
+
+  const head = await env.ARTIFACTS.head(file.objectKey);
+
+  if (!head) return siteNotFound();
+
+  const headers = buildHeaders(head.size, head.httpEtag);
+  let range: { offset: number; length: number } | undefined;
+
+  if (!ifRange || ifRange === head.httpEtag) {
+    const parsed = parseByteRange(requested, head.size);
+
+    if (parsed === "invalid") {
+      headers.set("Content-Range", `bytes */${head.size}`);
+      headers.set("Content-Length", "0");
+
+      return new Response(null, { status: 416, headers });
+    }
+
+    if (parsed !== null) {
+      range = { offset: parsed.offset, length: parsed.length };
+      headers.set("Content-Range", `bytes ${parsed.start}-${parsed.end}/${head.size}`);
       headers.set("Content-Length", String(range.length));
     }
   }
@@ -4212,6 +4775,11 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
   });
 
   if (!written) return conflict();
+
+  if (!same && media && previous) {
+    await env.ARTIFACTS.delete(thumbnailKey(id!)).catch(() => undefined);
+  }
+
   await indexDashboardUpdate(env, metadata, previous);
   await env.ARTIFACTS.delete(sessionKey(id!, sessionId!));
   const viewerUrl = token ? `${publicOrigin(request, env)}/p/${id}/${token}` : null;

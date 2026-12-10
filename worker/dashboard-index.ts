@@ -48,6 +48,8 @@ export interface DashboardIndexEntry extends ReviewCountsSummary {
   watchLeaseUntil: string | null;
   reviewRev?: number | undefined;
   watchLeaseUpdatedAt?: string | undefined;
+  thumbnailVersion?: string | undefined;
+  mediaDuration?: number | undefined;
 }
 
 export interface DashboardIndex {
@@ -155,7 +157,7 @@ export async function rebuildDashboardIndex(
   bucket: R2Bucket,
   entries: DashboardIndexEntry[],
   options: RebuildDashboardIndexOptions = {},
-): Promise<{ index: DashboardIndex; stale: boolean }> {
+): Promise<{ index: DashboardIndex; stale: boolean; etag: string | null }> {
   const summaries = [...entries];
 
   if (options.readReviewRecord) {
@@ -202,7 +204,7 @@ export async function rebuildDashboardIndex(
   };
 
   if (options.verifySnapshot && !(await options.verifySnapshot())) {
-    return { index, stale: true };
+    return { index, stale: true, etag: null };
   }
 
   const written = await bucket.put(DASHBOARD_INDEX_KEY, JSON.stringify(index), {
@@ -216,10 +218,10 @@ export async function rebuildDashboardIndex(
       console.error("Failed to remove a stale dashboard index snapshot.", error);
     });
 
-    return { index, stale: true };
+    return { index, stale: true, etag: null };
   }
 
-  return { index, stale: false };
+  return { index, stale: false, etag: written?.etag ?? null };
 }
 
 export async function mutateDashboardIndex(
@@ -286,6 +288,14 @@ export async function upsertDashboardIndexEntry(
       (entry.watchLeaseUpdatedAt === undefined ||
         entry.watchLeaseUpdatedAt < existing.watchLeaseUpdatedAt);
 
+    const entryMediaVersion = entry.contentSha256 ?? String(entry.revision);
+
+    const keepExistingThumbnail =
+      existing !== undefined &&
+      entry.thumbnailVersion === undefined &&
+      existing.thumbnailVersion !== undefined &&
+      existing.thumbnailVersion === entryMediaVersion;
+
     entries[entry.id] = {
       ...entry,
       ...(keepExistingReview
@@ -302,6 +312,14 @@ export async function upsertDashboardIndexEntry(
         ? {
             watchLeaseUntil: existing.watchLeaseUntil,
             watchLeaseUpdatedAt: existing.watchLeaseUpdatedAt,
+          }
+        : {}),
+      ...(keepExistingThumbnail
+        ? {
+            thumbnailVersion: existing.thumbnailVersion,
+            ...(existing.mediaDuration === undefined
+              ? {}
+              : { mediaDuration: existing.mediaDuration }),
           }
         : {}),
     };
@@ -369,6 +387,39 @@ export async function updateDashboardIndexWatchLease(
       ...entry,
       watchLeaseUntil,
       ...(updatedAt === undefined ? {} : { watchLeaseUpdatedAt: updatedAt }),
+    };
+
+    return true;
+  });
+}
+
+export async function updateDashboardIndexThumbnail(
+  bucket: R2Bucket,
+  id: string,
+  thumbnailVersion: string,
+  mediaDuration?: number,
+): Promise<void> {
+  await mutateDashboardIndex(bucket, (entries) => {
+    const entry = Object.hasOwn(entries, id) ? entries[id] : undefined;
+
+    if (!entry) return false;
+
+    const currentVersion = entry.contentSha256 ?? String(entry.revision);
+
+    if (currentVersion !== thumbnailVersion) {
+      return false;
+    }
+
+    const nextDuration = mediaDuration ?? entry.mediaDuration;
+
+    if (entry.thumbnailVersion === thumbnailVersion && entry.mediaDuration === nextDuration) {
+      return false;
+    }
+
+    entries[id] = {
+      ...entry,
+      thumbnailVersion,
+      ...(nextDuration === undefined ? {} : { mediaDuration: nextDuration }),
     };
 
     return true;

@@ -1106,11 +1106,55 @@ export function dashboardHtml(): string {
     border-bottom: 1px solid var(--line);
   }
 
+  .media-thumb.is-loading::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, #0b0b0f 25%, #16161e 45%, #0b0b0f 65%);
+    background-size: 200% 100%;
+    animation: thumbShimmer 1.35s ease-in-out infinite;
+  }
+
+  @keyframes thumbShimmer {
+    from { background-position: 200% 0; }
+    to { background-position: -200% 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .media-thumb.is-loading::before { animation: none; }
+    .media-thumb img { transition: none; }
+  }
+
   .media-thumb img, .media-thumb video {
+    position: relative;
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
+  }
+
+  .media-thumb img {
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
+  .media-thumb img.loaded {
+    opacity: 1;
+  }
+
+  .video-placeholder {
+    position: relative;
+    display: grid;
+    place-items: center;
+    height: 100%;
+    color: var(--text-3);
+  }
+
+  .video-placeholder svg {
+    width: 24px;
+    height: 24px;
+    fill: currentColor;
+    opacity: 0.4;
   }
 
   .audio-thumb {
@@ -1900,12 +1944,24 @@ export function dashboardHtml(): string {
   }
 
   let refreshInFlight = false;
+  let artifactsEtag = null;
   async function loadArtifacts(options = {}) {
     if (options.background && (refreshInFlight || activeRowMenu || state.lightboxId)) return;
     refreshInFlight = true;
     try {
-      const data = await requestJson(ARTIFACTS_ENDPOINT, "Unable to load artifacts");
+      const fetchOptions = options.background && artifactsEtag
+        ? { headers: { "If-None-Match": artifactsEtag } }
+        : undefined;
+      const response = await fetch(ARTIFACTS_ENDPOINT, fetchOptions);
+      if (response.status === 304) {
+        renderAll();
+        return;
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data) throw new Error(data?.error || "Unable to load artifacts");
+      artifactsEtag = response.headers.get("ETag") || null;
       state.artifacts = data.artifacts.map(normalizeArtifact);
+      pruneMediaCardCache();
       renderAll();
     } catch (error) {
       if (!options.background) throw error;
@@ -2598,6 +2654,8 @@ export function dashboardHtml(): string {
     await mutateArtifact(a, "", "DELETE", "Unable to delete artifact");
     state.artifacts = state.artifacts.filter((artifact) => artifact.id !== a.id);
     state.openVersions.delete(a.id);
+    artifactsEtag = null;
+    pruneMediaCardCache();
     renderAll();
     showToast("Artifact deleted");
   }
@@ -3054,43 +3112,465 @@ export function dashboardHtml(): string {
     $mobileFabDot.hidden = !(activeHost() || activeProject());
   }
 
-  function mediaCard(a) {
-    const src = artifactPath(a.id, "/media");
-    let preview;
-    let badge;
-    if (a.kind === "image") {
-      preview = el("img", { src, alt: "", loading: "lazy" });
-    } else if (a.kind === "video") {
-      const duration = el("span");
-      preview = el("video", {
-        preload: "metadata",
-        playsinline: true,
-        muted: true,
-        "aria-hidden": "true",
-        onloadedmetadata: () => {
-          if (Number.isFinite(preview.duration)) duration.textContent = formatDuration(preview.duration);
-        }
-      });
-      preview.src = src;
-      badge = el("span", { class: "media-dur", "aria-label": "Video" }, ICONS.play(), duration);
-    } else {
-      preview = el("div", { class: "audio-thumb", role: "img", "aria-label": "Audio" }, ICONS.audio());
+  const THUMB_MAX_WIDTH = 640;
+  const THUMB_MAX_HEIGHT = 480;
+  const THUMB_MIN_IMAGE_BYTES = 48 * 1024;
+  const THUMB_MAX_UPLOAD_BYTES = 256 * 1024;
+  const MAX_VIDEO_PROBES = 2;
+  const MAX_THUMB_UPLOADS = 2;
+  const VIDEO_PROBE_TIMEOUT_MS = 12000;
+  const EAGER_MEDIA_COUNT = 8;
+  const HIGH_PRIORITY_MEDIA_COUNT = 4;
+
+  const mediaCardCache = new Map();
+  const uploadedThumbKeys = new Set();
+  const thumbUploadQueue = [];
+  let activeThumbUploads = 0;
+
+  const visibleVideoKeys = new Set();
+  const videoProbeQueue = [];
+  const videoProbeQueuedKeys = new Set();
+  const videoProbeDoneKeys = new Set();
+  let activeVideoProbes = 0;
+
+  function mediaVersion(a) {
+    return a.contentSha256 || String(a.revision);
+  }
+
+  function mediaCardKey(a) {
+    return a.id + ":" + mediaVersion(a);
+  }
+
+  function mediaUrl(a) {
+    return artifactPath(a.id, "/media?v=" + encodeURIComponent(mediaVersion(a)));
+  }
+
+  function thumbnailUrl(a) {
+    return artifactPath(a.id, "/thumbnail?v=" + encodeURIComponent(mediaVersion(a)));
+  }
+
+  function hasStoredThumbnail(a) {
+    return Boolean(a.thumbnailVersion && a.thumbnailVersion === mediaVersion(a));
+  }
+
+  function canEncodeWebp(blob) {
+    return Boolean(blob && blob.type === "image/webp" && blob.size > 0);
+  }
+
+  function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve) => {
+      try {
+        canvas.toBlob((blob) => resolve(blob), type, quality);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function encodeThumbnailBlob(source, sourceWidth, sourceHeight, quality) {
+    if (!sourceWidth || !sourceHeight) return null;
+    const scale = Math.min(1, THUMB_MAX_WIDTH / sourceWidth, THUMB_MAX_HEIGHT / sourceHeight);
+    const width = Math.max(1, Math.round(sourceWidth * scale));
+    const height = Math.max(1, Math.round(sourceHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    try {
+      ctx.drawImage(source, 0, 0, width, height);
+    } catch {
+      return null;
     }
+    let blob = await canvasToBlob(canvas, "image/webp", quality);
+    if (!canEncodeWebp(blob)) {
+      blob = await canvasToBlob(canvas, "image/jpeg", 0.82);
+    }
+    if (!blob || !blob.size) return null;
+    return blob;
+  }
+
+  function pumpThumbUploads() {
+    while (activeThumbUploads < MAX_THUMB_UPLOADS && thumbUploadQueue.length > 0) {
+      const job = thumbUploadQueue.shift();
+      activeThumbUploads += 1;
+      (async () => {
+        try {
+          const version = mediaVersion(job.artifact);
+          const params = new URLSearchParams({ v: version });
+          if (job.artifact.kind === "video" && Number.isFinite(job.duration) && job.duration > 0) {
+            params.set("duration", String(Math.round(job.duration * 100) / 100));
+          }
+          const response = await fetch(artifactPath(job.artifact.id, "/thumbnail?" + params.toString()), {
+            method: "PUT",
+            headers: {
+              "X-PageBin-Dashboard": "1",
+              "Content-Type": job.blob.type
+            },
+            body: job.blob
+          });
+          if (response.ok) {
+            job.artifact.thumbnailVersion = version;
+            if (job.artifact.kind === "video" && Number.isFinite(job.duration) && job.duration > 0) {
+              job.artifact.mediaDuration = Math.round(job.duration * 100) / 100;
+            }
+            artifactsEtag = null;
+          }
+        } catch {
+          // Thumbnail persistence is best-effort; the gallery still works on fallback.
+        } finally {
+          activeThumbUploads -= 1;
+          pumpThumbUploads();
+        }
+      })();
+    }
+  }
+
+  function enqueueThumbnailUpload(artifact, blob, duration) {
+    const key = mediaCardKey(artifact);
+    if (uploadedThumbKeys.has(key)) return;
+    if (!blob || blob.size === 0 || blob.size > THUMB_MAX_UPLOAD_BYTES) return;
+    if (artifact.kind === "image" && blob.size >= artifact.size * 0.85) return;
+    uploadedThumbKeys.add(key);
+    thumbUploadQueue.push({ artifact, blob, duration });
+    pumpThumbUploads();
+  }
+
+  function releaseVideoElement(video) {
+    if (!video) return;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
+
+  const videoObserver = typeof IntersectionObserver === "function"
+    ? new IntersectionObserver(
+        (entries) => {
+          let becameVisible = false;
+          for (const entry of entries) {
+            const key = entry.target.dataset.mediaKey;
+            if (!key) continue;
+            if (entry.isIntersecting) {
+              visibleVideoKeys.add(key);
+              const cached = mediaCardCache.get(key);
+              if (cached?.needsVideoProbe) {
+                enqueueVideoProbe(cached);
+              }
+              becameVisible = true;
+            } else {
+              visibleVideoKeys.delete(key);
+            }
+          }
+          if (becameVisible) pumpVideoProbes();
+        },
+        { rootMargin: "300px 0px" }
+      )
+    : null;
+
+  function enqueueVideoProbe(cached) {
+    if (!cached?.needsVideoProbe) return;
+    if (videoProbeDoneKeys.has(cached.key) || videoProbeQueuedKeys.has(cached.key)) return;
+    videoProbeQueuedKeys.add(cached.key);
+    videoProbeQueue.push(cached);
+  }
+
+  function runVideoProbe(cached) {
+    return new Promise((resolve) => {
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "metadata";
+      let settled = false;
+      let seekRequested = false;
+      let targetTime = 0;
+      let capturedDuration = Number.isFinite(cached.artifact.mediaDuration)
+        ? cached.artifact.mediaDuration
+        : undefined;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.removeEventListener("loadedmetadata", onMetadata);
+        video.removeEventListener("loadeddata", onFrameReady);
+        video.removeEventListener("seeked", onFrameReady);
+        video.removeEventListener("error", onError);
+        releaseVideoElement(video);
+        cached.needsVideoProbe = false;
+        cached.thumb.classList.remove("is-loading");
+        videoProbeDoneKeys.add(cached.key);
+        resolve();
+      };
+
+      const captureFrame = async () => {
+        if (settled) return;
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+        const duration = Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : capturedDuration;
+        const blob = await encodeThumbnailBlob(video, video.videoWidth, video.videoHeight, 0.78);
+        if (settled) return;
+        if (blob) {
+          if (cached.blobUrl) URL.revokeObjectURL(cached.blobUrl);
+          const blobUrl = URL.createObjectURL(blob);
+          cached.blobUrl = blobUrl;
+          const img = el("img", { src: blobUrl, alt: "", class: "loaded", decoding: "async" });
+          cached.placeholder?.remove();
+          cached.placeholder = null;
+          cached.thumb.prepend(img);
+          cached.img = img;
+          enqueueThumbnailUpload(cached.artifact, blob, duration);
+        }
+        finish();
+      };
+
+      const onMetadata = () => {
+        if (settled) return;
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          capturedDuration = video.duration;
+          if (cached.badgeDur) cached.badgeDur.textContent = formatDuration(video.duration);
+        }
+        targetTime = Number.isFinite(video.duration) && video.duration > 0.2
+          ? Math.min(0.15, video.duration * 0.05)
+          : 0;
+        if (targetTime > 0) {
+          seekRequested = true;
+          try {
+            video.currentTime = targetTime;
+            return;
+          } catch {
+            seekRequested = false;
+          }
+        }
+        if (video.readyState >= 2 && video.videoWidth > 0) {
+          void captureFrame();
+        }
+      };
+
+      const onFrameReady = (event) => {
+        if (settled) return;
+        if (seekRequested && event.type !== "seeked" && video.currentTime < targetTime - 0.01) return;
+        void captureFrame();
+      };
+
+      const onError = () => finish();
+
+      const timer = setTimeout(finish, VIDEO_PROBE_TIMEOUT_MS);
+      video.addEventListener("loadedmetadata", onMetadata);
+      video.addEventListener("loadeddata", onFrameReady);
+      video.addEventListener("seeked", onFrameReady);
+      video.addEventListener("error", onError);
+      video.src = mediaUrl(cached.artifact);
+    });
+  }
+
+  function pumpVideoProbes() {
+    if (state.lightboxId || state.view !== "media") return;
+    while (activeVideoProbes < MAX_VIDEO_PROBES && videoProbeQueue.length > 0) {
+      const nextIdx = videoObserver
+        ? videoProbeQueue.findIndex((item) => visibleVideoKeys.has(item.key))
+        : 0;
+      if (nextIdx === -1) break;
+      const [cached] = videoProbeQueue.splice(nextIdx, 1);
+      videoProbeQueuedKeys.delete(cached.key);
+      if (!cached.needsVideoProbe || !mediaCardCache.has(cached.key)) continue;
+      activeVideoProbes += 1;
+      runVideoProbe(cached).finally(() => {
+        activeVideoProbes -= 1;
+        pumpVideoProbes();
+      });
+    }
+  }
+
+  function pruneMediaCardCache() {
+    const activeKeys = new Set();
+    for (const a of state.artifacts) {
+      if (a.category === "media") activeKeys.add(mediaCardKey(a));
+    }
+    for (const [key, cached] of mediaCardCache.entries()) {
+      if (activeKeys.has(key)) continue;
+      videoObserver?.unobserve(cached.card);
+      visibleVideoKeys.delete(key);
+      videoProbeQueuedKeys.delete(key);
+      videoProbeDoneKeys.delete(key);
+      if (cached.blobUrl) URL.revokeObjectURL(cached.blobUrl);
+      mediaCardCache.delete(key);
+    }
+  }
+
+  function attachImageHandlers(cached, img, fromStoredThumb) {
+    let usingStoredThumb = fromStoredThumb;
+    let fellBack = false;
+    const markLoaded = () => {
+      img.classList.add("loaded");
+      cached.thumb.classList.remove("is-loading");
+      if (
+        !usingStoredThumb &&
+        cached.artifact.kind === "image" &&
+        cached.artifact.contentType !== "image/svg+xml" &&
+        cached.artifact.size > THUMB_MIN_IMAGE_BYTES &&
+        img.naturalWidth > 0 &&
+        img.naturalHeight > 0
+      ) {
+        void encodeThumbnailBlob(img, img.naturalWidth, img.naturalHeight, 0.8).then((blob) => {
+          if (blob) enqueueThumbnailUpload(cached.artifact, blob);
+        });
+      }
+    };
+    img.addEventListener("load", markLoaded);
+    img.addEventListener("error", () => {
+      if (usingStoredThumb && !fellBack) {
+        fellBack = true;
+        usingStoredThumb = false;
+        if (cached.artifact.kind === "image") {
+          img.src = mediaUrl(cached.artifact);
+        } else {
+          img.remove();
+          cached.img = null;
+          cached.placeholder = el("div", { class: "video-placeholder", "aria-hidden": "true" }, ICONS.play());
+          cached.thumb.prepend(cached.placeholder);
+          cached.needsVideoProbe = true;
+          if (videoObserver) {
+            videoObserver.unobserve(cached.card);
+            videoObserver.observe(cached.card);
+          } else {
+            enqueueVideoProbe(cached);
+            pumpVideoProbes();
+          }
+        }
+        return;
+      }
+      cached.thumb.classList.remove("is-loading");
+    });
+    if (img.complete && img.naturalWidth > 0) {
+      markLoaded();
+    }
+  }
+
+  function applyMediaPriority(img, index) {
+    if (!img) return;
+    img.loading = index < EAGER_MEDIA_COUNT ? "eager" : "lazy";
+    if (index < HIGH_PRIORITY_MEDIA_COUNT) img.setAttribute("fetchpriority", "high");
+    else img.removeAttribute("fetchpriority");
+  }
+
+  function getOrCreateMediaCard(a, index) {
+    const key = mediaCardKey(a);
+    const existing = mediaCardCache.get(key);
+    if (existing) {
+      existing.artifact = a;
+      existing.titleEl.textContent = a.title;
+      existing.titleEl.title = a.title;
+      existing.timeEl.textContent = relTime(a.updatedAt);
+      if (existing.badgeDur && !existing.badgeDur.textContent && Number.isFinite(a.mediaDuration)) {
+        existing.badgeDur.textContent = formatDuration(a.mediaDuration);
+      }
+      applyMediaPriority(existing.img, index);
+      if (existing.needsVideoProbe) {
+        if (videoObserver) {
+          videoObserver.unobserve(existing.card);
+          videoObserver.observe(existing.card);
+        } else {
+          enqueueVideoProbe(existing);
+        }
+      }
+      return existing.card;
+    }
+
+    const storedThumb = hasStoredThumbnail(a);
+    const thumb = el("div", { class: "media-thumb" });
+    const cached = {
+      key,
+      artifact: a,
+      card: null,
+      thumb,
+      img: null,
+      placeholder: null,
+      badgeDur: null,
+      titleEl: null,
+      timeEl: null,
+      blobUrl: null,
+      needsVideoProbe: false
+    };
+
+    if (a.kind === "image") {
+      thumb.classList.add("is-loading");
+      const img = el("img", {
+        src: storedThumb ? thumbnailUrl(a) : mediaUrl(a),
+        alt: "",
+        decoding: "async",
+        loading: index < EAGER_MEDIA_COUNT ? "eager" : "lazy",
+        fetchpriority: index < HIGH_PRIORITY_MEDIA_COUNT ? "high" : null
+      });
+      cached.img = img;
+      thumb.append(img);
+      attachImageHandlers(cached, img, storedThumb);
+    } else if (a.kind === "video") {
+      const duration = el("span", {
+        text: Number.isFinite(a.mediaDuration) ? formatDuration(a.mediaDuration) : ""
+      });
+      cached.badgeDur = duration;
+      const badge = el("span", { class: "media-dur", "aria-label": "Video" }, ICONS.play(), duration);
+      thumb.classList.add("is-loading");
+      if (storedThumb) {
+        const img = el("img", {
+          src: thumbnailUrl(a),
+          alt: "",
+          decoding: "async",
+          loading: index < EAGER_MEDIA_COUNT ? "eager" : "lazy",
+          fetchpriority: index < HIGH_PRIORITY_MEDIA_COUNT ? "high" : null
+        });
+        cached.img = img;
+        thumb.append(img, badge);
+        attachImageHandlers(cached, img, true);
+      } else {
+        const placeholder = el("div", { class: "video-placeholder", "aria-hidden": "true" }, ICONS.play());
+        cached.placeholder = placeholder;
+        cached.needsVideoProbe = true;
+        thumb.append(placeholder, badge);
+      }
+    } else {
+      thumb.append(el("div", { class: "audio-thumb", role: "img", "aria-label": "Audio" }, ICONS.audio()));
+    }
+
     const extension = a.filename.match(/\.([a-z0-9]+)$/i)?.[1].toUpperCase();
-    return el(
+    const titleEl = el("div", { class: "media-name", text: a.title, title: a.title });
+    const timeEl = el("span", { text: relTime(a.updatedAt) });
+    cached.titleEl = titleEl;
+    cached.timeEl = timeEl;
+
+    const card = el(
       "button",
-      { type: "button", class: "media-card", onclick: (event) => openLightbox(a.id, event.currentTarget) },
-      el("div", { class: "media-thumb" }, preview, badge),
+      {
+        type: "button",
+        class: "media-card",
+        "data-media-key": key,
+        onclick: (event) => openLightbox(cached.artifact.id, event.currentTarget)
+      },
+      thumb,
       el(
         "div",
         { class: "media-foot" },
-        el("div", { class: "media-name", text: a.title, title: a.title }),
+        titleEl,
         el("div", { class: "media-sub" },
           el("span", { text: [extension, formatBytes(a.size)].filter(Boolean).join("  ") }),
-          el("span", { text: relTime(a.updatedAt) })
+          timeEl
         )
       )
     );
+
+    cached.card = card;
+    mediaCardCache.set(key, cached);
+
+    if (cached.needsVideoProbe) {
+      if (videoObserver) {
+        videoObserver.observe(card);
+      } else {
+        enqueueVideoProbe(cached);
+      }
+    }
+
+    return card;
   }
 
   function clearFilters() {
@@ -3134,9 +3614,21 @@ export function dashboardHtml(): string {
     }
 
     if (state.view === "media") {
-      const grid = el("div", { class: "media-grid" });
-      for (const a of items) grid.append(mediaCard(a));
-      $listRoot.replaceChildren(grid);
+      const cards = items.map((a, idx) => getOrCreateMediaCard(a, idx));
+      const existingGrid = $listRoot.firstElementChild?.classList.contains("media-grid")
+        ? $listRoot.firstElementChild
+        : null;
+      if (existingGrid) {
+        const unchanged =
+          existingGrid.children.length === cards.length &&
+          cards.every((card, idx) => existingGrid.children[idx] === card);
+        if (!unchanged) existingGrid.replaceChildren(...cards);
+      } else {
+        const grid = el("div", { class: "media-grid" });
+        grid.replaceChildren(...cards);
+        $listRoot.replaceChildren(grid);
+      }
+      pumpVideoProbes();
       return;
     }
 
@@ -3178,16 +3670,22 @@ export function dashboardHtml(): string {
       document.querySelector(".shell").inert = true;
       $mobileFab.inert = true;
     }
+    const previousVideo = $lbMedia.querySelector("video, audio");
+    if (previousVideo) releaseVideoElement(previousVideo);
     state.lightboxId = target.id;
     $lbTitle.textContent = target.title;
     $lbMeta.textContent = [formatBytes(target.size), formatDDMMYY(target.createdAt)].join(" · ");
-    const src = artifactPath(target.id, "/media");
+    const src = mediaUrl(target);
+    const cached = mediaCardCache.get(mediaCardKey(target));
+    const poster = target.kind === "video"
+      ? (hasStoredThumbnail(target) ? thumbnailUrl(target) : (cached?.blobUrl || null))
+      : null;
     $lbMedia.replaceChildren(
       target.kind === "image"
-        ? el("img", { src, alt: target.title })
-        : el(target.kind, { src, controls: true, playsinline: target.kind === "video" })
+        ? el("img", { src, alt: target.title, decoding: "async" })
+        : el(target.kind, { src, controls: true, playsinline: target.kind === "video", poster })
     );
-    $lbDownload.href = src + "?download=1";
+    $lbDownload.href = artifactPath(target.id, "/media?download=1");
     $lbDownload.setAttribute("download", target.filename);
     $lbPrev.hidden = items.length < 2;
     $lbNext.hidden = items.length < 2;
@@ -3199,6 +3697,8 @@ export function dashboardHtml(): string {
 
   function closeLightbox() {
     if (!state.lightboxId) return;
+    const activeMedia = $lbMedia.querySelector("video, audio");
+    if (activeMedia) releaseVideoElement(activeMedia);
     state.lightboxId = null;
     $lightbox.classList.remove("open");
     $lbMedia.replaceChildren();
@@ -3207,6 +3707,7 @@ export function dashboardHtml(): string {
     if (lightboxTrigger?.isConnected) lightboxTrigger.focus({ preventScroll: true });
     lightboxTrigger = null;
     syncUrl();
+    pumpVideoProbes();
   }
 
   function stepLightbox(delta) {

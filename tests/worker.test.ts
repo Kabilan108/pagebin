@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import worker from "../worker/index";
+import { mintSessionCookie } from "../worker/auth";
 import { type ReviewRecord, REVIEW_LIMITS } from "../shared/review";
 import {
   DASHBOARD_INDEX_KEY,
@@ -303,101 +304,26 @@ interface TestEnv {
   PAGEBIN_PUBLIC_ORIGIN?: string;
   PAGEBIN_CAPABILITY_KEY?: string;
   PAGEBIN_CAPABILITY_KEY_VERSION?: string;
-  PAGEBIN_ACCESS_TEAM_DOMAIN?: string;
-  PAGEBIN_ACCESS_AUD?: string;
   PAGEBIN_USERCONTENT_ORIGIN?: string;
+  PAGEBIN_SESSION_SECRET?: string;
+  PAGEBIN_SESSION_COOKIE_DOMAIN?: string;
+  PAGEBIN_ADMIN_GOOGLE_EMAILS?: string;
 }
 
 describe("worker", () => {
-  test("validates Access claim types and still requires the configured audience and RSA signature", async () => {
-    const env = createEnv({
-      PAGEBIN_ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
-      PAGEBIN_ACCESS_AUD: "pagebin-test",
-    });
+  test("rejects legacy Access credentials without a session cookie", async () => {
+    const env = createEnv();
 
-    const issuer = "https://team.cloudflareaccess.com";
-
-    const keyPair = await crypto.subtle.generateKey(
-      {
-        name: "RSASSA-PKCS1-v1_5",
-        modulusLength: 2048,
-        publicExponent: new Uint8Array([1, 0, 1]),
-        hash: "SHA-256",
-      },
-      true,
-      ["sign", "verify"],
-    );
-
-    const jwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
-    const originalFetch = globalThis.fetch;
-    let keyRequests = 0;
-    // Provide a local key-discovery response; signature verification uses real Web Crypto.
-    globalThis.fetch = async (input) => {
-      expect(String(input)).toBe(`${issuer}/cdn-cgi/access/certs`);
-      keyRequests += 1;
-
-      return Response.json({ keys: [{ ...jwk, kid: "test-key" }] });
-    };
-
-    const baseClaims = {
-      aud: "pagebin-test",
-      iss: issuer,
-      exp: Math.floor(Date.now() / 1000) + 3600,
-    };
-
-    async function requestWithClaims(
-      claims: Record<string, string | string[] | number>,
-      signatureValid = true,
-      suffix = "",
-    ): Promise<Response> {
-      const header = base64UrlForTest(
-        new TextEncoder().encode(JSON.stringify({ alg: "RS256", kid: "test-key" })),
-      );
-
-      const payload = base64UrlForTest(new TextEncoder().encode(JSON.stringify(claims)));
-      const message = `${header}.${payload}`;
-
-      const signature = new Uint8Array(
-        await crypto.subtle.sign(
-          "RSASSA-PKCS1-v1_5",
-          keyPair.privateKey,
-          new TextEncoder().encode(message),
-        ),
-      );
-
-      if (!signatureValid) signature[0] = (signature[0] ?? 0) ^ 1;
-
-      return worker.fetch(
-        new Request("https://admin.page-bin.com/api/dashboard/artifacts", {
-          headers: {
-            "Cf-Access-Jwt-Assertion": `${message}.${base64UrlForTest(signature)}${suffix}`,
-          },
-        }),
+    for (const headers of [
+      { "Cf-Access-Jwt-Assertion": "legacy-access-jwt" },
+      { Cookie: "CF_Authorization=legacy-access-jwt" },
+    ]) {
+      const response = await worker.fetch(
+        new Request("https://admin.page-bin.com/api/dashboard/artifacts", { headers }),
         env as never,
       );
-    }
 
-    try {
-      expect((await requestWithClaims(baseClaims)).status).toBe(200);
-      expect(keyRequests).toBe(1);
-      expect((await requestWithClaims(baseClaims)).status).toBe(200);
-      expect(
-        (await requestWithClaims({ ...baseClaims, aud: ["other", "pagebin-test"] })).status,
-      ).toBe(200);
-      expect(keyRequests).toBe(1);
-      expect((await requestWithClaims(baseClaims, false)).status).toBe(401);
-      expect((await requestWithClaims({ ...baseClaims, aud: "other" })).status).toBe(401);
-      expect((await requestWithClaims({ ...baseClaims, exp: 1 })).status).toBe(401);
-      const beforeMalformed = keyRequests;
-      expect((await requestWithClaims(baseClaims, true, ".junk")).status).toBe(401);
-      expect((await requestWithClaims({ ...baseClaims, exp: String(baseClaims.exp) })).status).toBe(
-        401,
-      );
-      expect((await requestWithClaims({ ...baseClaims, nbf: "not a timestamp" })).status).toBe(401);
-      expect((await requestWithClaims({ ...baseClaims, iat: "not a timestamp" })).status).toBe(401);
-      expect(keyRequests).toBe(beforeMalformed);
-    } finally {
-      globalThis.fetch = originalFetch;
+      expect(response.status).toBe(401);
     }
   });
 
@@ -2148,44 +2074,21 @@ describe("worker", () => {
     expect(await committed.json()).toMatchObject({ id: created.id, version: 2, revision: 2 });
   });
 
-  test("gates viewer Restore on a valid Access JWT on non-dev hostnames", async () => {
-    const pair = await crypto.subtle.generateKey(
-      {
-        name: "RSASSA-PKCS1-v1_5",
-        modulusLength: 2048,
-        publicExponent: new Uint8Array([1, 0, 1]),
-        hash: "SHA-256",
-      },
-      true,
-      ["sign", "verify"],
-    );
-
-    const publicJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as JsonWebKey;
-    const teamDomain = "example.cloudflareaccess.com";
-    const audience = "pagebin-test-aud";
-
-    const encodePart = (value: Record<string, string | number | string[]>) =>
-      Buffer.from(JSON.stringify(value)).toString("base64url");
-
-    const signingInput = `${encodePart({ alg: "RS256", kid: "test-kid" })}.${encodePart({
-      aud: [audience],
-      iss: `https://${teamDomain}`,
-      exp: Math.floor(Date.now() / 1000) + 300,
-    })}`;
-
-    const signature = await crypto.subtle.sign(
-      "RSASSA-PKCS1-v1_5",
-      pair.privateKey,
-      new TextEncoder().encode(signingInput),
-    );
-
-    const jwt = `${signingInput}.${Buffer.from(new Uint8Array(signature)).toString("base64url")}`;
-
+  test("gates viewer Restore on a valid session cookie on non-dev hostnames", async () => {
     const env = createEnv({
       PAGEBIN_PUBLIC_ORIGIN: "https://page-bin.com",
-      PAGEBIN_ACCESS_TEAM_DOMAIN: teamDomain,
-      PAGEBIN_ACCESS_AUD: audience,
+      PAGEBIN_SESSION_SECRET: "test-session-secret-".repeat(4),
+      PAGEBIN_SESSION_COOKIE_DOMAIN: ".page-bin.com",
+      PAGEBIN_ADMIN_GOOGLE_EMAILS: "owner@example.com",
     });
+
+    const setCookie = await mintSessionCookie(
+      new Request("https://admin.page-bin.com/"),
+      env as never,
+      { sub: "owner-google-sub", email: "owner@example.com" },
+    );
+
+    const cookie = setCookie.split(";")[0]!;
 
     const published = await publishFixture(env);
     await updateFixtureResponse(env, published.id, {
@@ -2195,70 +2098,53 @@ describe("worker", () => {
     const token = viewerToken(published.url);
     const rollbackUrl = `https://page-bin.com/api/artifacts/${published.id}/rollback/${token}`;
 
-    const originalFetch = globalThis.fetch;
+    const publicViewer = await worker.fetch(new Request(published.url), env as never);
+    expect(await publicViewer.text()).not.toContain('class="pb-restore"');
 
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      if (String(input) === `https://${teamDomain}/cdn-cgi/access/certs`) {
-        return new Response(
-          JSON.stringify({ keys: [{ ...publicJwk, kid: "test-kid", kty: "RSA" }] }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
+    const unauthRollback = await worker.fetch(
+      new Request(rollbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-PageBin-Dashboard": "1" },
+        body: JSON.stringify({ version: 1 }),
+      }),
+      env as never,
+    );
 
-      throw new Error(`Unexpected fetch: ${String(input)}`);
-    }) as typeof fetch;
+    expect(unauthRollback.status).toBe(401);
 
-    try {
-      const publicViewer = await worker.fetch(new Request(published.url), env as never);
-      expect(await publicViewer.text()).not.toContain('class="pb-restore"');
+    const ownerViewer = await worker.fetch(
+      new Request(published.url, { headers: { Cookie: cookie } }),
+      env as never,
+    );
 
-      const unauthRollback = await worker.fetch(
-        new Request(rollbackUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-PageBin-Dashboard": "1" },
-          body: JSON.stringify({ version: 1 }),
-        }),
-        env as never,
-      );
+    expect(await ownerViewer.text()).toContain('class="pb-restore"');
 
-      expect(unauthRollback.status).toBe(401);
+    const missingHeader = await worker.fetch(
+      new Request(rollbackUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookie },
+        body: JSON.stringify({ version: 1 }),
+      }),
+      env as never,
+    );
 
-      const ownerViewer = await worker.fetch(
-        new Request(published.url, { headers: { "Cf-Access-Jwt-Assertion": jwt } }),
-        env as never,
-      );
+    expect(missingHeader.status).toBe(403);
 
-      expect(await ownerViewer.text()).toContain('class="pb-restore"');
+    const ownerRollback = await worker.fetch(
+      new Request(rollbackUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookie,
+          "X-PageBin-Dashboard": "1",
+        },
+        body: JSON.stringify({ version: 1 }),
+      }),
+      env as never,
+    );
 
-      const missingHeader = await worker.fetch(
-        new Request(rollbackUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Cf-Access-Jwt-Assertion": jwt },
-          body: JSON.stringify({ version: 1 }),
-        }),
-        env as never,
-      );
-
-      expect(missingHeader.status).toBe(403);
-
-      const ownerRollback = await worker.fetch(
-        new Request(rollbackUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Cf-Access-Jwt-Assertion": jwt,
-            "X-PageBin-Dashboard": "1",
-          },
-          body: JSON.stringify({ version: 1 }),
-        }),
-        env as never,
-      );
-
-      expect(ownerRollback.status).toBe(200);
-      expect(await ownerRollback.json()).toMatchObject({ version: 1, revision: 3 });
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+    expect(ownerRollback.status).toBe(200);
+    expect(await ownerRollback.json()).toMatchObject({ version: 1, revision: 3 });
   });
 
   test("returns 400 when publisher review routes target a non-document artifact", async () => {

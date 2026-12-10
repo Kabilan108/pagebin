@@ -207,6 +207,11 @@ export interface DeleteReviewCommentResponse {
   rev?: number;
 }
 
+export interface LoginLinkResponse {
+  url: string;
+  expiresAt: string;
+}
+
 // This module validates untrusted JSON at the CLI's API and receipt boundaries.
 // oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -680,6 +685,10 @@ function isDeleteReviewCommentResponse(value: unknown): value is DeleteReviewCom
   );
 }
 
+function isLoginLinkResponse(value: unknown): value is LoginLinkResponse {
+  return isObject(value) && isHttpUrl(value.url) && isDate(value.expiresAt);
+}
+
 // Older Workers omit review settings; they predate both toggles, so review was on in owner mode.
 function withReviewDefaults<T extends { review: boolean; reviewMode: ReviewMode }>(value: T): T {
   return { ...value, review: value.review ?? true, reviewMode: value.reviewMode ?? "owner" };
@@ -754,5 +763,9 @@ export function parseReplyReviewResponse(value: unknown): ReplyReviewResponse {
 
 export function parseDeleteReviewCommentResponse(value: unknown): DeleteReviewCommentResponse {
   return parseContract(value, isDeleteReviewCommentResponse, "review comment delete response");
+}
+
+export function parseLoginLinkResponse(value: unknown): LoginLinkResponse {
+  return parseContract(value, isLoginLinkResponse, "login link response");
 }
 // oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type

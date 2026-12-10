@@ -667,6 +667,7 @@ describe("parseArgs", () => {
       "versions",
       "rollback",
       "review",
+      "auth",
       "receipts",
       "show",
       "delete",
@@ -688,6 +689,39 @@ describe("parseArgs", () => {
         options: { topic: command },
       });
     }
+  });
+  test("parses auth login-link options", () => {
+    expect(
+      parseArgs(["auth", "login-link"], { PAGEBIN_ENDPOINT: "https://api.page-bin.com" }),
+    ).toEqual({
+      command: "auth",
+      options: {
+        action: "login-link",
+        endpoint: "https://api.page-bin.com",
+        json: false,
+      },
+    });
+
+    expect(
+      parseArgs(["auth", "login-link", "--endpoint", "http://127.0.0.1:8790", "--json"], {}),
+    ).toEqual({
+      command: "auth",
+      options: {
+        action: "login-link",
+        endpoint: "http://127.0.0.1:8790",
+        json: true,
+      },
+    });
+
+    expect(() => parseArgs(["auth"], { PAGEBIN_ENDPOINT: "https://example.com" })).toThrow(
+      "auth requires a subcommand",
+    );
+    expect(() =>
+      parseArgs(["auth", "unknown"], { PAGEBIN_ENDPOINT: "https://example.com" }),
+    ).toThrow("Unknown auth subcommand: unknown");
+    expect(() =>
+      parseArgs(["auth", "login-link", "--bogus"], { PAGEBIN_ENDPOINT: "https://example.com" }),
+    ).toThrow("Unknown option for auth login-link: --bogus");
   });
 });
 
@@ -713,6 +747,7 @@ describe("help command", () => {
       "versions",
       "rollback",
       "review",
+      "auth",
       "receipts",
       "show",
       "delete",
@@ -4837,6 +4872,129 @@ describe("shared review commands", () => {
           method: "DELETE",
           path: "/api/artifacts/artifact-id-1234/review/comments/c1",
           body: null,
+        },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("auth login-link command", () => {
+  test("requests a one-time login link in plain and JSON modes and handles 404/401 errors", async () => {
+    const requests: Array<{ method: string; path: string; authorization: string | null }> = [];
+    let mode: "ok" | "disabled" | "unauthorized" = "ok";
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+
+        requests.push({
+          method: request.method,
+          path: url.pathname,
+          authorization: request.headers.get("Authorization"),
+        });
+
+        if (url.pathname !== "/api/auth/login-link" || request.method !== "POST") {
+          return new Response(JSON.stringify({ error: "Not found." }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        if (mode === "disabled") {
+          return new Response(JSON.stringify({ error: "Not found." }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        if (mode === "unauthorized") {
+          return new Response(JSON.stringify({ error: "Unauthorized." }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            url: "https://admin.page-bin.com/auth/login-link/one-time-secret",
+            expiresAt: FIXTURE_TIME,
+          }),
+          {
+            status: 201,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      },
+    });
+
+    try {
+      const endpoint = `http://127.0.0.1:${server.port}`;
+
+      const plain = await runPagebin(["auth", "login-link", "--endpoint", endpoint], {
+        PAGEBIN_PUBLISH_TOKEN: "pb_cli_testtoken123",
+      });
+
+      expect(plain.exitCode).toBe(0);
+      expect(plain.stdout).toBe("https://admin.page-bin.com/auth/login-link/one-time-secret\n");
+      expect(plain.stderr).toContain("Expires at 2026-10-05T12:00:00Z.");
+
+      const asJson = await runPagebin(["auth", "login-link", "--endpoint", endpoint, "--json"], {
+        PAGEBIN_PUBLISH_TOKEN: "pb_cli_testtoken123",
+      });
+
+      expect(asJson.exitCode).toBe(0);
+      expect(asJson.stderr).toBe("");
+      expect(JSON.parse(asJson.stdout)).toEqual({
+        schemaVersion: 1,
+        url: "https://admin.page-bin.com/auth/login-link/one-time-secret",
+        expiresAt: FIXTURE_TIME,
+      });
+
+      mode = "disabled";
+
+      const disabled = await runPagebin(["auth", "login-link", "--endpoint", endpoint], {
+        PAGEBIN_PUBLISH_TOKEN: "pb_cli_testtoken123",
+      });
+
+      expect(disabled.exitCode).toBe(1);
+      expect(disabled.stdout).toBe("");
+      expect(disabled.stderr).toContain("Login links are not enabled");
+      expect(disabled.stderr).toContain("404");
+
+      mode = "unauthorized";
+
+      const unauthorized = await runPagebin(["auth", "login-link", "--endpoint", endpoint], {
+        PAGEBIN_PUBLISH_TOKEN: "pb_cli_badtoken",
+      });
+
+      expect(unauthorized.exitCode).toBe(1);
+      expect(unauthorized.stdout).toBe("");
+      expect(unauthorized.stderr).toContain("Authentication failed");
+      expect(unauthorized.stderr).toContain("401");
+
+      expect(requests).toEqual([
+        {
+          method: "POST",
+          path: "/api/auth/login-link",
+          authorization: "Bearer pb_cli_testtoken123",
+        },
+        {
+          method: "POST",
+          path: "/api/auth/login-link",
+          authorization: "Bearer pb_cli_testtoken123",
+        },
+        {
+          method: "POST",
+          path: "/api/auth/login-link",
+          authorization: "Bearer pb_cli_testtoken123",
+        },
+        {
+          method: "POST",
+          path: "/api/auth/login-link",
+          authorization: "Bearer pb_cli_badtoken",
         },
       ]);
     } finally {

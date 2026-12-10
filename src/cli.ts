@@ -31,6 +31,7 @@ import {
   parseResolveReviewResponse,
   parseReplyReviewResponse,
   parseDeleteReviewCommentResponse,
+  parseLoginLinkResponse,
 } from "./contracts";
 
 import { prepareBundle, sendBundle, verifyBundle, type LocalBundle } from "./file-upload";
@@ -159,6 +160,14 @@ interface ListOptions {
   json: boolean;
 }
 
+interface AuthLoginLinkOptions {
+  action: "login-link";
+  endpoint: string;
+  json: boolean;
+}
+
+type AuthOptions = AuthLoginLinkOptions;
+
 interface VerifyOptions {
   version?: number;
   assets?: string[];
@@ -251,6 +260,7 @@ type ParsedCommand =
   | { command: "versions"; options: VersionHistoryOptions }
   | { command: "rollback"; options: RollbackOptions }
   | { command: "review"; options: ReviewOptions }
+  | { command: "auth"; options: AuthOptions }
   | { command: "receipts"; options: ReceiptListOptions }
   | { command: "show"; options: ShowOptions }
   | { command: "help"; options: HelpOptions }
@@ -465,6 +475,13 @@ export function parseArgs(argv: string[], env: NodeJS.ProcessEnv = process.env):
     };
   }
 
+  if (command === "auth") {
+    return {
+      command,
+      options: parseAuthOptions(rest, mergedEnv),
+    };
+  }
+
   throw new CliError(`Unknown command: ${command}`);
 }
 
@@ -511,6 +528,10 @@ async function main(): Promise<void> {
         return;
       case "review":
         await reviewArtifact(parsed.options);
+
+        return;
+      case "auth":
+        await runAuthCommand(parsed.options);
 
         return;
       case "receipts":
@@ -1073,6 +1094,44 @@ function parseListOptions(args: string[], env: NodeJS.ProcessEnv): ListOptions {
   }
 
   return {
+    endpoint,
+    json,
+  };
+}
+
+function parseAuthOptions(args: string[], env: NodeJS.ProcessEnv): AuthOptions {
+  const [action, ...rest] = args;
+
+  if (!action) {
+    throw new CliError("auth requires a subcommand, for example: pagebin auth login-link.");
+  }
+
+  if (action !== "login-link") {
+    throw new CliError(`Unknown auth subcommand: ${action}. Supported: login-link.`);
+  }
+
+  const endpoint = normalizeEndpoint(readEndpoint(rest, env), env);
+  let json = false;
+
+  for (let index = 0; index < rest.length; index += 1) {
+    const arg = rest[index];
+
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+
+    if (arg === "--endpoint") {
+      index += 1;
+      requireValue(rest[index], "--endpoint");
+      continue;
+    }
+
+    throw new CliError(`Unknown option for auth login-link: ${arg}`);
+  }
+
+  return {
+    action,
     endpoint,
     json,
   };
@@ -2911,6 +2970,40 @@ async function listArtifacts(options: ListOptions): Promise<void> {
   console.log(formatArtifactList(payload.artifacts));
 }
 
+async function runAuthCommand(options: AuthOptions): Promise<void> {
+  const token = readPublishToken();
+
+  const response = await fetch(`${options.endpoint}/api/auth/login-link`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  if (response.status === 404) {
+    await response.body?.cancel();
+    throw new CliError(
+      "Login links are not enabled on this PageBin deployment (server returned 404).",
+    );
+  }
+
+  if (response.status === 401) {
+    await response.body?.cancel();
+    throw new CliError("Authentication failed (server returned 401). Check PAGEBIN_PUBLISH_TOKEN.");
+  }
+
+  const payload = await readJsonResponse(response, parseLoginLinkResponse);
+
+  if (options.json) {
+    console.log(JSON.stringify(withSchema(payload), null, 2));
+
+    return;
+  }
+
+  console.log(payload.url);
+  console.error(`Expires at ${formatDate(payload.expiresAt)}.`);
+}
+
 async function listArtifactVersions(options: VersionHistoryOptions): Promise<void> {
   const resolved = await resolveVersionHistoryTarget(options);
   const token = readPublishToken();
@@ -3864,6 +3957,7 @@ function isHelpTopic(value: string): value is HelpTopic {
     value === "versions" ||
     value === "rollback" ||
     value === "review" ||
+    value === "auth" ||
     value === "receipts" ||
     value === "show" ||
     value === "delete" ||
@@ -4031,6 +4125,19 @@ Options:
   --endpoint URL       Publisher endpoint. Uses --endpoint, then PAGEBIN_ENDPOINT, then viewer_url.
   -h, --help           Show this help.
 `;
+    case "auth":
+      return `pagebin auth
+
+Creates a one-time dashboard login link using the configured publisher token.
+
+Usage:
+  pagebin auth login-link [--json] [--endpoint URL]
+
+Options:
+  --json               Prints url and expiresAt as JSON.
+  --endpoint URL       Worker endpoint. Defaults to PAGEBIN_ENDPOINT.
+  -h, --help           Show this help.
+`;
     case "receipts":
       return `pagebin receipts
 
@@ -4104,6 +4211,7 @@ Usage:
   pagebin review resolve <artifact_id|viewer_url|file> <comment-id>... [--reply TEXT | --reply-file PATH|- | --no-reply] [--as NAME] [--reopen] [--json] [--endpoint URL]
   pagebin review reply <artifact_id|viewer_url|file> <comment-id> (--body TEXT | --body-file PATH|-) [--as NAME] [--json] [--endpoint URL]
   pagebin review delete <artifact_id|viewer_url|file> <comment-id> [--json] [--endpoint URL]
+  pagebin auth login-link [--json] [--endpoint URL]
   pagebin receipts [--json]
   pagebin show <artifact_id|viewer_url|file> [--json]
   pagebin delete <artifact_id> [--json] [--endpoint URL]
@@ -4127,6 +4235,7 @@ Behavior:
   versions             Lists retained content versions and pinned viewer URLs when known.
   rollback             Marks a retained version as current.
   review               Reads decisions/comments; resolves, reopens, replies to, or deletes comments.
+  auth                 Creates a one-time dashboard login link via pagebin auth login-link.
   receipts             Lists protected local publication receipts.
   show                 Recovers a viewer URL from a local receipt.
   delete               Deletes an artifact by id; requires PAGEBIN_PUBLISH_TOKEN.

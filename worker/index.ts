@@ -11,6 +11,13 @@ import {
   manifestSource,
   filePathUrl,
 } from "../shared/content";
+import {
+  cleanupExpiredLoginLinks,
+  handleCreateLoginLink,
+  readSessionCookie,
+  routeAuth,
+  type AuthEnv,
+} from "./auth";
 import { dashboardHtml } from "./dashboard";
 import {
   DASHBOARD_INDEX_KEY,
@@ -56,18 +63,17 @@ import {
   renderMediaViewerHtml,
 } from "./viewer";
 
-interface Env {
-  ARTIFACTS: R2Bucket;
+interface Env extends AuthEnv {
   ASSETS?: Fetcher;
   PAGEBIN_MAX_BYTES?: string;
   PAGEBIN_MAX_FILE_BYTES?: string;
-  PAGEBIN_PUBLISH_TOKEN: string;
   PAGEBIN_PUBLIC_ORIGIN?: string;
   PAGEBIN_CAPABILITY_KEY?: string;
   PAGEBIN_CAPABILITY_KEY_VERSION?: string;
   PAGEBIN_ACCESS_TEAM_DOMAIN?: string;
   PAGEBIN_ACCESS_AUD?: string;
   PAGEBIN_DEV_ADMIN_HOSTNAMES?: string;
+  PAGEBIN_STAGE_ADMIN?: string;
   PAGEBIN_USERCONTENT_ORIGIN?: string;
 }
 
@@ -270,6 +276,7 @@ export default {
     _ctx: ExecutionContext,
   ): Promise<void> {
     await cleanupExpiredArtifacts(env);
+    await cleanupExpiredLoginLinks(env);
   },
 };
 
@@ -317,6 +324,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (isAdminHostname(hostname, env)) {
+    const authResponse = await routeAuth(request, env, url);
+
+    if (authResponse) {
+      return authResponse;
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/auth/login-link") {
+      return handleCreateLoginLink(request, env, url);
+    }
+
     const dashboardResponse = await routeDashboard(request, env, url, hostname);
 
     if (dashboardResponse) {
@@ -352,6 +369,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return text("User-agent: *\nDisallow: /\n", 200, {
       "Content-Type": "text/plain; charset=utf-8",
     });
+  }
+
+  if (request.method === "POST" && url.pathname === "/api/auth/login-link") {
+    return handleCreateLoginLink(request, env, url);
   }
 
   if (url.pathname === "/api/uploads" || url.pathname.startsWith("/api/uploads/")) {
@@ -458,7 +479,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
     if (!metadata) return notFound();
 
-    if (!(await isDashboardAuthorized(request, env, hostname))) {
+    const ownerAuth = await authorizeDashboard(request, env, hostname);
+
+    if (!ownerAuth.authorized) {
       return json({ error: "Unauthorized." }, 401);
     }
 
@@ -466,7 +489,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
-    return dashboardRollbackRequest(request, env, id, metadata.tokenHash);
+    return withRefreshedSessionCookie(
+      await dashboardRollbackRequest(request, env, id, metadata.tokenHash),
+      ownerAuth.refreshedCookie,
+    );
   }
 
   const watchLeaseMatch = /^\/api\/artifacts\/([^/]+)\/watch-lease$/.exec(url.pathname);
@@ -557,10 +583,30 @@ async function routeDashboard(
     return null;
   }
 
-  if (!(await isDashboardAuthorized(request, env, hostname))) {
+  const auth = await authorizeDashboard(request, env, hostname);
+
+  if (!auth.authorized) {
+    if (request.method === "GET" && url.pathname === "/") {
+      const loginLocation = url.search
+        ? `/auth/login?next=${encodeURIComponent(`/${url.search}`)}`
+        : "/auth/login";
+
+      return new Response(null, {
+        status: 302,
+        headers: secureHeaders({ Location: loginLocation }),
+      });
+    }
+
     return json({ error: "Unauthorized." }, 401);
   }
 
+  return withRefreshedSessionCookie(
+    await dispatchDashboard(request, env, url),
+    auth.refreshedCookie,
+  );
+}
+
+async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/") {
     return serveDashboard();
   }
@@ -679,6 +725,9 @@ function hasDashboardMutationHeader(request: Request): boolean {
 function isAdminHostname(hostname: string, env: Env): boolean {
   return (
     hostname === "admin.page-bin.com" ||
+    (env.PAGEBIN_STAGE_ADMIN === "1" &&
+      hostname !== "page-bin.com" &&
+      hostname !== "api.page-bin.com") ||
     isLocalDevHostname(hostname) ||
     devAdminHostnames(env).includes(hostname)
   );
@@ -1311,7 +1360,7 @@ async function dashboardManagementRequest(
 
   const internalRequest = new Request(`${new URL(request.url).origin}${path}`, {
     method: action === "reissue" ? "POST" : "DELETE",
-    headers: { Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN}` },
+    headers: { Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN ?? ""}` },
   });
 
   return action === "reissue"
@@ -1328,7 +1377,7 @@ async function dashboardRollbackRequest(
   const internalRequest = new Request(request.url, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN}`,
+      Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN ?? ""}`,
       "Content-Type": "application/json",
     },
     body: await request.text(),
@@ -1363,7 +1412,7 @@ async function dashboardReviewRequest(request: Request, env: Env, id: string): P
     {
       method: "PATCH",
       headers: {
-        Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN}`,
+        Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN ?? ""}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
@@ -1446,13 +1495,22 @@ async function readListedArtifactMetadata(
   return results.filter((metadata): metadata is ArtifactMetadata => metadata !== null);
 }
 
-async function isDashboardAuthorized(
+async function authorizeDashboard(
   request: Request,
   env: Env,
   hostname: string,
-): Promise<boolean> {
+): Promise<{ authorized: boolean; refreshedCookie?: string }> {
   if (isLocalDevHostname(hostname) || devAdminHostnames(env).includes(hostname)) {
-    return true;
+    return { authorized: true };
+  }
+
+  const session = await readSessionCookie(request, env);
+
+  if (session) {
+    return {
+      authorized: true,
+      ...(session.refreshedCookie ? { refreshedCookie: session.refreshedCookie } : {}),
+    };
   }
 
   const teamDomain = env.PAGEBIN_ACCESS_TEAM_DOMAIN?.trim();
@@ -1463,10 +1521,25 @@ async function isDashboardAuthorized(
     readCookie(request.headers.get("Cookie"), "CF_Authorization");
 
   if (!teamDomain || !audience || !token) {
-    return false;
+    return { authorized: false };
   }
 
-  return validateAccessJwt(token, teamDomain, audience);
+  return { authorized: await validateAccessJwt(token, teamDomain, audience) };
+}
+
+function withRefreshedSessionCookie(response: Response, refreshedCookie?: string): Response {
+  if (!refreshedCookie) {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  headers.append("Set-Cookie", refreshedCookie);
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 function readCookie(header: string | null, name: string): string | null {
@@ -2876,7 +2949,8 @@ async function serveArtifactViewer(
     );
   }
 
-  const isOwner = await isDashboardAuthorized(request, env, hostname);
+  const ownerAuth = await authorizeDashboard(request, env, hostname);
+  const isOwner = ownerAuth.authorized;
   const frameOrigin = kind === "document" ? await documentFrameOrigin(env, metadata) : null;
 
   const isFileFallback =
@@ -2898,26 +2972,29 @@ async function serveArtifactViewer(
   const isLive =
     kind === "document" && Boolean(watchLeaseUntil && Date.parse(watchLeaseUntil) > Date.now());
 
-  return text(
-    renderDocumentViewerHtml({
-      id,
-      token,
-      title,
-      filename,
-      agent: metadata.attributes.agent,
-      version: entry.version,
-      versions: artifactVersionSummaries(metadata),
-      pinnedVersion: pinned ? entry.version : null,
-      revision: metadata.revision,
-      isLive,
-      allowLive: kind === "document",
-      isOwner,
-      review: reviewViewerConfig(metadata, entry, token, frameOrigin),
-      contentHtml,
-      isFileFallback,
-    }),
-    200,
-    { ...headers, "Content-Security-Policy": viewerCsp(frameOrigin) },
+  return withRefreshedSessionCookie(
+    text(
+      renderDocumentViewerHtml({
+        id,
+        token,
+        title,
+        filename,
+        agent: metadata.attributes.agent,
+        version: entry.version,
+        versions: artifactVersionSummaries(metadata),
+        pinnedVersion: pinned ? entry.version : null,
+        revision: metadata.revision,
+        isLive,
+        allowLive: kind === "document",
+        isOwner,
+        review: reviewViewerConfig(metadata, entry, token, frameOrigin),
+        contentHtml,
+        isFileFallback,
+      }),
+      200,
+      { ...headers, "Content-Security-Policy": viewerCsp(frameOrigin) },
+    ),
+    ownerAuth.refreshedCookie,
   );
 }
 

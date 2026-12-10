@@ -276,7 +276,10 @@ export async function verifyGoogleIdToken(
   }
 }
 
-export function isAllowedAdminGoogleIdentity(claims: GoogleIdTokenClaims, env: AuthEnv): boolean {
+export function isAllowedAdminGoogleIdentity(
+  claims: Pick<GoogleIdTokenClaims, "sub" | "email" | "email_verified">,
+  env: AuthEnv,
+): boolean {
   const allowedSubs = parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_SUBS, false);
   const allowedEmails = parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_EMAILS, true);
 
@@ -892,7 +895,7 @@ function hasValidSessionSecret(env: AuthEnv): boolean {
   return new TextEncoder().encode(secret).byteLength >= MIN_SESSION_SECRET_BYTES;
 }
 
-function hasAdminGoogleAllowlist(env: AuthEnv): boolean {
+export function hasAdminGoogleAllowlist(env: AuthEnv): boolean {
   return (
     parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_SUBS, false).length > 0 ||
     parseCommaList(env.PAGEBIN_ADMIN_GOOGLE_EMAILS, true).length > 0

@@ -1,12 +1,12 @@
 # pagebin
 
-`pagebin` publishes agent-generated documents, media, and downloadable files to a private Cloudflare R2 bucket. Each artifact is served at a long-lived, unlisted capability URL. A Cloudflare Access-protected dashboard catalogs artifacts by project and source host.
+`pagebin` publishes agent-generated documents, media, and downloadable files to a private Cloudflare R2 bucket. Each artifact is served at a long-lived, unlisted capability URL. A dashboard with Google sign-in and passkeys catalogs artifacts by project and source host.
 
 ## Origins
 
 - `https://page-bin.com` serves public, unlisted `/p/<id>/<token>` viewers and `/raw/<id>/<token>` content.
 - `https://api.page-bin.com` exposes publisher-token-authenticated CLI APIs.
-- `https://admin.page-bin.com` serves the Cloudflare Access-protected dashboard and dashboard APIs.
+- `https://admin.page-bin.com` serves the dashboard and dashboard APIs, authenticated with Google sign-in, passkeys, and revocable API keys.
 - `https://<label>.pagebin-usercontent.com` serves the `/frame/` documents that standard-mode viewers embed. Each artifact gets its own label, derived from its ID, and therefore its own origin.
 
 The Worker rejects management requests on the public origin and artifact requests on the API origin. Usercontent hosts serve only `/frame/` routes for the artifact their label belongs to. R2 remains private.
@@ -159,7 +159,7 @@ Legacy artifacts remain viewable but cannot be opened from the dashboard until r
 - Viewer tokens use 256 bits of randomness. Only their SHA-256 hashes are used for public request authentication.
 - A review write already in flight when a viewer link is reissued may still finish, but the revoked link cannot read the review or start another write.
 - A second AES-256-GCM encrypted token copy enables single-artifact dashboard recovery. The key is a Worker secret and is never stored in R2.
-- Dashboard endpoints validate the Cloudflare Access JWT signature, issuer, audience, and expiry. The CLI publisher token is never exposed to browser JavaScript.
+- Browser admin authentication uses direct Google OIDC sign-in or registered passkeys and a signed, HttpOnly `pb_session` cookie. Dashboard APIs also accept revocable R2-backed bearer API keys with the `admin` scope. The CLI publisher token is never exposed to browser JavaScript.
 - Artifact HTML stays in private R2 and renders through a sandboxed iframe with no-referrer, no-store, noindex, nosniff, and restrictive permissions headers.
 - Standard-mode documents load from a per-artifact origin on `pagebin-usercontent.com` with `allow-same-origin`, so `localStorage`, `sessionStorage`, IndexedDB, and history work, persist across versions, and stay isolated from the viewer and from other artifacts. Browsers partition that storage under the viewer's site. Cookies are third-party inside the viewer, so browsers block or partition them. The frame also gets clipboard writes, fullscreen, modals, and popups that leave the sandbox, but cannot navigate the viewer. Usercontent hosts refuse service worker scripts, so an artifact cannot keep serving itself after an update, reissue, or deletion.
 - PageBin injects one script at the start of each `/frame/` document. It opens links to other hosts in a new tab. `/raw/` and `/download/` always return the stored bytes, which is what `verify` hashes.
@@ -179,6 +179,8 @@ Create the R2 bucket and required secrets:
 wrangler r2 bucket create pagebin-artifacts
 wrangler secret put PAGEBIN_PUBLISH_TOKEN
 wrangler secret put PAGEBIN_CAPABILITY_KEY
+wrangler secret put PAGEBIN_GOOGLE_CLIENT_SECRET
+wrangler secret put PAGEBIN_SESSION_SECRET
 ```
 
 `PAGEBIN_CAPABILITY_KEY` must be a base64url-encoded 32-byte key. Back it up separately. Losing it does not invalidate public links, but dashboard recovery will require reissuing them.
@@ -188,11 +190,14 @@ Configure these non-secret variables in the Worker environment:
 ```text
 PAGEBIN_PUBLIC_ORIGIN=https://page-bin.com
 PAGEBIN_CAPABILITY_KEY_VERSION=v1
-PAGEBIN_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com
-PAGEBIN_ACCESS_AUD=<Access application AUD tag>
+PAGEBIN_GOOGLE_CLIENT_ID=<Google OAuth web client ID>
+PAGEBIN_ADMIN_GOOGLE_EMAILS=owner@example.com
+PAGEBIN_SESSION_COOKIE_DOMAIN=.page-bin.com
 ```
 
-Create a Cloudflare Access self-hosted application for `admin.page-bin.com` with a deny-by-default policy that allows only the intended identity/group. Do not create an Access bypass rule. The Worker independently validates `Cf-Access-Jwt-Assertion` or the `CF_Authorization` cookie.
+Create a Google OAuth web client with `https://admin.page-bin.com/auth/callback` as its authorized redirect URI. Set `PAGEBIN_GOOGLE_CLIENT_SECRET` to that client's secret and `PAGEBIN_SESSION_SECRET` to a random secret with at least 32 bytes of entropy. Restrict Google sign-in with the comma-separated `PAGEBIN_ADMIN_GOOGLE_EMAILS` allowlist. `PAGEBIN_SESSION_COOKIE_DOMAIN` shares the session between the dashboard and artifact viewer.
+
+After signing in, register passkeys and create revocable API keys in the dashboard. API keys carry `publish` and/or `admin` scopes and are stored as hashes in R2. For Android app association, optionally set `PAGEBIN_ANDROID_ASSETLINKS` to a JSON array of Digital Asset Links statements.
 
 The custom domains are declared in `wrangler.toml`; `workers.dev` and preview URLs are disabled. Deploy with:
 

@@ -98,8 +98,6 @@ interface Env extends AuthEnv {
   PAGEBIN_PUBLIC_ORIGIN?: string;
   PAGEBIN_CAPABILITY_KEY?: string;
   PAGEBIN_CAPABILITY_KEY_VERSION?: string;
-  PAGEBIN_ACCESS_TEAM_DOMAIN?: string;
-  PAGEBIN_ACCESS_AUD?: string;
   PAGEBIN_DEV_ADMIN_HOSTNAMES?: string;
   PAGEBIN_STAGE_ADMIN?: string;
   PAGEBIN_USERCONTENT_ORIGIN?: string;
@@ -268,16 +266,6 @@ const IMMUTABLE_PRIVATE_CACHE = "private, max-age=604800, immutable, no-transfor
 const MAX_THUMBNAIL_BYTES = 256 * 1024;
 
 const MAX_MEDIA_DURATION_SECONDS = 86400 * 30;
-
-const ACCESS_KEY_CACHE_TTL_MS = 10 * 60 * 1000;
-
-const ACCESS_JWT_CACHE_TTL_MS = 60 * 1000;
-
-const ACCESS_CACHE_MAX_ENTRIES = 64;
-
-const accessKeyCache = new Map<string, { key: CryptoKey; expiresAt: number }>();
-
-const verifiedAccessJwtCache = new Map<string, number>();
 
 const STANDARD_SANDBOX =
   "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals";
@@ -2157,7 +2145,7 @@ async function readListedArtifactMetadata(
   return results.filter((metadata): metadata is ArtifactMetadata => metadata !== null);
 }
 
-type DashboardAuthSource = "dev" | "cookie" | "access" | "bearer";
+type DashboardAuthSource = "dev" | "cookie" | "bearer";
 
 type DashboardAuthResult =
   | {
@@ -2199,20 +2187,7 @@ async function authorizeDashboard(
     };
   }
 
-  const teamDomain = env.PAGEBIN_ACCESS_TEAM_DOMAIN?.trim();
-  const audience = env.PAGEBIN_ACCESS_AUD?.trim();
-
-  const token =
-    request.headers.get("Cf-Access-Jwt-Assertion") ??
-    readCookie(request.headers.get("Cookie"), "CF_Authorization");
-
-  if (!teamDomain || !audience || !token) {
-    return { authorized: false };
-  }
-
-  return (await validateAccessJwt(token, teamDomain, audience))
-    ? { authorized: true, source: "access" }
-    : { authorized: false };
+  return { authorized: false };
 }
 
 function withRefreshedSessionCookie(response: Response, refreshedCookie?: string): Response {
@@ -2228,240 +2203,6 @@ function withRefreshedSessionCookie(response: Response, refreshedCookie?: string
     statusText: response.statusText,
     headers,
   });
-}
-
-function readCookie(header: string | null, name: string): string | null {
-  if (!header) {
-    return null;
-  }
-
-  for (const value of header.split(";")) {
-    const [key, ...parts] = value.trim().split("=");
-
-    if (key === name) {
-      return parts.join("=") || null;
-    }
-  }
-
-  return null;
-}
-
-interface AccessHeader {
-  alg: "RS256";
-  kid: string;
-}
-
-interface AccessClaims {
-  aud: string | string[];
-  exp: number;
-  iss: string;
-  iat?: number;
-  nbf?: number;
-}
-
-// Decode and validate Cloudflare Access data before the signature/claim checks.
-// oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters
-function parseAccessHeader(value: unknown): AccessHeader | null {
-  if (!isPlainObject(value) || value.alg !== "RS256" || typeof value.kid !== "string" || !value.kid)
-    return null;
-
-  return { alg: "RS256", kid: value.kid };
-}
-
-function parseAccessClaims(value: unknown): AccessClaims | null {
-  if (
-    !isPlainObject(value) ||
-    typeof value.iss !== "string" ||
-    typeof value.exp !== "number" ||
-    !Number.isFinite(value.exp)
-  )
-    return null;
-  const aud = value.aud;
-
-  if (
-    typeof aud !== "string" &&
-    !(Array.isArray(aud) && aud.every((item): item is string => typeof item === "string"))
-  )
-    return null;
-  const claims: AccessClaims = { aud, exp: value.exp, iss: value.iss };
-
-  for (const key of ["iat", "nbf"] as const) {
-    if (value[key] === undefined) continue;
-
-    if (typeof value[key] !== "number" || !Number.isFinite(value[key])) return null;
-    claims[key] = value[key];
-  }
-
-  return claims;
-}
-
-function parseAccessKey(value: unknown, kid: string): JsonWebKey | null {
-  if (!isPlainObject(value) || !Array.isArray(value.keys)) return null;
-  const key = value.keys.find((entry) => isPlainObject(entry) && entry.kid === kid);
-
-  if (
-    !isPlainObject(key) ||
-    key.kty !== "RSA" ||
-    typeof key.n !== "string" ||
-    typeof key.e !== "string"
-  )
-    return null;
-
-  return { kty: "RSA", n: key.n, e: key.e };
-}
-// oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters
-
-function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number): void {
-  if (cache.has(key)) {
-    cache.delete(key);
-  } else if (cache.size >= maxSize) {
-    const oldest = cache.keys().next().value;
-
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-
-  cache.set(key, value);
-}
-
-async function fetchAccessSigningKey(
-  expectedIssuer: string,
-  kid: string,
-  forceRefresh: boolean,
-): Promise<CryptoKey | null> {
-  const cacheKey = `${expectedIssuer}\0${kid}`;
-  const nowMs = Date.now();
-
-  if (!forceRefresh) {
-    const cached = accessKeyCache.get(cacheKey);
-
-    if (cached && cached.expiresAt > nowMs) {
-      return cached.key;
-    }
-
-    if (cached) accessKeyCache.delete(cacheKey);
-  }
-
-  const certsResponse = await fetch(`${expectedIssuer}/cdn-cgi/access/certs`, {
-    cf: { cacheTtl: 3600, cacheEverything: true },
-  });
-
-  if (!certsResponse.ok) {
-    return null;
-  }
-
-  const jwk = parseAccessKey(await certsResponse.json(), kid);
-
-  if (!jwk) {
-    return null;
-  }
-
-  const key = await crypto.subtle.importKey(
-    "jwk",
-    jwk,
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["verify"],
-  );
-
-  setBoundedCache(
-    accessKeyCache,
-    cacheKey,
-    { key, expiresAt: nowMs + ACCESS_KEY_CACHE_TTL_MS },
-    ACCESS_CACHE_MAX_ENTRIES,
-  );
-
-  return key;
-}
-
-async function validateAccessJwt(
-  token: string,
-  teamDomain: string,
-  audience: string,
-): Promise<boolean> {
-  try {
-    const nowMs = Date.now();
-    const jwtCacheKey = `${teamDomain}\0${audience}\0${token}`;
-    const cachedUntil = verifiedAccessJwtCache.get(jwtCacheKey);
-
-    if (cachedUntil !== undefined) {
-      if (cachedUntil > nowMs) {
-        return true;
-      }
-
-      verifiedAccessJwtCache.delete(jwtCacheKey);
-    }
-
-    const parts = token.split(".");
-
-    if (parts.length !== 3) return false;
-    const [encodedHeader, encodedPayload, encodedSignature] = parts;
-
-    if (!encodedHeader || !encodedPayload || !encodedSignature) {
-      return false;
-    }
-
-    const header = parseAccessHeader(
-      JSON.parse(new TextDecoder().decode(decodeBase64Url(encodedHeader))),
-    );
-
-    const payload = parseAccessClaims(
-      JSON.parse(new TextDecoder().decode(decodeBase64Url(encodedPayload))),
-    );
-
-    if (!header || !payload) return false;
-
-    const now = nowMs / 1000;
-    const clockSkewSeconds = 60;
-
-    if (
-      header.alg !== "RS256" ||
-      !header.kid ||
-      !payload.exp ||
-      payload.exp <= now - clockSkewSeconds ||
-      (payload.nbf !== undefined && payload.nbf > now + clockSkewSeconds) ||
-      (payload.iat !== undefined && payload.iat > now + clockSkewSeconds)
-    ) {
-      return false;
-    }
-
-    const expectedIssuer = `https://${teamDomain.replace(/^https?:\/\//, "").replace(/\/$/, "")}`;
-    const audiences = Array.isArray(payload.aud) ? payload.aud : payload.aud ? [payload.aud] : [];
-
-    if (payload.iss?.replace(/\/$/, "") !== expectedIssuer || !audiences.includes(audience)) {
-      return false;
-    }
-
-    const cacheKey = `${expectedIssuer}\0${header.kid}`;
-    const hadCachedKey = (accessKeyCache.get(cacheKey)?.expiresAt ?? 0) > nowMs;
-    let key = await fetchAccessSigningKey(expectedIssuer, header.kid, false);
-
-    if (!key) return false;
-
-    const signature = decodeBase64Url(encodedSignature);
-    const signedBytes = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
-
-    let valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedBytes);
-
-    if (!valid && hadCachedKey) {
-      key = await fetchAccessSigningKey(expectedIssuer, header.kid, true);
-
-      if (key) {
-        valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, signedBytes);
-      }
-    }
-
-    if (valid) {
-      const validUntil = Math.min(payload.exp * 1000, nowMs + ACCESS_JWT_CACHE_TTL_MS);
-
-      if (validUntil > nowMs) {
-        setBoundedCache(verifiedAccessJwtCache, jwtCacheKey, validUntil, ACCESS_CACHE_MAX_ENTRIES);
-      }
-    }
-
-    return valid;
-  } catch {
-    return false;
-  }
 }
 
 async function getArtifact(request: Request, env: Env, id: string): Promise<Response> {

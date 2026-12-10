@@ -130,8 +130,6 @@ interface TestAuthEnv extends Omit<AuthEnv, "ARTIFACTS"> {
   PAGEBIN_PUBLIC_ORIGIN?: string;
   PAGEBIN_USERCONTENT_ORIGIN?: string;
   PAGEBIN_STAGE_ADMIN?: string;
-  PAGEBIN_ACCESS_TEAM_DOMAIN?: string;
-  PAGEBIN_ACCESS_AUD?: string;
   PAGEBIN_DEV_ADMIN_HOSTNAMES?: string;
 }
 

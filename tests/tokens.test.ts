@@ -910,8 +910,9 @@ describe("worker revocable token & mobile exchange integration", () => {
     );
 
     const dashHtml = await dashRes.text();
-    expect(dashHtml).toContain('id="apiKeysBtn"');
-    expect(dashHtml).toContain('id="keysModal"');
+    expect(dashHtml).toContain('id="accountSettingsBtn"');
+    expect(dashHtml).toContain('id="accountModal"');
+    expect(dashHtml).toContain('id="keysPanel"');
     expect(dashHtml).toContain("/api/dashboard/tokens");
 
     // Cookie-authenticated POST/DELETE on /api/dashboard/tokens require X-PageBin-Dashboard: 1.

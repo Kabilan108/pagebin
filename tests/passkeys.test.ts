@@ -2452,8 +2452,9 @@ describe("worker WebAuthn passkeys end-to-end integration", () => {
       "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     );
     const dashHtml = await dashRes.text();
-    expect(dashHtml).toContain('id="passkeysBtn"');
-    expect(dashHtml).toContain('id="passkeysModal"');
+    expect(dashHtml).toContain('id="accountSettingsBtn"');
+    expect(dashHtml).toContain('id="accountModal"');
+    expect(dashHtml).toContain('id="passkeysPanel"');
     expect(dashHtml).toContain("/api/dashboard/passkeys");
     expect(dashHtml).toContain("/auth/passkeys/register/options");
   });
@@ -2842,6 +2843,89 @@ describe("worker WebAuthn passkeys end-to-end integration", () => {
       );
 
       expect(res.status).toBe(401);
+    }
+  });
+
+  test("emitted dashboard and login inline scripts encode and decode base64url bytes cleanly", async () => {
+    const { env } = createWorkerEnv();
+    const cookie = await mintAdminCookieHeader(env);
+    const auth = await createVirtualAuthenticator(-7);
+
+    // Register one passkey so GET /auth/login emits its inline passkey script too.
+    const regOpts = (await (
+      await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+          method: "POST",
+          headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+        }),
+        env as never,
+      )
+    ).json()) as { challengeId: string; options: { challenge: string } };
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+            method: "POST",
+            headers: {
+              Cookie: cookie,
+              "X-PageBin-Dashboard": "1",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              challengeId: regOpts.challengeId,
+              name: "Browser Key",
+              response: await buildRegistrationResponse(auth, regOpts.options.challenge),
+            }),
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(201);
+
+    const dashboardRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/", { headers: { Cookie: cookie } }),
+      env as never,
+    );
+
+    expect(dashboardRes.status).toBe(200);
+    const dashboardMarkup = await dashboardRes.text();
+
+    const loginRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/login"),
+      env as never,
+    );
+
+    expect(loginRes.status).toBe(200);
+    const loginMarkup = await loginRes.text();
+
+    const sample = new Uint8Array([0xfb, 0xff, 0xfe, 0x01]);
+
+    for (const markup of [dashboardMarkup, loginMarkup]) {
+      const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(markup);
+
+      expect(scriptMatch?.[1]).toBeDefined();
+      const script = scriptMatch![1]!;
+
+      // Confirm emitted script parses with valid JS syntax.
+      expect(() => new Function(script)).not.toThrow();
+
+      // Extract and execute the emitted bytesToB64u and b64uToBytes helpers directly.
+      const encodeMatch = /function bytesToB64u\(bytes\) \{[\s\S]*?\n\s*\}/.exec(script);
+      const decodeMatch = /function b64uToBytes\(value\) \{[\s\S]*?\n\s*\}/.exec(script);
+
+      expect(encodeMatch?.[0]).toBeDefined();
+      expect(decodeMatch?.[0]).toBeDefined();
+
+      const runner = new Function(
+        "input",
+        `${encodeMatch![0]}\n${decodeMatch![0]}\nconst encoded = bytesToB64u(input); return { encoded, decoded: Array.from(b64uToBytes(encoded)) };`,
+      ) as (input: Uint8Array) => { encoded: string; decoded: number[] };
+
+      const result = runner(sample);
+
+      expect(result.encoded).toBe("-__-AQ");
+      expect(result.decoded).toEqual(Array.from(sample));
     }
   });
 });

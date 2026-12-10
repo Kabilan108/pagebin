@@ -749,7 +749,7 @@ function renderLoginPageResponse(
   function bytesToB64u(bytes) {
     let binary = "";
     for (let i = 0; i < bytes.byteLength; i += 1) binary += String.fromCharCode(bytes[i]);
-    return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+    return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   }
   function setError(message) {
     if (!errEl) return;

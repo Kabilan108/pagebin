@@ -15,11 +15,14 @@ import {
   cleanupExpiredLoginLinks,
   handleCreateLoginLink,
   hasAdminGoogleAllowlist,
+  hasValidSessionSecret,
   isAllowedAdminGoogleIdentity,
+  mintSessionCookie,
   readSessionCookie,
   routeAuth,
   verifyGoogleIdToken,
   type AuthEnv,
+  type SessionPayload,
 } from "./auth";
 import { dashboardHtml } from "./dashboard";
 import {
@@ -65,7 +68,28 @@ import {
   renderFileDownloadContent,
   renderMediaViewerHtml,
 } from "./viewer";
-import { handleMobileExchange, handleTokenManagementRoute, verifyBearerToken } from "./tokens";
+import {
+  PasskeyError,
+  androidOriginsFromAssetLinks,
+  cleanupExpiredChallenges,
+  createAuthenticationOptions,
+  createRegistrationOptions,
+  deletePasskey,
+  listPasskeys,
+  serveAssetLinks,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationCredentialResponse,
+  type RegistrationCredentialResponse,
+} from "./passkeys";
+import {
+  TokenStoreConflictError,
+  TokenValidationError,
+  createToken,
+  handleMobileExchange,
+  handleTokenManagementRoute,
+  verifyBearerToken,
+} from "./tokens";
 
 interface Env extends AuthEnv {
   ASSETS?: Fetcher;
@@ -80,6 +104,8 @@ interface Env extends AuthEnv {
   PAGEBIN_STAGE_ADMIN?: string;
   PAGEBIN_USERCONTENT_ORIGIN?: string;
   PAGEBIN_GOOGLE_MOBILE_CLIENT_IDS?: string;
+  PAGEBIN_WEBAUTHN_RP_ID?: string;
+  PAGEBIN_ANDROID_ASSETLINKS?: string;
 }
 
 interface ArtifactMetadata {
@@ -282,6 +308,7 @@ export default {
   ): Promise<void> {
     await cleanupExpiredArtifacts(env);
     await cleanupExpiredLoginLinks(env);
+    await cleanupExpiredChallenges(env.ARTIFACTS);
   },
 };
 
@@ -291,6 +318,14 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   if (isUsercontentHostname(hostname, env)) {
     return routeUsercontent(request, env, url);
+  }
+
+  if (
+    request.method === "GET" &&
+    url.pathname === "/.well-known/assetlinks.json" &&
+    hostname !== "api.page-bin.com"
+  ) {
+    return serveAssetLinks(env.PAGEBIN_ANDROID_ASSETLINKS);
   }
 
   if (
@@ -333,7 +368,23 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       return handleMobileExchangeRoute(request, env);
     }
 
-    const authResponse = await routeAuth(request, env, url);
+    const passkeyAuthResponse = await routePasskeyAuth(request, env, url, hostname);
+
+    if (passkeyAuthResponse) {
+      return passkeyAuthResponse;
+    }
+
+    const authResponse = await routeAuth(request, env, url, {
+      hasPasskeys: async () => {
+        try {
+          return (await listPasskeys(env.ARTIFACTS)).length > 0;
+        } catch (error) {
+          console.error("Failed to check passkey availability for login page.", error);
+
+          return false;
+        }
+      },
+    });
 
     if (authResponse) {
       return authResponse;
@@ -651,6 +702,13 @@ async function dispatchDashboard(
     }
   }
 
+  if (
+    url.pathname === "/api/dashboard/passkeys" ||
+    url.pathname.startsWith("/api/dashboard/passkeys/")
+  ) {
+    return handleDashboardPasskeysRoute(request, env, url.pathname, authSource);
+  }
+
   if (request.method === "GET" && url.pathname === "/api/dashboard/artifacts") {
     return dashboardArtifacts(request, env, url);
   }
@@ -806,6 +864,545 @@ function configuredGoogleMobileAudiences(env: Env): string[] {
 
   return audiences;
 }
+
+const MAX_PASSKEY_JSON_BYTES = 64 * 1024;
+
+const MAX_PASSKEY_DEVICE_NAME_LENGTH = 80;
+
+const MAX_PASSKEY_DEVICE_EXPIRY_DAYS = 3650;
+
+const DEFAULT_PASSKEY_DEVICE_EXPIRY_DAYS = 180;
+
+const PASSKEY_DEVICE_UNSAFE_NAME_PATTERN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
+class PasskeyRouteRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: 400 | 413,
+  ) {
+    super(message);
+    this.name = "PasskeyRouteRequestError";
+  }
+}
+
+function resolveWebAuthnRpId(url: URL, env: Env): string | null {
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
+  const rawConfigured = env.PAGEBIN_WEBAUTHN_RP_ID?.trim();
+
+  if (!rawConfigured) {
+    return host;
+  }
+
+  const configured = rawConfigured.toLowerCase().replace(/\.+$/, "");
+
+  if (!configured || configured.startsWith(".")) {
+    return isLocalDevHostname(host) ? host : null;
+  }
+
+  if (host === configured || host.endsWith(`.${configured}`)) {
+    return configured;
+  }
+
+  if (isLocalDevHostname(host)) {
+    return host;
+  }
+
+  return null;
+}
+
+async function handlePasskeyRouteErrors(action: () => Promise<Response>): Promise<Response> {
+  try {
+    return await action();
+  } catch (error) {
+    if (
+      error instanceof PasskeyError ||
+      error instanceof PasskeyRouteRequestError ||
+      error instanceof TokenValidationError ||
+      error instanceof TokenStoreConflictError
+    ) {
+      return json({ error: error.message }, error.status);
+    }
+
+    throw error;
+  }
+}
+
+async function handleDashboardPasskeysRoute(
+  request: Request,
+  env: Env,
+  pathname: string,
+  authSource: DashboardAuthSource,
+): Promise<Response> {
+  if (pathname === "/api/dashboard/passkeys") {
+    if (request.method !== "GET") {
+      return json({ error: "Method not allowed." }, 405, { Allow: "GET" });
+    }
+
+    return handlePasskeyRouteErrors(async () => {
+      const passkeys = await listPasskeys(env.ARTIFACTS);
+
+      return json({ passkeys }, 200);
+    });
+  }
+
+  const deleteMatch = /^\/api\/dashboard\/passkeys\/([^/]+)$/.exec(pathname);
+
+  if (deleteMatch?.[1]) {
+    if (request.method !== "DELETE") {
+      return json({ error: "Method not allowed." }, 405, { Allow: "DELETE" });
+    }
+
+    if (!isDashboardMutationAllowed(request, authSource)) {
+      return json({ error: "Missing dashboard mutation header." }, 403);
+    }
+
+    return handlePasskeyRouteErrors(async () => {
+      let id: string;
+
+      try {
+        id = decodeURIComponent(deleteMatch[1]!);
+      } catch {
+        throw new PasskeyRouteRequestError("Passkey id is not valid URL encoding.", 400);
+      }
+
+      if (!id.trim()) {
+        throw new PasskeyRouteRequestError("Passkey id must not be empty.", 400);
+      }
+
+      const deleted = await deletePasskey(env.ARTIFACTS, id);
+
+      if (!deleted) {
+        return json({ error: "Passkey not found." }, 404);
+      }
+
+      return json({ deleted: true }, 200);
+    });
+  }
+
+  return notFound();
+}
+
+async function routePasskeyAuth(
+  request: Request,
+  env: Env,
+  url: URL,
+  hostname: string,
+): Promise<Response | null> {
+  if (
+    url.pathname === "/auth/passkeys/register/options" ||
+    url.pathname === "/auth/passkeys/register/verify"
+  ) {
+    const auth = await authorizeDashboard(request, env, hostname, { allowBearer: true });
+
+    if (!auth.authorized) {
+      return json({ error: "Unauthorized." }, 401);
+    }
+
+    const respond = (response: Response): Response =>
+      withRefreshedSessionCookie(response, auth.refreshedCookie);
+
+    if (request.method !== "POST") {
+      return respond(json({ error: "Method not allowed." }, 405, { Allow: "POST" }));
+    }
+
+    if (!isDashboardMutationAllowed(request, auth.source)) {
+      return respond(json({ error: "Missing dashboard mutation header." }, 403));
+    }
+
+    const rpId = resolveWebAuthnRpId(url, env);
+
+    if (!rpId) {
+      return respond(
+        json({ error: "WebAuthn relying party ID does not match request host." }, 400),
+      );
+    }
+
+    if (url.pathname === "/auth/passkeys/register/options") {
+      return respond(
+        await handlePasskeyRouteErrors(async () => {
+          const userName = auth.session?.email?.trim() || auth.session?.sub?.trim() || "admin";
+          const userId = auth.session?.sub?.trim() || "pagebin-admin";
+
+          const result = await createRegistrationOptions(env.ARTIFACTS, {
+            rpId,
+            rpName: "PageBin",
+            origin: url.origin,
+            userName,
+            userId,
+          });
+
+          return json(result, 200);
+        }),
+      );
+    }
+
+    return respond(
+      await handlePasskeyRouteErrors(async () => {
+        const parsed = parsePasskeyRegisterVerifyBody(await readPasskeyJsonObject(request));
+
+        const passkey = await verifyRegistrationResponse(env.ARTIFACTS, {
+          challengeId: parsed.challengeId,
+          name: parsed.name,
+          response: parsed.response,
+          expectedRpId: rpId,
+          expectedOrigin: url.origin,
+        });
+
+        return json({ passkey }, 201);
+      }),
+    );
+  }
+
+  if (url.pathname === "/auth/passkeys/login/options") {
+    if (request.method !== "POST") {
+      return json({ error: "Method not allowed." }, 405, { Allow: "POST" });
+    }
+
+    const rpId = resolveWebAuthnRpId(url, env);
+
+    if (!rpId) {
+      return json({ error: "WebAuthn relying party ID does not match request host." }, 400);
+    }
+
+    return handlePasskeyRouteErrors(async () => {
+      if ((await listPasskeys(env.ARTIFACTS)).length === 0) {
+        return json({ error: "No passkeys registered." }, 404);
+      }
+
+      const result = await createAuthenticationOptions(env.ARTIFACTS, {
+        rpId,
+        origin: url.origin,
+      });
+
+      return json(result, 200);
+    });
+  }
+
+  if (url.pathname === "/auth/passkeys/login/verify") {
+    if (request.method !== "POST") {
+      return json({ error: "Method not allowed." }, 405, { Allow: "POST" });
+    }
+
+    const rpId = resolveWebAuthnRpId(url, env);
+
+    if (!rpId) {
+      return json({ error: "WebAuthn relying party ID does not match request host." }, 400);
+    }
+
+    return handlePasskeyRouteErrors(async () => {
+      const parsed = parsePasskeyLoginVerifyBody(await readPasskeyJsonObject(request));
+
+      if (parsed.mode === "session" && !hasValidSessionSecret(env)) {
+        return json({ error: "Session authentication is not configured." }, 503);
+      }
+
+      const passkey = await verifyAuthenticationResponse(env.ARTIFACTS, {
+        challengeId: parsed.challengeId,
+        response: parsed.response,
+        expectedRpId: rpId,
+        expectedOrigin: url.origin,
+        ...(parsed.mode === "device"
+          ? {
+              additionalAllowedOrigins: androidOriginsFromAssetLinks(
+                env.PAGEBIN_ANDROID_ASSETLINKS,
+              ),
+            }
+          : {}),
+      });
+
+      if (parsed.mode === "device") {
+        const deviceName =
+          parsed.deviceName || passkey.name.slice(0, MAX_PASSKEY_DEVICE_NAME_LENGTH).trim();
+
+        const created = await createToken(env.ARTIFACTS, {
+          name: deviceName,
+          kind: "device",
+          scopes: ["admin", "publish"],
+          expiresInDays:
+            parsed.expiresInDays === undefined
+              ? DEFAULT_PASSKEY_DEVICE_EXPIRY_DAYS
+              : parsed.expiresInDays,
+        });
+
+        return json({ token: created.token, record: created.record, passkey }, 201);
+      }
+
+      const sessionCookie = await mintSessionCookie(request, env, {
+        sub: `passkey:${passkey.id}`,
+      });
+
+      const headers = secureHeaders({ "Content-Type": "application/json; charset=utf-8" });
+      headers.append("Set-Cookie", sessionCookie);
+
+      return new Response(JSON.stringify({ ok: true, passkey }), { status: 200, headers });
+    });
+  }
+
+  return null;
+}
+
+// Validate untrusted JSON payloads for WebAuthn passkey registration and login routes.
+// oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
+async function readPasskeyJsonObject(request: Request): Promise<Record<string, unknown>> {
+  const body = await readBoundedBytes(request.body, MAX_PASSKEY_JSON_BYTES);
+
+  if ("tooLarge" in body) {
+    throw new PasskeyRouteRequestError("Request body is too large.", 413);
+  }
+
+  let raw: string;
+
+  try {
+    raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body.bytes);
+  } catch {
+    throw new PasskeyRouteRequestError("Request body must be valid UTF-8 JSON.", 400);
+  }
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new PasskeyRouteRequestError("Request body must be valid JSON.", 400);
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new PasskeyRouteRequestError("Request body must be a JSON object.", 400);
+  }
+
+  return parsed;
+}
+
+function hasOnlyPasskeyBodyKeys(
+  body: Record<string, unknown>,
+  allowed: readonly string[],
+): boolean {
+  return Object.keys(body).every((key) => allowed.includes(key));
+}
+
+interface ParsedPasskeyRegisterVerifyBody {
+  challengeId: string;
+  name: string;
+  response: RegistrationCredentialResponse;
+}
+
+interface ParsedPasskeyLoginVerifyBody {
+  challengeId: string;
+  response: AuthenticationCredentialResponse;
+  mode: "session" | "device";
+  deviceName?: string;
+  expiresInDays?: number | null;
+}
+
+function parsePasskeyRegisterVerifyBody(
+  body: Record<string, unknown>,
+): ParsedPasskeyRegisterVerifyBody {
+  if (!hasOnlyPasskeyBodyKeys(body, ["challengeId", "name", "response"])) {
+    throw new PasskeyRouteRequestError(
+      "Request body may only contain challengeId, name, and response.",
+      400,
+    );
+  }
+
+  if (typeof body.challengeId !== "string") {
+    throw new PasskeyRouteRequestError("challengeId must be a string.", 400);
+  }
+
+  if (typeof body.name !== "string") {
+    throw new PasskeyRouteRequestError("name must be a string.", 400);
+  }
+
+  if (!isPlainObject(body.response)) {
+    throw new PasskeyRouteRequestError("response must be an object.", 400);
+  }
+
+  const cred = body.response;
+
+  if (
+    typeof cred.id !== "string" ||
+    typeof cred.rawId !== "string" ||
+    !isPlainObject(cred.response)
+  ) {
+    throw new PasskeyRouteRequestError(
+      "response must include string id, string rawId, and response object.",
+      400,
+    );
+  }
+
+  const inner = cred.response;
+
+  if (typeof inner.clientDataJSON !== "string" || typeof inner.attestationObject !== "string") {
+    throw new PasskeyRouteRequestError(
+      "response.response must include string clientDataJSON and attestationObject.",
+      400,
+    );
+  }
+
+  let transports: string[] | undefined;
+
+  if (Object.hasOwn(inner, "transports") && inner.transports !== undefined) {
+    if (
+      !Array.isArray(inner.transports) ||
+      !inner.transports.every((item): item is string => typeof item === "string")
+    ) {
+      throw new PasskeyRouteRequestError(
+        "response.response.transports must be an array of strings.",
+        400,
+      );
+    }
+
+    transports = inner.transports;
+  }
+
+  return {
+    challengeId: body.challengeId,
+    name: body.name,
+    response: {
+      id: cred.id,
+      rawId: cred.rawId,
+      response: {
+        clientDataJSON: inner.clientDataJSON,
+        attestationObject: inner.attestationObject,
+        ...(transports === undefined ? {} : { transports }),
+      },
+    },
+  };
+}
+
+function parsePasskeyLoginVerifyBody(body: Record<string, unknown>): ParsedPasskeyLoginVerifyBody {
+  if (
+    !hasOnlyPasskeyBodyKeys(body, [
+      "challengeId",
+      "response",
+      "mode",
+      "deviceName",
+      "expiresInDays",
+    ])
+  ) {
+    throw new PasskeyRouteRequestError(
+      "Request body may only contain challengeId, response, mode, deviceName, and expiresInDays.",
+      400,
+    );
+  }
+
+  if (typeof body.challengeId !== "string") {
+    throw new PasskeyRouteRequestError("challengeId must be a string.", 400);
+  }
+
+  let mode: "session" | "device" = "session";
+
+  if (Object.hasOwn(body, "mode") && body.mode !== undefined) {
+    if (body.mode !== "session" && body.mode !== "device") {
+      throw new PasskeyRouteRequestError('mode must be "session" or "device".', 400);
+    }
+
+    mode = body.mode;
+  }
+
+  let deviceName: string | undefined;
+
+  if (Object.hasOwn(body, "deviceName") && body.deviceName !== undefined) {
+    if (typeof body.deviceName !== "string") {
+      throw new PasskeyRouteRequestError("deviceName must be a string.", 400);
+    }
+
+    const trimmed = body.deviceName.trim();
+
+    if (
+      trimmed.length > MAX_PASSKEY_DEVICE_NAME_LENGTH ||
+      PASSKEY_DEVICE_UNSAFE_NAME_PATTERN.test(trimmed)
+    ) {
+      throw new PasskeyRouteRequestError(
+        `deviceName must be at most ${MAX_PASSKEY_DEVICE_NAME_LENGTH} printable characters without control characters.`,
+        400,
+      );
+    }
+
+    if (trimmed.length > 0) {
+      deviceName = trimmed;
+    }
+  }
+
+  let expiresInDays: number | null | undefined;
+
+  if (Object.hasOwn(body, "expiresInDays") && body.expiresInDays !== undefined) {
+    if (
+      body.expiresInDays !== null &&
+      (typeof body.expiresInDays !== "number" ||
+        !Number.isSafeInteger(body.expiresInDays) ||
+        body.expiresInDays < 1 ||
+        body.expiresInDays > MAX_PASSKEY_DEVICE_EXPIRY_DAYS)
+    ) {
+      throw new PasskeyRouteRequestError(
+        `expiresInDays must be null or an integer between 1 and ${MAX_PASSKEY_DEVICE_EXPIRY_DAYS}.`,
+        400,
+      );
+    }
+
+    expiresInDays = body.expiresInDays;
+  }
+
+  if (!isPlainObject(body.response)) {
+    throw new PasskeyRouteRequestError("response must be an object.", 400);
+  }
+
+  const cred = body.response;
+
+  if (
+    typeof cred.id !== "string" ||
+    typeof cred.rawId !== "string" ||
+    !isPlainObject(cred.response)
+  ) {
+    throw new PasskeyRouteRequestError(
+      "response must include string id, string rawId, and response object.",
+      400,
+    );
+  }
+
+  const inner = cred.response;
+
+  if (
+    typeof inner.clientDataJSON !== "string" ||
+    typeof inner.authenticatorData !== "string" ||
+    typeof inner.signature !== "string"
+  ) {
+    throw new PasskeyRouteRequestError(
+      "response.response must include string clientDataJSON, authenticatorData, and signature.",
+      400,
+    );
+  }
+
+  let userHandle: string | null | undefined;
+
+  if (Object.hasOwn(inner, "userHandle") && inner.userHandle !== undefined) {
+    if (inner.userHandle !== null && typeof inner.userHandle !== "string") {
+      throw new PasskeyRouteRequestError(
+        "response.response.userHandle must be a string or null.",
+        400,
+      );
+    }
+
+    userHandle = inner.userHandle;
+  }
+
+  return {
+    challengeId: body.challengeId,
+    mode,
+    ...(deviceName === undefined ? {} : { deviceName }),
+    ...(expiresInDays === undefined ? {} : { expiresInDays }),
+    response: {
+      id: cred.id,
+      rawId: cred.rawId,
+      response: {
+        clientDataJSON: inner.clientDataJSON,
+        authenticatorData: inner.authenticatorData,
+        signature: inner.signature,
+        ...(userHandle === undefined ? {} : { userHandle }),
+      },
+    },
+  };
+}
+// oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
 
 function isAdminHostname(hostname: string, env: Env): boolean {
   return (
@@ -1563,7 +2160,12 @@ async function readListedArtifactMetadata(
 type DashboardAuthSource = "dev" | "cookie" | "access" | "bearer";
 
 type DashboardAuthResult =
-  | { authorized: true; source: DashboardAuthSource; refreshedCookie?: string }
+  | {
+      authorized: true;
+      source: DashboardAuthSource;
+      session?: SessionPayload;
+      refreshedCookie?: string;
+    }
   | { authorized: false; refreshedCookie?: undefined };
 
 async function authorizeDashboard(
@@ -1592,6 +2194,7 @@ async function authorizeDashboard(
     return {
       authorized: true,
       source: "cookie",
+      session: session.session,
       ...(session.refreshedCookie ? { refreshedCookie: session.refreshedCookie } : {}),
     };
   }

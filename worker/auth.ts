@@ -93,6 +93,9 @@ const GOOGLE_KEY_CACHE_MAX_ENTRIES = 64;
 const LOGIN_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+const LOGIN_PAGE_PASSKEY_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 const googleKeyCache = new Map<string, { key: CryptoKey; expiresAt: number }>();
 
 export async function mintSessionCookie(
@@ -302,13 +305,18 @@ export function isAllowedAdminGoogleIdentity(
   return false;
 }
 
+export interface RouteAuthOptions {
+  hasPasskeys?: () => Promise<boolean>;
+}
+
 export async function routeAuth(
   request: Request,
   env: AuthEnv,
   url: URL,
+  options?: RouteAuthOptions,
 ): Promise<Response | null> {
   if (request.method === "GET" && url.pathname === "/auth/login") {
-    return handleAuthLogin(request, env, url);
+    return handleAuthLogin(request, env, url, options);
   }
 
   if (request.method === "GET" && url.pathname === "/auth/google") {
@@ -420,7 +428,12 @@ export async function cleanupExpiredLoginLinks(env: AuthEnv): Promise<void> {
   } while (cursor);
 }
 
-async function handleAuthLogin(request: Request, env: AuthEnv, url: URL): Promise<Response> {
+async function handleAuthLogin(
+  request: Request,
+  env: AuthEnv,
+  url: URL,
+  options?: RouteAuthOptions,
+): Promise<Response> {
   const next = sanitizeNextPath(url.searchParams.get("next"));
   const existing = await readSessionCookie(request, env);
 
@@ -436,7 +449,9 @@ async function handleAuthLogin(request: Request, env: AuthEnv, url: URL): Promis
 
   const errorCode = url.searchParams.get("error");
 
-  return renderLoginPageResponse(errorCode, next, 200);
+  const hasPasskeys = options?.hasPasskeys ? await options.hasPasskeys() : false;
+
+  return renderLoginPageResponse(errorCode, next, 200, hasPasskeys);
 }
 
 async function handleAuthGoogle(request: Request, env: AuthEnv, url: URL): Promise<Response> {
@@ -685,13 +700,127 @@ function loginErrorMessage(code: string | null): string | undefined {
   }
 }
 
-function renderLoginPageResponse(errorCode: string | null, next: string, status: number): Response {
+function renderLoginPageResponse(
+  errorCode: string | null,
+  next: string,
+  status: number,
+  hasPasskeys = false,
+): Response {
   const safeError = loginErrorMessage(errorCode);
 
   const googleHref =
     next !== "/" ? `/auth/google?next=${encodeURIComponent(next)}` : "/auth/google";
 
-  const errorBlock = safeError ? `<p class="error" role="alert">${escapeHtml(safeError)}</p>` : "";
+  const errorBlock = hasPasskeys
+    ? `<p class="error" id="loginError" role="alert"${safeError ? "" : " hidden"}>${safeError ? escapeHtml(safeError) : ""}</p>`
+    : safeError
+      ? `<p class="error" role="alert">${escapeHtml(safeError)}</p>`
+      : "";
+
+  const subtitle = hasPasskeys
+    ? "Sign in with a passkey or your authorized Google account to manage artifacts."
+    : "Sign in with your authorized Google account to manage artifacts.";
+
+  const actionsBlock = hasPasskeys
+    ? `<div class="actions">
+<button type="button" class="btn btn-primary" id="passkeyBtn" data-next="${escapeHtml(next)}">Sign in with Passkey</button>
+<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>
+</div>`
+    : `<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>`;
+
+  const passkeyScript = hasPasskeys
+    ? `
+<script>
+(() => {
+  const btn = document.getElementById("passkeyBtn");
+  const errEl = document.getElementById("loginError");
+  if (!btn) return;
+  if (!window.PublicKeyCredential || !navigator.credentials || typeof navigator.credentials.get !== "function") {
+    btn.hidden = true;
+    return;
+  }
+  function b64uToBytes(value) {
+    const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  function bytesToB64u(bytes) {
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i += 1) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+  }
+  function setError(message) {
+    if (!errEl) return;
+    errEl.textContent = message || "";
+    errEl.hidden = !message;
+  }
+  let busy = false;
+  btn.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    btn.disabled = true;
+    btn.textContent = "Waiting for passkey…";
+    setError("");
+    try {
+      const optRes = await fetch("/auth/passkeys/login/options", { method: "POST" });
+      const optData = await optRes.json().catch(() => null);
+      if (!optRes.ok || !optData || !optData.options || !optData.challengeId) {
+        throw new Error((optData && optData.error) || "Unable to start passkey sign-in.");
+      }
+      const opts = optData.options;
+      const publicKey = {
+        ...opts,
+        challenge: b64uToBytes(opts.challenge),
+        allowCredentials: Array.isArray(opts.allowCredentials)
+          ? opts.allowCredentials.map((cred) => ({ ...cred, id: b64uToBytes(cred.id) }))
+          : [],
+      };
+      const credential = await navigator.credentials.get({ publicKey });
+      if (!credential || !credential.response) {
+        throw new Error("Passkey sign-in was cancelled.");
+      }
+      const assertion = credential.response;
+      const body = {
+        challengeId: optData.challengeId,
+        mode: "session",
+        response: {
+          id: credential.id,
+          rawId: bytesToB64u(new Uint8Array(credential.rawId)),
+          response: {
+            clientDataJSON: bytesToB64u(new Uint8Array(assertion.clientDataJSON)),
+            authenticatorData: bytesToB64u(new Uint8Array(assertion.authenticatorData)),
+            signature: bytesToB64u(new Uint8Array(assertion.signature)),
+            ...(assertion.userHandle ? { userHandle: bytesToB64u(new Uint8Array(assertion.userHandle)) } : {}),
+          },
+        },
+      };
+      const verifyRes = await fetch("/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const verifyData = await verifyRes.json().catch(() => null);
+      if (!verifyRes.ok) {
+        throw new Error((verifyData && verifyData.error) || "Passkey verification failed.");
+      }
+      const nextPath = btn.dataset.next || "/";
+      location.assign(nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/");
+    } catch (error) {
+      if (error && error.name === "NotAllowedError") {
+        setError("Passkey sign-in was cancelled or timed out.");
+      } else {
+        setError((error && error.message) || "Passkey sign-in failed.");
+      }
+      busy = false;
+      btn.disabled = false;
+      btn.textContent = "Sign in with Passkey";
+    }
+  });
+})();
+</script>`
+    : "";
 
   const html = `<!doctype html>
 <html lang="en">
@@ -704,6 +833,7 @@ function renderLoginPageResponse(errorCode: string | null, next: string, status:
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{min-height:100dvh;margin:0;display:grid;place-items:center;padding:24px;background:#000000;color:#fafafa;font:14px/1.5 ui-sans-serif,-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 main{width:min(100%,380px);padding:32px;border:1px solid #1e1e24;border-radius:12px;background:#09090b}
 .brand{display:inline-flex;align-items:center;gap:8px;margin-bottom:20px;font-size:15px;font-weight:600;letter-spacing:-.02em;color:#fafafa}
@@ -711,8 +841,12 @@ main{width:min(100%,380px);padding:32px;border:1px solid #1e1e24;border-radius:1
 h1{margin:0 0 8px;font-size:20px;font-weight:600;line-height:1.2;letter-spacing:-.02em}
 p{margin:0 0 22px;color:#a1a1aa}
 .error{margin:0 0 18px;padding:10px 12px;border:1px solid rgba(248,113,113,.32);border-radius:8px;background:rgba(248,113,113,.1);color:#fca5a5;font-size:13px}
-.btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;height:40px;padding:0 16px;border:1px solid #2c2c36;border-radius:8px;background:#121216;color:#fafafa;font-size:14px;font-weight:500;text-decoration:none;transition:background-color 120ms ease,border-color 120ms ease}
-.btn:hover{background:#17171d;border-color:#60a5fa}
+.actions{display:flex;flex-direction:column;gap:10px}
+.btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;height:40px;padding:0 16px;border:1px solid #2c2c36;border-radius:8px;background:#121216;color:#fafafa;font-family:inherit;font-size:14px;font-weight:500;line-height:1;text-decoration:none;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease}
+.btn:hover:not(:disabled){background:#17171d;border-color:#60a5fa}
+.btn-primary{border-color:rgba(96,165,250,.45);background:rgba(96,165,250,.14)}
+.btn-primary:hover:not(:disabled){background:rgba(96,165,250,.22);border-color:#60a5fa}
+.btn:disabled{opacity:.6;cursor:default}
 .btn:focus-visible{outline:2px solid #60a5fa;outline-offset:2px}
 </style>
 </head>
@@ -720,17 +854,17 @@ p{margin:0 0 22px;color:#a1a1aa}
 <main>
 <div class="brand"><img src="/icons/pagebin.svg" alt="" width="20" height="20"><span>PageBin</span></div>
 <h1>Admin sign in</h1>
-<p>Sign in with your authorized Google account to manage artifacts.</p>
+<p>${subtitle}</p>
 ${errorBlock}
-<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>
-</main>
+${actionsBlock}
+</main>${passkeyScript}
 </body>
 </html>`;
 
   return new Response(html, {
     status,
     headers: authSecureHeaders({
-      "Content-Security-Policy": LOGIN_PAGE_CSP,
+      "Content-Security-Policy": hasPasskeys ? LOGIN_PAGE_PASSKEY_CSP : LOGIN_PAGE_CSP,
       "Content-Type": "text/html; charset=utf-8",
     }),
   });
@@ -885,7 +1019,7 @@ function configuredSessionVersion(env: AuthEnv): string {
   return env.PAGEBIN_SESSION_VERSION?.trim() || "1";
 }
 
-function hasValidSessionSecret(env: AuthEnv): boolean {
+export function hasValidSessionSecret(env: AuthEnv): boolean {
   const secret = env.PAGEBIN_SESSION_SECRET;
 
   if (!secret || secret.trim().length === 0) {

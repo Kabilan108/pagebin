@@ -1917,6 +1917,10 @@ export function dashboardHtml(): string {
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
         <span>API keys</span>
       </button>
+      <button type="button" class="rail-foot-btn" id="passkeysBtn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="10" r="2.2"/><path d="M12 12.2V16"/></svg>
+        <span>Passkeys</span>
+      </button>
       <button type="button" class="sign-out-btn" id="signOutBtn">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
         <span>Sign out</span>
@@ -2056,6 +2060,37 @@ export function dashboardHtml(): string {
           <span id="keysCount"></span>
         </div>
         <div class="keys-list" id="keysList"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="keys-modal" id="passkeysModal" hidden role="dialog" aria-modal="true" aria-labelledby="passkeysModalTitle">
+  <div class="keys-dialog">
+    <div class="keys-head">
+      <h2 class="keys-title" id="passkeysModalTitle">Passkeys</h2>
+      <button type="button" class="keys-close" id="passkeysClose" aria-label="Close passkeys" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="keys-body">
+      <form class="keys-form" id="passkeysForm">
+        <div class="keys-form-row">
+          <label class="keys-field keys-field-grow">
+            <span class="keys-label">Nickname</span>
+            <input type="text" class="keys-input" id="passkeyNameInput" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Pixel 9 or MacBook Touch ID" required>
+          </label>
+          <button type="submit" class="keys-btn primary" id="passkeyAddBtn">Add passkey</button>
+        </div>
+        <div class="keys-error" id="passkeysFormError" hidden role="alert"></div>
+      </form>
+
+      <div class="keys-list-wrap">
+        <div class="keys-section-head">
+          <span>Registered passkeys</span>
+          <span id="passkeysCount"></span>
+        </div>
+        <div class="keys-list" id="passkeysList"></div>
       </div>
     </div>
   </div>
@@ -2352,6 +2387,7 @@ export function dashboardHtml(): string {
   const $lbDownload = document.getElementById("lbDownload");
   const $mobileFab = document.getElementById("mobileFab");
   const $apiKeysBtn = document.getElementById("apiKeysBtn");
+  const $passkeysBtn = document.getElementById("passkeysBtn");
   const $signOutBtn = document.getElementById("signOutBtn");
   const $keysModal = document.getElementById("keysModal");
   const $keysClose = document.getElementById("keysClose");
@@ -2367,9 +2403,20 @@ export function dashboardHtml(): string {
   const $keysFormError = document.getElementById("keysFormError");
   const $keysCount = document.getElementById("keysCount");
   const $keysList = document.getElementById("keysList");
+  const $passkeysModal = document.getElementById("passkeysModal");
+  const $passkeysClose = document.getElementById("passkeysClose");
+  const $passkeysForm = document.getElementById("passkeysForm");
+  const $passkeyNameInput = document.getElementById("passkeyNameInput");
+  const $passkeyAddBtn = document.getElementById("passkeyAddBtn");
+  const $passkeysFormError = document.getElementById("passkeysFormError");
+  const $passkeysCount = document.getElementById("passkeysCount");
+  const $passkeysList = document.getElementById("passkeysList");
   const $toast = document.getElementById("toast");
   const ARTIFACTS_ENDPOINT = "/api/dashboard/artifacts";
   const TOKENS_ENDPOINT = "/api/dashboard/tokens";
+  const PASSKEYS_ENDPOINT = "/api/dashboard/passkeys";
+  const PASSKEY_REGISTER_OPTIONS = "/auth/passkeys/register/options";
+  const PASSKEY_REGISTER_VERIFY = "/auth/passkeys/register/verify";
   const keysState = {
     open: false,
     loading: false,
@@ -2378,6 +2425,16 @@ export function dashboardHtml(): string {
     confirmRevokeId: null,
     createdToken: null,
     tokens: [],
+    loadError: null,
+    trigger: null
+  };
+  const passkeysState = {
+    open: false,
+    loading: false,
+    registering: false,
+    deletingId: null,
+    confirmDeleteId: null,
+    passkeys: [],
     loadError: null,
     trigger: null
   };
@@ -2452,6 +2509,7 @@ export function dashboardHtml(): string {
     closeRowMenu();
     closeLightbox();
     closeKeysModal();
+    closePasskeysModal();
     renderSessionExpired();
   }
 
@@ -4433,6 +4491,7 @@ export function dashboardHtml(): string {
     if (state.sessionExpired) return;
     setDrawer(false);
     closeRowMenu();
+    closePasskeysModal();
     keysState.open = true;
     keysState.trigger = trigger || document.activeElement;
     keysState.confirmRevokeId = null;
@@ -4517,6 +4576,269 @@ export function dashboardHtml(): string {
     } finally {
       keysState.creating = false;
       $keyCreateBtn.disabled = false;
+    }
+  });
+
+  function b64uToBytes(value) {
+    const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+
+  function bytesToB64u(bytes) {
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i += 1) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+  }
+
+  function supportsWebAuthnCreate() {
+    return Boolean(window.PublicKeyCredential && navigator.credentials && typeof navigator.credentials.create === "function");
+  }
+
+  function formatPasskeyDateTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+  }
+
+  function passkeyAlgLabel(alg) {
+    if (alg === -7) return "ES256";
+    if (alg === -257) return "RS256";
+    return "Alg " + alg;
+  }
+
+  function setPasskeysFormError(message) {
+    $passkeysFormError.textContent = message || "";
+    $passkeysFormError.hidden = !message;
+  }
+
+  function renderPasskeysList() {
+    if (passkeysState.loading) {
+      $passkeysCount.textContent = "";
+      $passkeysList.replaceChildren(el("div", { class: "keys-empty", role: "status", text: "Loading passkeys…" }));
+      return;
+    }
+
+    if (passkeysState.loadError) {
+      $passkeysCount.textContent = "";
+      $passkeysList.replaceChildren(el("div", { class: "keys-empty", role: "alert", text: passkeysState.loadError }));
+      return;
+    }
+
+    const ordered = [...passkeysState.passkeys].sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+    $passkeysCount.textContent = ordered.length + (ordered.length === 1 ? " passkey" : " passkeys");
+
+    if (ordered.length === 0) {
+      $passkeysList.replaceChildren(el("div", { class: "keys-empty", text: "No passkeys registered yet." }));
+      return;
+    }
+
+    const rows = ordered.map((record) => {
+      const confirming = passkeysState.confirmDeleteId === record.id;
+      const busy = passkeysState.deletingId === record.id;
+      const metaParts = [
+        "Created " + formatKeyDate(record.createdAt),
+        record.lastUsedAt ? "Last used " + formatPasskeyDateTime(record.lastUsedAt) : "Never used"
+      ];
+
+      const removeBtn = el("button", {
+        type: "button",
+        class: confirming ? "keys-btn danger" : "keys-btn",
+        disabled: busy || Boolean(passkeysState.deletingId),
+        text: busy ? "Removing…" : confirming ? "Confirm remove" : "Remove",
+        onclick: () => {
+          if (passkeysState.confirmDeleteId !== record.id) {
+            passkeysState.confirmDeleteId = record.id;
+            renderPasskeysList();
+            return;
+          }
+          deletePasskeyRecord(record.id);
+        }
+      });
+
+      return el(
+        "div",
+        { class: "keys-row" },
+        el(
+          "div",
+          { class: "keys-row-main" },
+          el(
+            "div",
+            { class: "keys-row-top" },
+            el("span", { class: "keys-row-name", text: record.name }),
+            el("span", { class: "keys-badge scope", text: passkeyAlgLabel(record.alg) })
+          ),
+          el("div", { class: "keys-row-meta", text: metaParts.join(" · ") })
+        ),
+        removeBtn
+      );
+    });
+
+    $passkeysList.replaceChildren(...rows);
+  }
+
+  async function loadPasskeys() {
+    passkeysState.loading = true;
+    passkeysState.loadError = null;
+    renderPasskeysList();
+    try {
+      const data = await requestJson(PASSKEYS_ENDPOINT, "Unable to load passkeys");
+      passkeysState.passkeys = Array.isArray(data.passkeys) ? data.passkeys : [];
+    } catch (error) {
+      if (error.status === 401) return;
+      passkeysState.loadError = error.message || "Unable to load passkeys";
+    } finally {
+      passkeysState.loading = false;
+      if (passkeysState.open) renderPasskeysList();
+    }
+  }
+
+  async function deletePasskeyRecord(id) {
+    if (passkeysState.deletingId) return;
+    passkeysState.deletingId = id;
+    renderPasskeysList();
+    try {
+      await requestJson(
+        PASSKEYS_ENDPOINT + "/" + encodeURIComponent(id),
+        "Unable to remove passkey",
+        {
+          method: "DELETE",
+          headers: { "X-PageBin-Dashboard": "1" }
+        }
+      );
+      passkeysState.passkeys = passkeysState.passkeys.filter((p) => p.id !== id);
+      passkeysState.confirmDeleteId = null;
+      showToast("Passkey removed");
+    } catch (error) {
+      if (error.status === 401) return;
+      showToast(error.message || "Unable to remove passkey");
+    } finally {
+      passkeysState.deletingId = null;
+      if (passkeysState.open) renderPasskeysList();
+    }
+  }
+
+  function openPasskeysModal(trigger) {
+    if (state.sessionExpired) return;
+    setDrawer(false);
+    closeRowMenu();
+    closeKeysModal();
+    passkeysState.open = true;
+    passkeysState.trigger = trigger || document.activeElement;
+    passkeysState.confirmDeleteId = null;
+    const supported = supportsWebAuthnCreate();
+    $passkeyNameInput.disabled = !supported;
+    $passkeyAddBtn.disabled = !supported;
+    setPasskeysFormError(supported ? "" : "Passkeys are not supported in this browser.");
+    $passkeysModal.hidden = false;
+    if (supported) $passkeyNameInput.focus();
+    else $passkeysClose.focus();
+    loadPasskeys();
+  }
+
+  function closePasskeysModal() {
+    if (!passkeysState.open) return;
+    passkeysState.open = false;
+    passkeysState.confirmDeleteId = null;
+    setPasskeysFormError("");
+    $passkeysModal.hidden = true;
+    const trigger = passkeysState.trigger;
+    passkeysState.trigger = null;
+    if (!state.sessionExpired && trigger && typeof trigger.focus === "function") {
+      trigger.focus();
+    }
+  }
+
+  $passkeysBtn.addEventListener("click", () => openPasskeysModal($passkeysBtn));
+  $passkeysClose.addEventListener("click", closePasskeysModal);
+  $passkeysModal.addEventListener("click", (e) => {
+    if (e.target === $passkeysModal) closePasskeysModal();
+  });
+
+  $passkeysForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (passkeysState.registering) return;
+    if (!supportsWebAuthnCreate()) {
+      setPasskeysFormError("Passkeys are not supported in this browser.");
+      return;
+    }
+    setPasskeysFormError("");
+    const name = $passkeyNameInput.value.trim();
+    if (!name) {
+      setPasskeysFormError("Enter a nickname for this passkey.");
+      $passkeyNameInput.focus();
+      return;
+    }
+
+    passkeysState.registering = true;
+    $passkeyAddBtn.disabled = true;
+    $passkeyAddBtn.textContent = "Waiting…";
+    try {
+      const optData = await requestJson(PASSKEY_REGISTER_OPTIONS, "Unable to start passkey registration", {
+        method: "POST",
+        headers: { "X-PageBin-Dashboard": "1" }
+      });
+      if (!optData.options || !optData.challengeId) {
+        throw new Error("Invalid passkey registration options.");
+      }
+      const opts = optData.options;
+      const publicKey = {
+        ...opts,
+        challenge: b64uToBytes(opts.challenge),
+        user: {
+          ...opts.user,
+          id: b64uToBytes(opts.user.id)
+        },
+        excludeCredentials: Array.isArray(opts.excludeCredentials)
+          ? opts.excludeCredentials.map((cred) => ({ ...cred, id: b64uToBytes(cred.id) }))
+          : []
+      };
+      const credential = await navigator.credentials.create({ publicKey });
+      if (!credential || !credential.response) {
+        throw new Error("Passkey registration was cancelled.");
+      }
+      const attestation = credential.response;
+      const transports = typeof attestation.getTransports === "function" ? attestation.getTransports() : undefined;
+      await requestJson(PASSKEY_REGISTER_VERIFY, "Unable to verify passkey registration", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-PageBin-Dashboard": "1"
+        },
+        body: JSON.stringify({
+          challengeId: optData.challengeId,
+          name,
+          response: {
+            id: credential.id,
+            rawId: bytesToB64u(new Uint8Array(credential.rawId)),
+            response: {
+              clientDataJSON: bytesToB64u(new Uint8Array(attestation.clientDataJSON)),
+              attestationObject: bytesToB64u(new Uint8Array(attestation.attestationObject)),
+              ...(Array.isArray(transports) && transports.length > 0 ? { transports } : {})
+            }
+          }
+        })
+      });
+      $passkeyNameInput.value = "";
+      passkeysState.confirmDeleteId = null;
+      showToast("Passkey added");
+      await loadPasskeys();
+    } catch (error) {
+      if (error.status === 401) return;
+      if (error && error.name === "NotAllowedError") {
+        setPasskeysFormError("Passkey registration was cancelled or timed out.");
+      } else if (error && error.name === "InvalidStateError") {
+        setPasskeysFormError("This passkey is already registered.");
+      } else {
+        setPasskeysFormError((error && error.message) || "Unable to add passkey.");
+      }
+    } finally {
+      passkeysState.registering = false;
+      $passkeyAddBtn.disabled = !supportsWebAuthnCreate();
+      $passkeyAddBtn.textContent = "Add passkey";
     }
   });
 
@@ -4614,6 +4936,13 @@ export function dashboardHtml(): string {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (passkeysState.open) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePasskeysModal();
+      }
+      return;
+    }
     if (keysState.open) {
       if (e.key === "Escape") {
         e.preventDefault();

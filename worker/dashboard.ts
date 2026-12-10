@@ -290,48 +290,97 @@ export function dashboardHtml(): string {
     border-top: 1px solid var(--line);
     flex-shrink: 0;
     display: flex;
-    flex-direction: column;
-    gap: 2px;
+    align-items: center;
+    gap: 4px;
   }
 
-  .rail-foot-btn,
-  .sign-out-btn {
-    width: 100%;
-    height: 30px;
+  .rail-account-btn {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
     padding: 0 8px;
     border-radius: 6px;
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 12.5px;
-    color: var(--text-3);
+    gap: 9px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-2);
     text-align: left;
     transition: background-color 110ms ease, color 110ms ease;
   }
 
-  .rail-foot-btn:hover,
-  .sign-out-btn:hover {
+  .rail-account-btn:hover {
     background: var(--elevated);
     color: var(--text);
   }
 
-  .rail-foot-btn:disabled,
-  .sign-out-btn:disabled {
+  .rail-account-avatar {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 1px solid var(--line-strong);
+    background: var(--elevated);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--text-2);
+    transition: border-color 110ms ease, color 110ms ease;
+  }
+
+  .rail-account-btn:hover .rail-account-avatar {
+    border-color: var(--text-3);
+    color: var(--text);
+  }
+
+  .rail-account-avatar svg {
+    width: 13px;
+    height: 13px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.85;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .rail-account-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rail-logout-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-3);
+    flex-shrink: 0;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .rail-logout-btn:hover {
+    background: var(--elevated);
+    color: var(--text);
+  }
+
+  .rail-logout-btn:disabled {
     opacity: 0.5;
     cursor: default;
   }
 
-  .rail-foot-btn svg,
-  .sign-out-btn svg {
-    width: 14px;
-    height: 14px;
+  .rail-logout-btn svg {
+    width: 15px;
+    height: 15px;
     stroke: currentColor;
     fill: none;
     stroke-width: 1.75;
     stroke-linecap: round;
     stroke-linejoin: round;
-    flex-shrink: 0;
-    opacity: 0.75;
   }
 
   /* Main area */
@@ -1437,7 +1486,7 @@ export function dashboardHtml(): string {
     z-index: 38;
   }
 
-  /* API keys modal */
+  /* Account settings modal */
   .keys-modal {
     position: fixed;
     inset: 0;
@@ -1462,8 +1511,7 @@ export function dashboardHtml(): string {
   }
 
   .keys-head {
-    padding: 14px 16px;
-    border-bottom: 1px solid var(--line);
+    padding: 14px 16px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1477,6 +1525,62 @@ export function dashboardHtml(): string {
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--text);
+  }
+
+  .settings-tabs {
+    padding: 0 16px 12px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .settings-tab {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-2);
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+  }
+
+  .settings-tab:hover {
+    background: var(--elevated);
+    color: var(--text);
+  }
+
+  .settings-tab.active {
+    background: var(--hover);
+    border-color: var(--line-strong);
+    color: var(--text);
+  }
+
+  .settings-tab svg {
+    width: 13.5px;
+    height: 13.5px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: 0.8;
+  }
+
+  .settings-tab.active svg {
+    color: var(--accent);
+    opacity: 1;
+  }
+
+  .settings-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
   }
 
   .keys-close {
@@ -1552,12 +1656,12 @@ export function dashboardHtml(): string {
     background: var(--elevated);
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
 
   .keys-form-row {
     display: flex;
-    gap: 10px;
+    gap: 8px;
     align-items: flex-end;
   }
 
@@ -1576,8 +1680,7 @@ export function dashboardHtml(): string {
     color: var(--text-2);
   }
 
-  .keys-input,
-  .keys-select {
+  .keys-input {
     height: 32px;
     padding: 0 9px;
     border-radius: 6px;
@@ -1588,24 +1691,24 @@ export function dashboardHtml(): string {
   }
 
   .keys-input::placeholder { color: var(--text-3); }
-  .keys-input:focus,
-  .keys-select:focus {
+  .keys-input:focus {
     outline: none;
     border-color: var(--accent);
   }
 
-  .keys-form-foot {
+  .keys-options-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
-    gap: 10px;
+    gap: 12px;
     flex-wrap: wrap;
   }
 
   .keys-scopes {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
+    min-height: 28px;
   }
 
   .keys-check {
@@ -1623,9 +1726,41 @@ export function dashboardHtml(): string {
     accent-color: var(--accent);
   }
 
+  .keys-expiry-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg);
+  }
+
+  .keys-expiry-pill {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-3);
+    white-space: nowrap;
+    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+  }
+
+  .keys-expiry-pill:hover {
+    color: var(--text-2);
+  }
+
+  .keys-expiry-pill.active {
+    background: var(--hover);
+    border-color: var(--line-strong);
+    color: var(--text);
+  }
+
   .keys-btn {
-    height: 30px;
-    padding: 0 11px;
+    height: 32px;
+    padding: 0 12px;
     border-radius: 6px;
     border: 1px solid var(--line-strong);
     background: var(--surface);
@@ -1913,17 +2048,14 @@ export function dashboardHtml(): string {
     </div>
 
     <div class="rail-foot">
-      <button type="button" class="rail-foot-btn" id="apiKeysBtn">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
-        <span>API keys</span>
+      <button type="button" class="rail-account-btn" id="accountSettingsBtn" aria-label="Account settings">
+        <span class="rail-account-avatar" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5a7 7 0 0 1 14 0"/></svg>
+        </span>
+        <span class="rail-account-label">Account</span>
       </button>
-      <button type="button" class="rail-foot-btn" id="passkeysBtn">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="10" r="2.2"/><path d="M12 12.2V16"/></svg>
-        <span>Passkeys</span>
-      </button>
-      <button type="button" class="sign-out-btn" id="signOutBtn">
+      <button type="button" class="rail-logout-btn" id="signOutBtn" aria-label="Sign out" title="Sign out">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-        <span>Sign out</span>
       </button>
     </div>
   </aside>
@@ -2010,87 +2142,92 @@ export function dashboardHtml(): string {
   <button type="button" class="danger" id="rowMenuDelete">Delete</button>
 </div>
 
-<div class="keys-modal" id="keysModal" hidden role="dialog" aria-modal="true" aria-labelledby="keysModalTitle">
+<div class="keys-modal" id="accountModal" hidden role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
   <div class="keys-dialog">
     <div class="keys-head">
-      <h2 class="keys-title" id="keysModalTitle">API keys</h2>
-      <button type="button" class="keys-close" id="keysClose" aria-label="Close API keys" title="Close (Esc)">
+      <h2 class="keys-title" id="accountModalTitle">Account</h2>
+      <button type="button" class="keys-close" id="accountModalClose" aria-label="Close account settings" title="Close (Esc)">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
+    <div class="settings-tabs" role="tablist" aria-label="Account sections">
+      <button type="button" class="settings-tab active" id="settingsTabKeys" role="tab" aria-selected="true" aria-controls="keysPanel">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+        <span>API keys</span>
+      </button>
+      <button type="button" class="settings-tab" id="settingsTabPasskeys" role="tab" aria-selected="false" aria-controls="passkeysPanel">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><circle cx="12" cy="10" r="2.2"/><path d="M12 12.2V16"/></svg>
+        <span>Passkeys</span>
+      </button>
+    </div>
     <div class="keys-body">
-      <div class="keys-secret" id="keysSecret" hidden role="status">
-        <div class="keys-secret-note">Copy this key now. It will not be shown again.</div>
-        <div class="keys-secret-row">
-          <code class="keys-secret-val" id="keysSecretValue"></code>
-          <button type="button" class="keys-btn primary" id="keysSecretCopy">Copy</button>
-        </div>
-      </div>
-
-      <form class="keys-form" id="keysForm">
-        <div class="keys-form-row">
-          <label class="keys-field keys-field-grow">
-            <span class="keys-label">Name</span>
-            <input type="text" class="keys-input" id="keyNameInput" maxlength="80" autocomplete="off" spellcheck="false" placeholder="workstation-cli" required>
-          </label>
-          <label class="keys-field">
-            <span class="keys-label">Expires</span>
-            <select class="keys-select" id="keyExpirySelect">
-              <option value="">Never</option>
-              <option value="30">30 days</option>
-              <option value="90">90 days</option>
-              <option value="180">180 days</option>
-              <option value="365">1 year</option>
-            </select>
-          </label>
-        </div>
-        <div class="keys-form-foot">
-          <div class="keys-scopes" role="group" aria-label="Scopes">
-            <label class="keys-check"><input type="checkbox" id="keyScopePublish" checked><span>publish</span></label>
-            <label class="keys-check"><input type="checkbox" id="keyScopeAdmin"><span>admin</span></label>
+      <div class="settings-panel" id="keysPanel" role="tabpanel" aria-labelledby="settingsTabKeys">
+        <div class="keys-secret" id="keysSecret" hidden role="status">
+          <div class="keys-secret-note">Copy this key now. It will not be shown again.</div>
+          <div class="keys-secret-row">
+            <code class="keys-secret-val" id="keysSecretValue"></code>
+            <button type="button" class="keys-btn primary" id="keysSecretCopy">Copy</button>
           </div>
-          <button type="submit" class="keys-btn primary" id="keyCreateBtn">Create key</button>
         </div>
-        <div class="keys-error" id="keysFormError" hidden role="alert"></div>
-      </form>
 
-      <div class="keys-list-wrap">
-        <div class="keys-section-head">
-          <span>Keys</span>
-          <span id="keysCount"></span>
+        <form class="keys-form" id="keysForm">
+          <div class="keys-form-row">
+            <label class="keys-field keys-field-grow">
+              <span class="keys-label">Name</span>
+              <input type="text" class="keys-input" id="keyNameInput" maxlength="80" autocomplete="off" spellcheck="false" placeholder="workstation-cli" required>
+            </label>
+            <button type="submit" class="keys-btn primary" id="keyCreateBtn">Create key</button>
+          </div>
+          <div class="keys-options-row">
+            <div class="keys-field">
+              <span class="keys-label">Scopes</span>
+              <div class="keys-scopes" role="group" aria-label="Scopes">
+                <label class="keys-check"><input type="checkbox" id="keyScopePublish" checked><span>publish</span></label>
+                <label class="keys-check"><input type="checkbox" id="keyScopeAdmin"><span>admin</span></label>
+              </div>
+            </div>
+            <div class="keys-field">
+              <span class="keys-label">Expires</span>
+              <div class="keys-expiry-group" id="keyExpiryGroup" role="radiogroup" aria-label="Expires">
+                <button type="button" class="keys-expiry-pill active" role="radio" aria-checked="true" data-expiry="">Never</button>
+                <button type="button" class="keys-expiry-pill" role="radio" aria-checked="false" data-expiry="30">30d</button>
+                <button type="button" class="keys-expiry-pill" role="radio" aria-checked="false" data-expiry="90">90d</button>
+                <button type="button" class="keys-expiry-pill" role="radio" aria-checked="false" data-expiry="180">180d</button>
+                <button type="button" class="keys-expiry-pill" role="radio" aria-checked="false" data-expiry="365">1y</button>
+              </div>
+            </div>
+          </div>
+          <div class="keys-error" id="keysFormError" hidden role="alert"></div>
+        </form>
+
+        <div class="keys-list-wrap">
+          <div class="keys-section-head">
+            <span>Keys</span>
+            <span id="keysCount"></span>
+          </div>
+          <div class="keys-list" id="keysList"></div>
         </div>
-        <div class="keys-list" id="keysList"></div>
       </div>
-    </div>
-  </div>
-</div>
 
-<div class="keys-modal" id="passkeysModal" hidden role="dialog" aria-modal="true" aria-labelledby="passkeysModalTitle">
-  <div class="keys-dialog">
-    <div class="keys-head">
-      <h2 class="keys-title" id="passkeysModalTitle">Passkeys</h2>
-      <button type="button" class="keys-close" id="passkeysClose" aria-label="Close passkeys" title="Close (Esc)">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
-      </button>
-    </div>
-    <div class="keys-body">
-      <form class="keys-form" id="passkeysForm">
-        <div class="keys-form-row">
-          <label class="keys-field keys-field-grow">
-            <span class="keys-label">Nickname</span>
-            <input type="text" class="keys-input" id="passkeyNameInput" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Pixel 9 or MacBook Touch ID" required>
-          </label>
-          <button type="submit" class="keys-btn primary" id="passkeyAddBtn">Add passkey</button>
-        </div>
-        <div class="keys-error" id="passkeysFormError" hidden role="alert"></div>
-      </form>
+      <div class="settings-panel" id="passkeysPanel" role="tabpanel" aria-labelledby="settingsTabPasskeys" hidden>
+        <form class="keys-form" id="passkeysForm">
+          <div class="keys-form-row">
+            <label class="keys-field keys-field-grow">
+              <span class="keys-label">Nickname</span>
+              <input type="text" class="keys-input" id="passkeyNameInput" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Pixel 9 or MacBook Touch ID" required>
+            </label>
+            <button type="submit" class="keys-btn primary" id="passkeyAddBtn">Add passkey</button>
+          </div>
+          <div class="keys-error" id="passkeysFormError" hidden role="alert"></div>
+        </form>
 
-      <div class="keys-list-wrap">
-        <div class="keys-section-head">
-          <span>Registered passkeys</span>
-          <span id="passkeysCount"></span>
+        <div class="keys-list-wrap">
+          <div class="keys-section-head">
+            <span>Registered passkeys</span>
+            <span id="passkeysCount"></span>
+          </div>
+          <div class="keys-list" id="passkeysList"></div>
         </div>
-        <div class="keys-list" id="passkeysList"></div>
       </div>
     </div>
   </div>
@@ -2386,25 +2523,27 @@ export function dashboardHtml(): string {
   const $lbNext = document.getElementById("lbNext");
   const $lbDownload = document.getElementById("lbDownload");
   const $mobileFab = document.getElementById("mobileFab");
-  const $apiKeysBtn = document.getElementById("apiKeysBtn");
-  const $passkeysBtn = document.getElementById("passkeysBtn");
+  const $accountSettingsBtn = document.getElementById("accountSettingsBtn");
   const $signOutBtn = document.getElementById("signOutBtn");
-  const $keysModal = document.getElementById("keysModal");
-  const $keysClose = document.getElementById("keysClose");
+  const $accountModal = document.getElementById("accountModal");
+  const $accountModalClose = document.getElementById("accountModalClose");
+  const $settingsTabKeys = document.getElementById("settingsTabKeys");
+  const $settingsTabPasskeys = document.getElementById("settingsTabPasskeys");
+  const $keysPanel = document.getElementById("keysPanel");
+  const $passkeysPanel = document.getElementById("passkeysPanel");
   const $keysSecret = document.getElementById("keysSecret");
   const $keysSecretValue = document.getElementById("keysSecretValue");
   const $keysSecretCopy = document.getElementById("keysSecretCopy");
   const $keysForm = document.getElementById("keysForm");
   const $keyNameInput = document.getElementById("keyNameInput");
-  const $keyExpirySelect = document.getElementById("keyExpirySelect");
+  const $keyExpiryGroup = document.getElementById("keyExpiryGroup");
+  const $keyExpiryPills = [...$keyExpiryGroup.querySelectorAll(".keys-expiry-pill")];
   const $keyScopePublish = document.getElementById("keyScopePublish");
   const $keyScopeAdmin = document.getElementById("keyScopeAdmin");
   const $keyCreateBtn = document.getElementById("keyCreateBtn");
   const $keysFormError = document.getElementById("keysFormError");
   const $keysCount = document.getElementById("keysCount");
   const $keysList = document.getElementById("keysList");
-  const $passkeysModal = document.getElementById("passkeysModal");
-  const $passkeysClose = document.getElementById("passkeysClose");
   const $passkeysForm = document.getElementById("passkeysForm");
   const $passkeyNameInput = document.getElementById("passkeyNameInput");
   const $passkeyAddBtn = document.getElementById("passkeyAddBtn");
@@ -2417,26 +2556,30 @@ export function dashboardHtml(): string {
   const PASSKEYS_ENDPOINT = "/api/dashboard/passkeys";
   const PASSKEY_REGISTER_OPTIONS = "/auth/passkeys/register/options";
   const PASSKEY_REGISTER_VERIFY = "/auth/passkeys/register/verify";
-  const keysState = {
+  const accountState = {
     open: false,
+    tab: "keys",
+    trigger: null
+  };
+  const keysState = {
+    loaded: false,
     loading: false,
     creating: false,
     revokingId: null,
     confirmRevokeId: null,
     createdToken: null,
+    expiryValue: "",
     tokens: [],
-    loadError: null,
-    trigger: null
+    loadError: null
   };
   const passkeysState = {
-    open: false,
+    loaded: false,
     loading: false,
     registering: false,
     deletingId: null,
     confirmDeleteId: null,
     passkeys: [],
-    loadError: null,
-    trigger: null
+    loadError: null
   };
   let mutationPending = false;
   let lightboxTrigger = null;
@@ -2508,8 +2651,7 @@ export function dashboardHtml(): string {
     thumbUploadQueue.length = 0;
     closeRowMenu();
     closeLightbox();
-    closeKeysModal();
-    closePasskeysModal();
+    closeAccountModal();
     renderSessionExpired();
   }
 
@@ -4451,12 +4593,13 @@ export function dashboardHtml(): string {
     try {
       const data = await requestJson(TOKENS_ENDPOINT, "Unable to load API keys");
       keysState.tokens = Array.isArray(data.tokens) ? data.tokens : [];
+      keysState.loaded = true;
     } catch (error) {
       if (error.status === 401) return;
       keysState.loadError = error.message || "Unable to load API keys";
     } finally {
       keysState.loading = false;
-      if (keysState.open) renderKeysList();
+      if (accountState.open) renderKeysList();
     }
   }
 
@@ -4483,44 +4626,95 @@ export function dashboardHtml(): string {
       showToast(error.message || "Unable to revoke API key");
     } finally {
       keysState.revokingId = null;
-      if (keysState.open) renderKeysList();
+      if (accountState.open) renderKeysList();
     }
   }
 
-  function openKeysModal(trigger) {
+  function setKeyExpiry(value) {
+    keysState.expiryValue = value;
+    for (const pill of $keyExpiryPills) {
+      const active = (pill.dataset.expiry || "") === value;
+      pill.classList.toggle("active", active);
+      pill.setAttribute("aria-checked", String(active));
+    }
+  }
+
+  for (const pill of $keyExpiryPills) {
+    pill.addEventListener("click", () => setKeyExpiry(pill.dataset.expiry || ""));
+  }
+
+  function setAccountTab(tab, focusInput = false) {
+    accountState.tab = tab === "passkeys" ? "passkeys" : "keys";
+    const isKeys = accountState.tab === "keys";
+    $settingsTabKeys.classList.toggle("active", isKeys);
+    $settingsTabKeys.setAttribute("aria-selected", String(isKeys));
+    $settingsTabPasskeys.classList.toggle("active", !isKeys);
+    $settingsTabPasskeys.setAttribute("aria-selected", String(!isKeys));
+    $keysPanel.hidden = !isKeys;
+    $passkeysPanel.hidden = isKeys;
+    if (isKeys) {
+      if (!keysState.loaded && !keysState.loading) loadApiKeys();
+      if (focusInput) $keyNameInput.focus();
+    } else {
+      const supported = supportsWebAuthnCreate();
+      $passkeyNameInput.disabled = !supported;
+      $passkeyAddBtn.disabled = !supported;
+      if (!supported) setPasskeysFormError("Passkeys are not supported in this browser.");
+      if (!passkeysState.loaded && !passkeysState.loading) loadPasskeys();
+      if (focusInput && supported) $passkeyNameInput.focus();
+    }
+  }
+
+  function openAccountModal(trigger, tab = "keys") {
     if (state.sessionExpired) return;
     setDrawer(false);
     closeRowMenu();
-    closePasskeysModal();
-    keysState.open = true;
-    keysState.trigger = trigger || document.activeElement;
+    accountState.open = true;
+    accountState.trigger = trigger || document.activeElement;
+    keysState.loaded = false;
+    passkeysState.loaded = false;
     keysState.confirmRevokeId = null;
+    passkeysState.confirmDeleteId = null;
     setKeysFormError("");
+    setPasskeysFormError("");
     showCreatedSecret(null);
-    $keysModal.hidden = false;
-    $keyNameInput.focus();
-    loadApiKeys();
+    $accountModal.hidden = false;
+    setAccountTab(tab, true);
   }
 
-  function closeKeysModal() {
-    if (!keysState.open && !keysState.createdToken) return;
-    keysState.open = false;
+  function closeAccountModal() {
+    if (!accountState.open && !keysState.createdToken) return;
+    accountState.open = false;
     keysState.confirmRevokeId = null;
+    passkeysState.confirmDeleteId = null;
     showCreatedSecret(null);
     setKeysFormError("");
-    $keysModal.hidden = true;
-    const trigger = keysState.trigger;
-    keysState.trigger = null;
+    setPasskeysFormError("");
+    $accountModal.hidden = true;
+    const trigger = accountState.trigger;
+    accountState.trigger = null;
     if (!state.sessionExpired && trigger && typeof trigger.focus === "function") {
       trigger.focus();
     }
   }
 
-  $apiKeysBtn.addEventListener("click", () => openKeysModal($apiKeysBtn));
-  $keysClose.addEventListener("click", closeKeysModal);
-  $keysModal.addEventListener("click", (e) => {
-    if (e.target === $keysModal) closeKeysModal();
+  $accountSettingsBtn.addEventListener("click", () => openAccountModal($accountSettingsBtn, accountState.tab));
+  $accountModalClose.addEventListener("click", closeAccountModal);
+  $accountModal.addEventListener("click", (e) => {
+    if (e.target === $accountModal) closeAccountModal();
   });
+  $settingsTabKeys.addEventListener("click", () => setAccountTab("keys"));
+  $settingsTabPasskeys.addEventListener("click", () => setAccountTab("passkeys"));
+  for (const tabBtn of [$settingsTabKeys, $settingsTabPasskeys]) {
+    tabBtn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const next = tabBtn === $settingsTabKeys ? $settingsTabPasskeys : $settingsTabKeys;
+        setAccountTab(next === $settingsTabKeys ? "keys" : "passkeys");
+        next.focus();
+      }
+    });
+  }
 
   $keysSecretCopy.addEventListener("click", async () => {
     if (!keysState.createdToken) return;
@@ -4544,7 +4738,7 @@ export function dashboardHtml(): string {
       setKeysFormError("Select at least one scope.");
       return;
     }
-    const rawExpiry = $keyExpirySelect.value;
+    const rawExpiry = keysState.expiryValue;
     const expiresInDays = rawExpiry ? Number(rawExpiry) : null;
 
     keysState.creating = true;
@@ -4567,7 +4761,7 @@ export function dashboardHtml(): string {
       $keyNameInput.value = "";
       $keyScopePublish.checked = true;
       $keyScopeAdmin.checked = false;
-      $keyExpirySelect.value = "";
+      setKeyExpiry("");
       renderKeysList();
       $keysSecretCopy.focus();
     } catch (error) {
@@ -4590,7 +4784,7 @@ export function dashboardHtml(): string {
   function bytesToB64u(bytes) {
     let binary = "";
     for (let i = 0; i < bytes.byteLength; i += 1) binary += String.fromCharCode(bytes[i]);
-    return btoa(binary).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/g, "");
+    return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   }
 
   function supportsWebAuthnCreate() {
@@ -4687,12 +4881,13 @@ export function dashboardHtml(): string {
     try {
       const data = await requestJson(PASSKEYS_ENDPOINT, "Unable to load passkeys");
       passkeysState.passkeys = Array.isArray(data.passkeys) ? data.passkeys : [];
+      passkeysState.loaded = true;
     } catch (error) {
       if (error.status === 401) return;
       passkeysState.loadError = error.message || "Unable to load passkeys";
     } finally {
       passkeysState.loading = false;
-      if (passkeysState.open) renderPasskeysList();
+      if (accountState.open) renderPasskeysList();
     }
   }
 
@@ -4717,46 +4912,9 @@ export function dashboardHtml(): string {
       showToast(error.message || "Unable to remove passkey");
     } finally {
       passkeysState.deletingId = null;
-      if (passkeysState.open) renderPasskeysList();
+      if (accountState.open) renderPasskeysList();
     }
   }
-
-  function openPasskeysModal(trigger) {
-    if (state.sessionExpired) return;
-    setDrawer(false);
-    closeRowMenu();
-    closeKeysModal();
-    passkeysState.open = true;
-    passkeysState.trigger = trigger || document.activeElement;
-    passkeysState.confirmDeleteId = null;
-    const supported = supportsWebAuthnCreate();
-    $passkeyNameInput.disabled = !supported;
-    $passkeyAddBtn.disabled = !supported;
-    setPasskeysFormError(supported ? "" : "Passkeys are not supported in this browser.");
-    $passkeysModal.hidden = false;
-    if (supported) $passkeyNameInput.focus();
-    else $passkeysClose.focus();
-    loadPasskeys();
-  }
-
-  function closePasskeysModal() {
-    if (!passkeysState.open) return;
-    passkeysState.open = false;
-    passkeysState.confirmDeleteId = null;
-    setPasskeysFormError("");
-    $passkeysModal.hidden = true;
-    const trigger = passkeysState.trigger;
-    passkeysState.trigger = null;
-    if (!state.sessionExpired && trigger && typeof trigger.focus === "function") {
-      trigger.focus();
-    }
-  }
-
-  $passkeysBtn.addEventListener("click", () => openPasskeysModal($passkeysBtn));
-  $passkeysClose.addEventListener("click", closePasskeysModal);
-  $passkeysModal.addEventListener("click", (e) => {
-    if (e.target === $passkeysModal) closePasskeysModal();
-  });
 
   $passkeysForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -4936,17 +5094,10 @@ export function dashboardHtml(): string {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (passkeysState.open) {
+    if (accountState.open) {
       if (e.key === "Escape") {
         e.preventDefault();
-        closePasskeysModal();
-      }
-      return;
-    }
-    if (keysState.open) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        closeKeysModal();
+        closeAccountModal();
       }
       return;
     }

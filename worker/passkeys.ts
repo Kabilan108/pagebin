@@ -28,6 +28,10 @@ const TRANSPORT_PATTERN = /^[a-z0-9-]{1,32}$/;
 
 const UNSAFE_NAME_PATTERN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
+const ANDROID_SHA256_FINGERPRINT_PATTERN = /^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){31}$/;
+
+const ANDROID_LOGIN_CREDS_RELATION = "delegate_permission/common.get_login_creds";
+
 const TEXT_ENCODER = new TextEncoder();
 
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
@@ -195,6 +199,7 @@ export interface VerifyAuthenticationInput {
   response: AuthenticationCredentialResponse;
   expectedRpId: string;
   expectedOrigin: string;
+  additionalAllowedOrigins?: readonly string[];
   now?: Date;
 }
 
@@ -1159,7 +1164,7 @@ function validateClientData(
   clientDataBytes: Uint8Array,
   expectedType: "webauthn.create" | "webauthn.get",
   expectedChallenge: string,
-  expectedOrigin: string,
+  allowedOrigins: readonly string[],
 ): ParsedClientData {
   let decodedText: string;
 
@@ -1182,7 +1187,7 @@ function validateClientData(
     throw new PasskeyError("WebAuthn challenge mismatch.", 401, "challenge_invalid");
   }
 
-  if (clientData.origin !== expectedOrigin) {
+  if (!allowedOrigins.includes(clientData.origin)) {
     throw new PasskeyError("WebAuthn origin mismatch.", 401, "origin_mismatch");
   }
 
@@ -1284,7 +1289,9 @@ export async function verifyRegistrationResponse(
     "response.clientDataJSON",
   );
 
-  validateClientData(clientDataBytes, "webauthn.create", storedChallenge.challenge, expectedOrigin);
+  validateClientData(clientDataBytes, "webauthn.create", storedChallenge.challenge, [
+    expectedOrigin,
+  ]);
 
   const attestationBytes = base64UrlDecode(
     input.response.response.attestationObject,
@@ -1440,7 +1447,19 @@ export async function verifyAuthenticationResponse(
     "response.clientDataJSON",
   );
 
-  validateClientData(clientDataBytes, "webauthn.get", storedChallenge.challenge, expectedOrigin);
+  const allowedOrigins: string[] = [expectedOrigin];
+
+  if (input.additionalAllowedOrigins) {
+    for (const candidate of input.additionalAllowedOrigins) {
+      const trimmed = candidate.trim();
+
+      if (trimmed.length > 0 && !allowedOrigins.includes(trimmed)) {
+        allowedOrigins.push(trimmed);
+      }
+    }
+  }
+
+  validateClientData(clientDataBytes, "webauthn.get", storedChallenge.challenge, allowedOrigins);
 
   const { store } = await readPasskeyStore(bucket);
   const storedPasskey = store.passkeys.find((entry) => entry.credentialId === credentialId);
@@ -1587,6 +1606,40 @@ export async function cleanupExpiredChallenges(
 
     cursor = listed.cursor;
   }
+}
+
+export function androidOriginsFromAssetLinks(rawConfig: string | undefined): string[] {
+  if (rawConfig === undefined || rawConfig.trim().length === 0) {
+    return [];
+  }
+
+  const parsed = parseAssetLinksArray(rawConfig);
+
+  if (!parsed) {
+    return [];
+  }
+
+  const fingerprints = extractAndroidLoginFingerprints(parsed);
+  const seen = new Set<string>();
+  const origins: string[] = [];
+
+  for (const fingerprint of fingerprints) {
+    const parts = fingerprint.split(":");
+    const bytes = new Uint8Array(32);
+
+    for (let index = 0; index < 32; index += 1) {
+      bytes[index] = Number.parseInt(parts[index] ?? "00", 16);
+    }
+
+    const origin = `android:apk-key-hash:${base64UrlEncode(bytes)}`;
+
+    if (!seen.has(origin)) {
+      seen.add(origin);
+      origins.push(origin);
+    }
+  }
+
+  return origins;
 }
 
 export function serveAssetLinks(rawConfig: string | undefined): Response {
@@ -1820,4 +1873,38 @@ function parseAssetLinksArray(rawConfig: string): Record<string, unknown>[] | nu
   }
 
   return statements;
+}
+
+function extractAndroidLoginFingerprints(statements: Record<string, unknown>[]): string[] {
+  const fingerprints: string[] = [];
+
+  for (const statement of statements) {
+    if (
+      !Array.isArray(statement.relation) ||
+      !statement.relation.includes(ANDROID_LOGIN_CREDS_RELATION)
+    ) {
+      continue;
+    }
+
+    if (!isPlainObject(statement.target)) {
+      continue;
+    }
+
+    if (
+      statement.target.namespace !== "android_app" ||
+      typeof statement.target.package_name !== "string" ||
+      statement.target.package_name.trim().length === 0 ||
+      !Array.isArray(statement.target.sha256_cert_fingerprints)
+    ) {
+      continue;
+    }
+
+    for (const candidate of statement.target.sha256_cert_fingerprints) {
+      if (typeof candidate === "string" && ANDROID_SHA256_FINGERPRINT_PATTERN.test(candidate)) {
+        fingerprints.push(candidate);
+      }
+    }
+  }
+
+  return fingerprints;
 }

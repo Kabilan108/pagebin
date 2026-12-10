@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
+import { mintSessionCookie, type AuthEnv } from "../worker/auth";
+import worker from "../worker/index";
 import {
   PASSKEYS_CHALLENGE_PREFIX,
   PASSKEYS_STORE_KEY,
   PasskeyError,
+  androidOriginsFromAssetLinks,
   cleanupExpiredChallenges,
   createAuthenticationOptions,
   createRegistrationOptions,
@@ -17,12 +20,15 @@ import {
   verifyRegistrationResponse,
   type CborMapKey,
   type CborValue,
+  type PublicPasskey,
   type StoredChallenge,
 } from "../worker/passkeys";
+import { TOKENS_STORE_KEY, createToken, type PublicTokenRecord } from "../worker/tokens";
 
 interface StoredObject {
   bytes: Uint8Array;
   httpMetadata?: { contentType?: string };
+  customMetadata?: Record<string, string>;
   etag: string;
   uploaded: Date;
 }
@@ -79,10 +85,39 @@ class MemoryR2Bucket {
     return `etag-${this.etagSequence}`;
   }
 
+  async head(key: string): Promise<{
+    key: string;
+    etag: string;
+    httpEtag: string;
+    size: number;
+    uploaded: Date;
+    httpMetadata?: { contentType?: string };
+    customMetadata?: Record<string, string>;
+  } | null> {
+    const entry = this.objects.get(key);
+
+    if (!entry) return null;
+
+    return {
+      key,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
+      size: entry.bytes.byteLength,
+      uploaded: entry.uploaded,
+      ...(entry.httpMetadata ? { httpMetadata: entry.httpMetadata } : {}),
+      ...(entry.customMetadata ? { customMetadata: entry.customMetadata } : {}),
+    };
+  }
+
   async get(key: string): Promise<{
     key: string;
     etag: string;
+    httpEtag: string;
     size: number;
+    uploaded: Date;
+    httpMetadata?: { contentType?: string };
+    customMetadata?: Record<string, string>;
+    body: ReadableStream<Uint8Array>;
     text: () => Promise<string>;
     arrayBuffer: () => Promise<ArrayBuffer>;
   } | null> {
@@ -95,7 +130,12 @@ class MemoryR2Bucket {
     return {
       key,
       etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
       size: bytes.byteLength,
+      uploaded: entry.uploaded,
+      ...(entry.httpMetadata ? { httpMetadata: entry.httpMetadata } : {}),
+      ...(entry.customMetadata ? { customMetadata: entry.customMetadata } : {}),
+      body: new Response(bytes).body!,
       text: async () => new TextDecoder().decode(bytes),
       arrayBuffer: async () =>
         bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
@@ -104,9 +144,10 @@ class MemoryR2Bucket {
 
   async put(
     key: string,
-    value: string | ArrayBuffer | ArrayBufferView,
+    value: string | ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>,
     options: {
       httpMetadata?: { contentType?: string };
+      customMetadata?: Record<string, string>;
       onlyIf?: { etagMatches?: string; etagDoesNotMatch?: string };
     } = {},
   ): Promise<{ etag: string } | null> {
@@ -150,6 +191,8 @@ class MemoryR2Bucket {
 
     if (typeof value === "string") {
       bytes = new TextEncoder().encode(value);
+    } else if (value instanceof ReadableStream) {
+      bytes = new Uint8Array(await new Response(value).arrayBuffer());
     } else if (ArrayBuffer.isView(value)) {
       bytes = new Uint8Array(
         value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
@@ -163,6 +206,7 @@ class MemoryR2Bucket {
     this.objects.set(key, {
       bytes,
       ...(options.httpMetadata ? { httpMetadata: options.httpMetadata } : {}),
+      ...(options.customMetadata ? { customMetadata: options.customMetadata } : {}),
       etag,
       uploaded: new Date(),
     });
@@ -1675,5 +1719,1129 @@ describe("WebAuthn passkeys core", () => {
 
     expect(secondCreated.name).toBe("Second Key");
     expect(await listPasskeys(bucket)).toHaveLength(2);
+  });
+});
+
+interface WorkerPasskeyEnv extends Omit<AuthEnv, "ARTIFACTS"> {
+  ARTIFACTS: MemoryR2Bucket;
+  PAGEBIN_MAX_BYTES?: string;
+  PAGEBIN_PUBLIC_ORIGIN?: string;
+  PAGEBIN_USERCONTENT_ORIGIN?: string;
+  PAGEBIN_STAGE_ADMIN?: string;
+  PAGEBIN_DEV_ADMIN_HOSTNAMES?: string;
+  PAGEBIN_WEBAUTHN_RP_ID?: string;
+  PAGEBIN_ANDROID_ASSETLINKS?: string;
+}
+
+const WORKER_SESSION_SECRET = "0123456789abcdef0123456789abcdef";
+
+interface WorkerPasskeyFixture {
+  bucket: MemoryR2Bucket;
+  env: WorkerPasskeyEnv;
+}
+
+function createWorkerEnv(overrides: Partial<WorkerPasskeyEnv> = {}): WorkerPasskeyFixture {
+  const bucket = new MemoryR2Bucket();
+
+  const env: WorkerPasskeyEnv = {
+    ARTIFACTS: bucket,
+    PAGEBIN_MAX_BYTES: "10485760",
+    PAGEBIN_PUBLIC_ORIGIN: "https://page-bin.com",
+    PAGEBIN_USERCONTENT_ORIGIN: "https://{label}.pagebin-usercontent.com",
+    PAGEBIN_SESSION_SECRET: WORKER_SESSION_SECRET,
+    PAGEBIN_SESSION_COOKIE_DOMAIN: ".page-bin.com",
+    PAGEBIN_ADMIN_GOOGLE_EMAILS: "owner@example.com",
+    ...overrides,
+  };
+
+  return { bucket, env };
+}
+
+async function mintAdminCookieHeader(
+  env: WorkerPasskeyEnv,
+  identity: { sub: string; email?: string } = {
+    sub: "owner-google-sub",
+    email: "owner@example.com",
+  },
+): Promise<string> {
+  const setCookie = await mintSessionCookie(
+    new Request("https://admin.page-bin.com/"),
+    env as never,
+    identity,
+  );
+
+  return setCookie.split(";")[0] ?? "";
+}
+
+function getSetCookies(headers: Headers): string[] {
+  if (typeof headers.getSetCookie === "function") {
+    return headers.getSetCookie();
+  }
+
+  const raw = headers.get("Set-Cookie");
+
+  return raw ? [raw] : [];
+}
+
+function htmlUploadForm(html: string, filename: string): FormData {
+  const form = new FormData();
+  form.set("file", new File([html], filename, { type: "text/html" }));
+
+  return form;
+}
+
+describe("worker WebAuthn passkeys end-to-end integration", () => {
+  test("enforces authentication and CSRF headers on passkey management and registration routes", async () => {
+    const { bucket, env } = createWorkerEnv();
+    const cookie = await mintAdminCookieHeader(env);
+
+    // Unauthenticated requests are rejected with 401.
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/api/dashboard/passkeys"),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+            method: "POST",
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/api/dashboard/passkeys/some-id", {
+            method: "DELETE",
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    // Cookie-authenticated mutations without X-PageBin-Dashboard: 1 are rejected with 403.
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+            method: "POST",
+            headers: { Cookie: cookie },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+            method: "POST",
+            headers: { Cookie: cookie, "Content-Type": "application/json" },
+            body: "{}",
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/api/dashboard/passkeys/some-id", {
+            method: "DELETE",
+            headers: { Cookie: cookie },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(403);
+
+    // Publish-only bearer token cannot access passkey routes, while admin bearer token is exempt from CSRF header.
+    const publishToken = await createToken(asR2Bucket(bucket), {
+      name: "CLI Publisher",
+      kind: "cli",
+      scopes: ["publish"],
+    });
+
+    const adminToken = await createToken(asR2Bucket(bucket), {
+      name: "Admin Device",
+      kind: "device",
+      scopes: ["admin"],
+    });
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${publishToken.token}` },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    const bearerOptionsRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken.token}` },
+      }),
+      env as never,
+    );
+
+    expect(bearerOptionsRes.status).toBe(200);
+
+    const bearerOptions = (await bearerOptionsRes.json()) as {
+      options: { user: { name: string } };
+    };
+
+    expect(bearerOptions.options.user.name).toBe("admin");
+
+    // Non-admin hostnames reject passkey auth routes.
+    for (const host of [
+      "https://page-bin.com",
+      "https://api.page-bin.com",
+      "https://abcdef0123456789abcdef0123456789.pagebin-usercontent.com",
+    ]) {
+      expect(
+        (
+          await worker.fetch(
+            new Request(`${host}/auth/passkeys/login/options`, { method: "POST" }),
+            env as never,
+          )
+        ).status,
+      ).toBe(404);
+    }
+  });
+
+  test("registers ES256 passkey, logs in with session cookie for dashboard and viewer isOwner, and revokes on delete", async () => {
+    const { bucket, env } = createWorkerEnv();
+    const cookie = await mintAdminCookieHeader(env);
+    const auth = await createVirtualAuthenticator(-7);
+
+    // No passkeys registered yet -> login options returns 404.
+    const emptyLoginOpts = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/options", {
+        method: "POST",
+      }),
+      env as never,
+    );
+
+    expect(emptyLoginOpts.status).toBe(404);
+
+    // Start registration with cookie + CSRF header.
+    const regOptsRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+        method: "POST",
+        headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+      }),
+      env as never,
+    );
+
+    expect(regOptsRes.status).toBe(200);
+
+    const regOpts = (await regOptsRes.json()) as {
+      challengeId: string;
+      options: { challenge: string; rp: { id: string; name: string }; user: { name: string } };
+    };
+
+    expect(regOpts.options.rp.id).toBe("admin.page-bin.com");
+    expect(regOpts.options.rp.name).toBe("PageBin");
+    expect(regOpts.options.user.name).toBe("owner@example.com");
+
+    // Verify registration.
+    const regResponse = await buildRegistrationResponse(auth, regOpts.options.challenge);
+
+    const regVerifyRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          "X-PageBin-Dashboard": "1",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          challengeId: regOpts.challengeId,
+          name: "Workstation Touch ID",
+          response: regResponse,
+        }),
+      }),
+      env as never,
+    );
+
+    expect(regVerifyRes.status).toBe(201);
+    const regVerifyBody = (await regVerifyRes.json()) as { passkey: PublicPasskey };
+    expect(regVerifyBody.passkey.name).toBe("Workstation Touch ID");
+    expect(regVerifyBody.passkey.alg).toBe(-7);
+    expect("publicKeyJwk" in regVerifyBody.passkey).toBe(false);
+
+    // GET /api/dashboard/passkeys omits publicKeyJwk.
+    const listRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/api/dashboard/passkeys", {
+        headers: { Cookie: cookie },
+      }),
+      env as never,
+    );
+
+    expect(listRes.status).toBe(200);
+    const listText = await listRes.text();
+    expect(listText).not.toContain("publicKeyJwk");
+    const listBody = JSON.parse(listText) as { passkeys: PublicPasskey[] };
+    expect(listBody.passkeys).toHaveLength(1);
+    expect(listBody.passkeys[0]?.id).toBe(regVerifyBody.passkey.id);
+
+    // Start public passkey login (no cookie or bearer required).
+    const loginOptsRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/options", {
+        method: "POST",
+      }),
+      env as never,
+    );
+
+    expect(loginOptsRes.status).toBe(200);
+
+    const loginOpts = (await loginOptsRes.json()) as {
+      challengeId: string;
+      options: { challenge: string; rpId: string; allowCredentials: Array<{ id: string }> };
+    };
+
+    expect(loginOpts.options.rpId).toBe("admin.page-bin.com");
+    expect(loginOpts.options.allowCredentials).toHaveLength(1);
+
+    // Unknown mode fails with 400 and does NOT consume the challenge.
+    const assertion = await buildAuthenticationResponse(auth, loginOpts.options.challenge);
+
+    const badModeRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: loginOpts.challengeId,
+          mode: "invalid-mode",
+          response: assertion,
+        }),
+      }),
+      env as never,
+    );
+
+    expect(badModeRes.status).toBe(400);
+
+    // Missing PAGEBIN_SESSION_SECRET fails closed with 503 BEFORE consuming challenge.
+    const noSecretRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: loginOpts.challengeId,
+          mode: "session",
+          response: assertion,
+        }),
+      }),
+      { ...env, PAGEBIN_SESSION_SECRET: undefined } as never,
+    );
+
+    expect(noSecretRes.status).toBe(503);
+
+    // Same challenge still succeeds when session secret is configured!
+    const loginVerifyRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: loginOpts.challengeId,
+          mode: "session",
+          response: assertion,
+        }),
+      }),
+      env as never,
+    );
+
+    expect(loginVerifyRes.status).toBe(200);
+    expect(loginVerifyRes.headers.get("Cache-Control")).toContain("no-store");
+    const verifyText = await loginVerifyRes.text();
+    expect(verifyText).not.toContain("publicKeyJwk");
+    const verifyBody = JSON.parse(verifyText) as { ok: boolean; passkey: PublicPasskey };
+    expect(verifyBody.ok).toBe(true);
+    expect(verifyBody.passkey.lastUsedAt).not.toBeNull();
+
+    const setCookies = getSetCookies(loginVerifyRes.headers);
+    const sessionSetCookie = setCookies.find((entry) => entry.startsWith("pb_session="));
+    expect(sessionSetCookie).toBeDefined();
+    expect(sessionSetCookie).toContain("Domain=page-bin.com");
+    expect(sessionSetCookie).toContain("HttpOnly");
+    const passkeyCookie = sessionSetCookie!.split(";")[0]!;
+
+    // Minted pb_session cookie accesses /api/dashboard/artifacts.
+    const dashArtifactsRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/api/dashboard/artifacts", {
+        headers: { Cookie: passkeyCookie },
+      }),
+      env as never,
+    );
+
+    expect(dashArtifactsRes.status).toBe(200);
+
+    // Publish an artifact and verify passkey pb_session grants isOwner on page-bin.com/p/...
+    const cliToken = await createToken(asR2Bucket(bucket), {
+      name: "Test Publisher",
+      kind: "cli",
+      scopes: ["publish"],
+    });
+
+    const pubRes = await worker.fetch(
+      new Request("https://api.page-bin.com/api/publish", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cliToken.token}`,
+          "Content-Length": "512",
+        },
+        body: htmlUploadForm("<!doctype html><h1>Passkey Owner Test</h1>", "doc.html"),
+      }),
+      env as never,
+    );
+
+    expect(pubRes.status).toBe(201);
+    const published = (await pubRes.json()) as { id: string; url: string };
+
+    const anonViewerRes = await worker.fetch(new Request(published.url), env as never);
+    expect(anonViewerRes.status).toBe(200);
+    expect(await anonViewerRes.text()).not.toContain('id="pagebin-viewer-toast"');
+
+    const ownerViewerRes = await worker.fetch(
+      new Request(published.url, { headers: { Cookie: passkeyCookie } }),
+      env as never,
+    );
+
+    expect(ownerViewerRes.status).toBe(200);
+    expect(await ownerViewerRes.text()).toContain('id="pagebin-viewer-toast"');
+
+    // DELETE /api/dashboard/passkeys/:id removes the passkey and blocks subsequent passkey login.
+    const deleteRes = await worker.fetch(
+      new Request(
+        `https://admin.page-bin.com/api/dashboard/passkeys/${encodeURIComponent(regVerifyBody.passkey.id)}`,
+        {
+          method: "DELETE",
+          headers: { Cookie: passkeyCookie, "X-PageBin-Dashboard": "1" },
+        },
+      ),
+      env as never,
+    );
+
+    expect(deleteRes.status).toBe(200);
+    expect(await deleteRes.json()).toEqual({ deleted: true });
+
+    // Deleting again returns 404.
+    const deleteMissingRes = await worker.fetch(
+      new Request(
+        `https://admin.page-bin.com/api/dashboard/passkeys/${encodeURIComponent(regVerifyBody.passkey.id)}`,
+        {
+          method: "DELETE",
+          headers: { Cookie: passkeyCookie, "X-PageBin-Dashboard": "1" },
+        },
+      ),
+      env as never,
+    );
+
+    expect(deleteMissingRes.status).toBe(404);
+
+    // Subsequent passkey login options returns 404 because no passkeys remain.
+    const postDeleteLoginOpts = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/options", {
+        method: "POST",
+      }),
+      env as never,
+    );
+
+    expect(postDeleteLoginOpts.status).toBe(404);
+  });
+
+  test("mints revocable device token on mode=device login and stops working after token revocation", async () => {
+    const { bucket, env } = createWorkerEnv();
+    const cookie = await mintAdminCookieHeader(env);
+    const auth = await createVirtualAuthenticator(-7);
+
+    // Register a passkey whose name is longer than 80 chars to also verify fallback truncation.
+    const longName = "Pixel 9 Pro Fold ".repeat(6).trim();
+
+    const regOpts = (await (
+      await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+          method: "POST",
+          headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+        }),
+        env as never,
+      )
+    ).json()) as { challengeId: string; options: { challenge: string } };
+
+    const regVerify = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          "X-PageBin-Dashboard": "1",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          challengeId: regOpts.challengeId,
+          name: longName,
+          response: await buildRegistrationResponse(auth, regOpts.options.challenge),
+        }),
+      }),
+      env as never,
+    );
+
+    expect(regVerify.status).toBe(201);
+
+    // Login with mode: "device" and explicit expiresInDays.
+    const loginOpts = (await (
+      await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/login/options", {
+          method: "POST",
+        }),
+        env as never,
+      )
+    ).json()) as { challengeId: string; options: { challenge: string } };
+
+    const deviceVerifyRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: loginOpts.challengeId,
+          mode: "device",
+          response: await buildAuthenticationResponse(auth, loginOpts.options.challenge),
+        }),
+      }),
+      env as never,
+    );
+
+    expect(deviceVerifyRes.status).toBe(201);
+    expect(deviceVerifyRes.headers.get("Cache-Control")).toContain("no-store");
+
+    const deviceBody = (await deviceVerifyRes.json()) as {
+      token: string;
+      record: PublicTokenRecord;
+      passkey: PublicPasskey;
+    };
+
+    expect(deviceBody.token.startsWith("pb_dev_")).toBe(true);
+    expect(deviceBody.record.kind).toBe("device");
+    expect(deviceBody.record.scopes).toEqual(["admin", "publish"]);
+    expect(deviceBody.record.expiresAt).not.toBeNull();
+    expect(deviceBody.record.name.length).toBeLessThanOrEqual(80);
+    expect("publicKeyJwk" in deviceBody.passkey).toBe(false);
+    expect(bucket.objects.has(TOKENS_STORE_KEY)).toBe(true);
+
+    // Device token works on both /api/dashboard/artifacts and /api/artifacts.
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/api/dashboard/artifacts", {
+            headers: { Authorization: `Bearer ${deviceBody.token}` },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://api.page-bin.com/api/artifacts", {
+            headers: { Authorization: `Bearer ${deviceBody.token}` },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(200);
+
+    // Revoke token via DELETE /api/dashboard/tokens/:id.
+    const revokeRes = await worker.fetch(
+      new Request(
+        `https://admin.page-bin.com/api/dashboard/tokens/${encodeURIComponent(deviceBody.record.id)}`,
+        {
+          method: "DELETE",
+          headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+        },
+      ),
+      env as never,
+    );
+
+    expect(revokeRes.status).toBe(200);
+
+    // Revoked device token is immediately rejected on both endpoints.
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/api/dashboard/artifacts", {
+            headers: { Authorization: `Bearer ${deviceBody.token}` },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://api.page-bin.com/api/artifacts", {
+            headers: { Authorization: `Bearer ${deviceBody.token}` },
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(401);
+  });
+
+  test("validates PAGEBIN_WEBAUTHN_RP_ID suffix matching and fails closed on host mismatch except localhost", async () => {
+    const { env } = createWorkerEnv({ PAGEBIN_WEBAUTHN_RP_ID: "page-bin.com" });
+    const cookie = await mintAdminCookieHeader(env);
+
+    // admin.page-bin.com matches suffix page-bin.com.
+    const matchedRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+        method: "POST",
+        headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+      }),
+      env as never,
+    );
+
+    expect(matchedRes.status).toBe(200);
+    const matched = (await matchedRes.json()) as { options: { rp: { id: string } } };
+    expect(matched.options.rp.id).toBe("page-bin.com");
+
+    // Non-matching host fails closed with 400.
+    const mismatchedEnv = createWorkerEnv({
+      PAGEBIN_WEBAUTHN_RP_ID: "other.example",
+    }).env;
+
+    const mismatchCookie = await mintAdminCookieHeader(mismatchedEnv);
+
+    const mismatchedRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+        method: "POST",
+        headers: { Cookie: mismatchCookie, "X-PageBin-Dashboard": "1" },
+      }),
+      mismatchedEnv as never,
+    );
+
+    expect(mismatchedRes.status).toBe(400);
+
+    // localhost dev host falls back to url.hostname even when PAGEBIN_WEBAUTHN_RP_ID is configured.
+    const localRes = await worker.fetch(
+      new Request("http://localhost:8787/auth/passkeys/register/options", {
+        method: "POST",
+        headers: { "X-PageBin-Dashboard": "1" },
+      }),
+      env as never,
+    );
+
+    expect(localRes.status).toBe(200);
+    const localBody = (await localRes.json()) as { options: { rp: { id: string } } };
+    expect(localBody.options.rp.id).toBe("localhost");
+  });
+
+  test("renders /auth/login Passkey button only when passkeys exist with strict CSP, and exposes dashboard modal", async () => {
+    const { env } = createWorkerEnv();
+    const cookie = await mintAdminCookieHeader(env);
+
+    // No passkeys registered -> button and inline script omitted, zero-script CSP preserved.
+    const withoutPasskeyRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/login?next=%2F%3Fview%3Dmedia"),
+      env as never,
+    );
+
+    expect(withoutPasskeyRes.status).toBe(200);
+    expect(withoutPasskeyRes.headers.get("Content-Security-Policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    );
+    const withoutHtml = await withoutPasskeyRes.text();
+    expect(withoutHtml).not.toContain("Sign in with Passkey");
+    expect(withoutHtml).not.toContain("<script>");
+
+    // Register a passkey.
+    const auth = await createVirtualAuthenticator(-7);
+
+    const regOpts = (await (
+      await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+          method: "POST",
+          headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+        }),
+        env as never,
+      )
+    ).json()) as { challengeId: string; options: { challenge: string } };
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+            method: "POST",
+            headers: {
+              Cookie: cookie,
+              "X-PageBin-Dashboard": "1",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              challengeId: regOpts.challengeId,
+              name: "Pixel 9",
+              response: await buildRegistrationResponse(auth, regOpts.options.challenge),
+            }),
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(201);
+
+    // With passkey registered -> renders Passkey button, safe data-next, and strict self-only CSP.
+    const withPasskeyRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/login?next=%2F%3Fview%3Dmedia"),
+      env as never,
+    );
+
+    expect(withPasskeyRes.status).toBe(200);
+    const csp = withPasskeyRes.headers.get("Content-Security-Policy") ?? "";
+    expect(csp).toBe(
+      "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    );
+    const withHtml = await withPasskeyRes.text();
+    expect(withHtml).toContain("Sign in with Passkey");
+    expect(withHtml).toContain("Sign in with Google");
+    expect(withHtml).toContain('data-next="/?view=media"');
+
+    // Open-redirect next param is sanitized to "/" in data-next.
+    const maliciousNextRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/login?next=//evil.example/steal"),
+      env as never,
+    );
+
+    const maliciousHtml = await maliciousNextRes.text();
+    expect(maliciousHtml).toContain('data-next="/"');
+    expect(maliciousHtml).not.toContain("evil.example");
+
+    // Dashboard HTML includes the Passkeys button and modal while keeping strict CSP.
+    const dashRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/", { headers: { Cookie: cookie } }),
+      env as never,
+    );
+
+    expect(dashRes.status).toBe(200);
+    expect(dashRes.headers.get("Content-Security-Policy")).toBe(
+      "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob:; media-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    );
+    const dashHtml = await dashRes.text();
+    expect(dashHtml).toContain('id="passkeysBtn"');
+    expect(dashHtml).toContain('id="passkeysModal"');
+    expect(dashHtml).toContain("/api/dashboard/passkeys");
+    expect(dashHtml).toContain("/auth/passkeys/register/options");
+  });
+
+  test("serves /.well-known/assetlinks.json only on allowed hosts and fails closed when unset or invalid", async () => {
+    const validStatements = JSON.stringify([
+      {
+        relation: ["delegate_permission/common.get_login_creds"],
+        target: {
+          namespace: "android_app",
+          package_name: "com.pagebin.app",
+          sha256_cert_fingerprints: ["AA:BB:CC"],
+        },
+      },
+    ]);
+
+    const { env: configuredEnv } = createWorkerEnv({
+      PAGEBIN_ANDROID_ASSETLINKS: validStatements,
+    });
+
+    for (const host of ["https://admin.page-bin.com", "https://page-bin.com"]) {
+      const res = await worker.fetch(
+        new Request(`${host}/.well-known/assetlinks.json`),
+        configuredEnv as never,
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      expect(await res.json()).toEqual(JSON.parse(validStatements));
+    }
+
+    // Never served on *.pagebin-usercontent.com or api.page-bin.com.
+    for (const host of [
+      "https://abcdef0123456789abcdef0123456789.pagebin-usercontent.com",
+      "https://api.page-bin.com",
+    ]) {
+      const res = await worker.fetch(
+        new Request(`${host}/.well-known/assetlinks.json`),
+        configuredEnv as never,
+      );
+
+      expect(res.status).toBe(404);
+    }
+
+    // Returns 404 when unset or invalid JSON.
+    const { env: unsetEnv } = createWorkerEnv({ PAGEBIN_ANDROID_ASSETLINKS: undefined });
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/.well-known/assetlinks.json"),
+          unsetEnv as never,
+        )
+      ).status,
+    ).toBe(404);
+
+    const { env: invalidEnv } = createWorkerEnv({ PAGEBIN_ANDROID_ASSETLINKS: "{not-an-array" });
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/.well-known/assetlinks.json"),
+          invalidEnv as never,
+        )
+      ).status,
+    ).toBe(404);
+  });
+
+  test("worker.scheduled prunes expired challenges under _auth/challenges/ and retains valid ones", async () => {
+    const { bucket, env } = createWorkerEnv();
+
+    const expiredKey = `${PASSKEYS_CHALLENGE_PREFIX}expired-challenge-id-0001.json`;
+    const activeKey = `${PASSKEYS_CHALLENGE_PREFIX}active-challenge-id-0002.json`;
+
+    const expiredRecord: StoredChallenge = {
+      challenge: "expired-challenge",
+      kind: "login",
+      rpId: RP_ID,
+      origin: ORIGIN,
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    };
+
+    const activeRecord: StoredChallenge = {
+      challenge: "active-challenge",
+      kind: "login",
+      rpId: RP_ID,
+      origin: ORIGIN,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+
+    await bucket.put(expiredKey, JSON.stringify(expiredRecord));
+    await bucket.put(activeKey, JSON.stringify(activeRecord));
+
+    await worker.scheduled({} as ScheduledController, env as never, {} as ExecutionContext);
+
+    expect(bucket.objects.has(expiredKey)).toBe(false);
+    expect(bucket.objects.has(activeKey)).toBe(true);
+  });
+
+  test("derives exact android:apk-key-hash origins from PAGEBIN_ANDROID_ASSETLINKS and skips invalid statements", () => {
+    const knownFingerprint =
+      "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F";
+
+    const expectedOrigin = "android:apk-key-hash:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+    expect(androidOriginsFromAssetLinks(undefined)).toEqual([]);
+    expect(androidOriginsFromAssetLinks("   ")).toEqual([]);
+    expect(androidOriginsFromAssetLinks("{not-json")).toEqual([]);
+
+    const mixedConfig = JSON.stringify([
+      {
+        relation: ["delegate_permission/common.get_login_creds"],
+        target: {
+          namespace: "android_app",
+          package_name: "com.pagebin.app",
+          sha256_cert_fingerprints: [
+            knownFingerprint,
+            knownFingerprint.toLowerCase(),
+            "AA:BB:CC",
+            "ZZ:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F",
+            123,
+          ],
+        },
+      },
+      {
+        relation: ["delegate_permission/common.handle_all_urls"],
+        target: {
+          namespace: "android_app",
+          package_name: "com.pagebin.other",
+          sha256_cert_fingerprints: [
+            "FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF:FF",
+          ],
+        },
+      },
+      {
+        relation: ["delegate_permission/common.get_login_creds"],
+        target: {
+          namespace: "web",
+          site: "https://admin.page-bin.com",
+          package_name: "com.pagebin.web",
+          sha256_cert_fingerprints: [
+            "EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE:EE",
+          ],
+        },
+      },
+      {
+        relation: ["delegate_permission/common.get_login_creds"],
+        target: {
+          namespace: "android_app",
+          package_name: "   ",
+          sha256_cert_fingerprints: [
+            "DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD:DD",
+          ],
+        },
+      },
+    ]);
+
+    expect(androidOriginsFromAssetLinks(mixedConfig)).toEqual([expectedOrigin]);
+  });
+
+  test("accepts allowlisted Android Credential Manager origins only for device login and rejects untrusted/session/registration Android origins", async () => {
+    const allowedFingerprint =
+      "00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F";
+
+    const allowedAndroidOrigin = "android:apk-key-hash:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    const otherAndroidOrigin = "android:apk-key-hash:__________________________________________8";
+
+    const assetLinks = JSON.stringify([
+      {
+        relation: ["delegate_permission/common.get_login_creds"],
+        target: {
+          namespace: "android_app",
+          package_name: "com.pagebin.app",
+          sha256_cert_fingerprints: [allowedFingerprint],
+        },
+      },
+    ]);
+
+    const { env } = createWorkerEnv({
+      PAGEBIN_ANDROID_ASSETLINKS: assetLinks,
+    });
+
+    const cookie = await mintAdminCookieHeader(env);
+    const auth = await createVirtualAuthenticator(-7);
+
+    // Registration with an Android origin fails closed with 401.
+    const androidRegOpts = (await (
+      await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+          method: "POST",
+          headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+        }),
+        env as never,
+      )
+    ).json()) as { challengeId: string; options: { challenge: string } };
+
+    const androidRegRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          "X-PageBin-Dashboard": "1",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          challengeId: androidRegOpts.challengeId,
+          name: "Android Attempt",
+          response: await buildRegistrationResponse(auth, androidRegOpts.options.challenge, {
+            origin: allowedAndroidOrigin,
+          }),
+        }),
+      }),
+      env as never,
+    );
+
+    expect(androidRegRes.status).toBe(401);
+
+    // Register passkey cleanly from the HTTPS browser origin.
+    const regOpts = (await (
+      await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/register/options", {
+          method: "POST",
+          headers: { Cookie: cookie, "X-PageBin-Dashboard": "1" },
+        }),
+        env as never,
+      )
+    ).json()) as { challengeId: string; options: { challenge: string } };
+
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/register/verify", {
+            method: "POST",
+            headers: {
+              Cookie: cookie,
+              "X-PageBin-Dashboard": "1",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              challengeId: regOpts.challengeId,
+              name: "Shared Passkey",
+              response: await buildRegistrationResponse(auth, regOpts.options.challenge),
+            }),
+          }),
+          env as never,
+        )
+      ).status,
+    ).toBe(201);
+
+    const requestLoginChallenge = async (targetEnv: WorkerPasskeyEnv) =>
+      (await (
+        await worker.fetch(
+          new Request("https://admin.page-bin.com/auth/passkeys/login/options", {
+            method: "POST",
+          }),
+          targetEnv as never,
+        )
+      ).json()) as { challengeId: string; options: { challenge: string } };
+
+    // 1. Device login with allowlisted Android origin succeeds (201 + pb_dev_ token).
+    const okChallenge = await requestLoginChallenge(env);
+
+    const okDeviceRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: okChallenge.challengeId,
+          mode: "device",
+          deviceName: "Pixel 9",
+          response: await buildAuthenticationResponse(auth, okChallenge.options.challenge, {
+            origin: allowedAndroidOrigin,
+          }),
+        }),
+      }),
+      env as never,
+    );
+
+    expect(okDeviceRes.status).toBe(201);
+
+    const okDeviceBody = (await okDeviceRes.json()) as {
+      token: string;
+      record: PublicTokenRecord;
+    };
+
+    expect(okDeviceBody.token.startsWith("pb_dev_")).toBe(true);
+    expect(okDeviceBody.record.name).toBe("Pixel 9");
+
+    // 2. Same Android origin in session mode returns 401.
+    const sessionChallenge = await requestLoginChallenge(env);
+
+    const sessionAndroidRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: sessionChallenge.challengeId,
+          mode: "session",
+          response: await buildAuthenticationResponse(auth, sessionChallenge.options.challenge, {
+            origin: allowedAndroidOrigin,
+          }),
+        }),
+      }),
+      env as never,
+    );
+
+    expect(sessionAndroidRes.status).toBe(401);
+
+    // 3. Unlisted fingerprint returns 401 in device mode.
+    const unlistedChallenge = await requestLoginChallenge(env);
+
+    const unlistedRes = await worker.fetch(
+      new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challengeId: unlistedChallenge.challengeId,
+          mode: "device",
+          response: await buildAuthenticationResponse(auth, unlistedChallenge.options.challenge, {
+            origin: otherAndroidOrigin,
+          }),
+        }),
+      }),
+      env as never,
+    );
+
+    expect(unlistedRes.status).toBe(401);
+
+    // 4. Missing get_login_creds relation, web namespace, malformed fingerprint, unset, or invalid JSON all return 401.
+    const rejectedConfigs: Array<string | undefined> = [
+      JSON.stringify([
+        {
+          relation: ["delegate_permission/common.handle_all_urls"],
+          target: {
+            namespace: "android_app",
+            package_name: "com.pagebin.app",
+            sha256_cert_fingerprints: [allowedFingerprint],
+          },
+        },
+      ]),
+      JSON.stringify([
+        {
+          relation: ["delegate_permission/common.get_login_creds"],
+          target: {
+            namespace: "web",
+            package_name: "com.pagebin.app",
+            sha256_cert_fingerprints: [allowedFingerprint],
+          },
+        },
+      ]),
+      JSON.stringify([
+        {
+          relation: ["delegate_permission/common.get_login_creds"],
+          target: {
+            namespace: "android_app",
+            package_name: "com.pagebin.app",
+            sha256_cert_fingerprints: ["AA:BB:CC"],
+          },
+        },
+      ]),
+      undefined,
+      "{invalid-json",
+    ];
+
+    for (const rawConfig of rejectedConfigs) {
+      const restrictedEnv: WorkerPasskeyEnv = {
+        ...env,
+        PAGEBIN_ANDROID_ASSETLINKS: rawConfig,
+      };
+
+      const challenge = await requestLoginChallenge(restrictedEnv);
+
+      const res = await worker.fetch(
+        new Request("https://admin.page-bin.com/auth/passkeys/login/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            challengeId: challenge.challengeId,
+            mode: "device",
+            response: await buildAuthenticationResponse(auth, challenge.options.challenge, {
+              origin: allowedAndroidOrigin,
+            }),
+          }),
+        }),
+        restrictedEnv as never,
+      );
+
+      expect(res.status).toBe(401);
+    }
   });
 });

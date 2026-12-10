@@ -54,7 +54,7 @@ export function dashboardHtml(): string {
     min-height: 100dvh;
   }
 
-  button, input {
+  button, input, select {
     font: inherit;
     color: inherit;
   }
@@ -289,8 +289,12 @@ export function dashboardHtml(): string {
     padding: 8px 10px 10px;
     border-top: 1px solid var(--line);
     flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
+  .rail-foot-btn,
   .sign-out-btn {
     width: 100%;
     height: 30px;
@@ -305,16 +309,19 @@ export function dashboardHtml(): string {
     transition: background-color 110ms ease, color 110ms ease;
   }
 
+  .rail-foot-btn:hover,
   .sign-out-btn:hover {
     background: var(--elevated);
     color: var(--text);
   }
 
+  .rail-foot-btn:disabled,
   .sign-out-btn:disabled {
     opacity: 0.5;
     cursor: default;
   }
 
+  .rail-foot-btn svg,
   .sign-out-btn svg {
     width: 14px;
     height: 14px;
@@ -1430,6 +1437,350 @@ export function dashboardHtml(): string {
     z-index: 38;
   }
 
+  /* API keys modal */
+  .keys-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(0, 0, 0, 0.78);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .keys-dialog {
+    width: min(100%, 580px);
+    max-height: calc(100dvh - 40px);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 10px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .keys-head {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .keys-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .keys-close {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-2);
+  }
+  .keys-close:hover { background: var(--hover); color: var(--text); }
+  .keys-close svg {
+    width: 15px;
+    height: 15px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .keys-body {
+    padding: 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  .keys-secret {
+    padding: 12px;
+    border: 1px solid rgba(96, 165, 250, 0.4);
+    border-radius: 8px;
+    background: var(--accent-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .keys-secret-note {
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .keys-secret-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .keys-secret-val {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg);
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text);
+    overflow-x: auto;
+    white-space: nowrap;
+    user-select: all;
+  }
+
+  .keys-form {
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--elevated);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .keys-form-row {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+  }
+
+  .keys-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .keys-field-grow { flex: 1; }
+
+  .keys-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-2);
+  }
+
+  .keys-input,
+  .keys-select {
+    height: 32px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+  }
+
+  .keys-input::placeholder { color: var(--text-3); }
+  .keys-input:focus,
+  .keys-select:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .keys-form-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .keys-scopes {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .keys-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text-2);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .keys-check input {
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .keys-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+  }
+
+  .keys-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--accent);
+  }
+
+  .keys-btn.primary {
+    border-color: rgba(96, 165, 250, 0.45);
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+
+  .keys-btn.primary:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: rgba(96, 165, 250, 0.22);
+  }
+
+  .keys-btn.danger {
+    border-color: rgba(248, 113, 113, 0.45);
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .keys-btn.danger:hover:not(:disabled) {
+    border-color: var(--danger);
+    background: rgba(248, 113, 113, 0.2);
+  }
+
+  .keys-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .keys-error {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: 12px;
+  }
+
+  .keys-list-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .keys-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-3);
+  }
+
+  .keys-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .keys-empty {
+    padding: 20px 14px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--text-3);
+  }
+
+  .keys-row {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .keys-row:last-child { border-bottom: none; }
+  .keys-row.revoked { opacity: 0.65; }
+
+  .keys-row-main {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .keys-row-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .keys-row-name {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
+  .keys-prefix {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-2);
+    background: var(--elevated);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 1px 5px;
+  }
+
+  .keys-badge {
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--elevated);
+    color: var(--text-2);
+  }
+
+  .keys-badge.scope {
+    border-color: rgba(96, 165, 250, 0.35);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .keys-badge.revoked {
+    border-color: rgba(248, 113, 113, 0.35);
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .keys-row-meta {
+    font-size: 11.5px;
+    color: var(--text-3);
+  }
+
   /* Toast */
   .toast {
     position: fixed;
@@ -1514,6 +1865,9 @@ export function dashboardHtml(): string {
     .row-meta { column-gap: 6px; }
     .desktop-row-meta { display: none; }
     .mobile-row-meta { display: inline; }
+    .keys-modal { padding: 10px; }
+    .keys-form-row { flex-direction: column; align-items: stretch; }
+    .keys-row { flex-direction: column; align-items: flex-start; }
   }
 </style>
 </head>
@@ -1559,6 +1913,10 @@ export function dashboardHtml(): string {
     </div>
 
     <div class="rail-foot">
+      <button type="button" class="rail-foot-btn" id="apiKeysBtn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+        <span>API keys</span>
+      </button>
       <button type="button" class="sign-out-btn" id="signOutBtn">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
         <span>Sign out</span>
@@ -1646,6 +2004,61 @@ export function dashboardHtml(): string {
   </div>
   <button type="button" id="rowMenuReissue" autofocus>Reissue link</button>
   <button type="button" class="danger" id="rowMenuDelete">Delete</button>
+</div>
+
+<div class="keys-modal" id="keysModal" hidden role="dialog" aria-modal="true" aria-labelledby="keysModalTitle">
+  <div class="keys-dialog">
+    <div class="keys-head">
+      <h2 class="keys-title" id="keysModalTitle">API keys</h2>
+      <button type="button" class="keys-close" id="keysClose" aria-label="Close API keys" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="keys-body">
+      <div class="keys-secret" id="keysSecret" hidden role="status">
+        <div class="keys-secret-note">Copy this key now. It will not be shown again.</div>
+        <div class="keys-secret-row">
+          <code class="keys-secret-val" id="keysSecretValue"></code>
+          <button type="button" class="keys-btn primary" id="keysSecretCopy">Copy</button>
+        </div>
+      </div>
+
+      <form class="keys-form" id="keysForm">
+        <div class="keys-form-row">
+          <label class="keys-field keys-field-grow">
+            <span class="keys-label">Name</span>
+            <input type="text" class="keys-input" id="keyNameInput" maxlength="80" autocomplete="off" spellcheck="false" placeholder="workstation-cli" required>
+          </label>
+          <label class="keys-field">
+            <span class="keys-label">Expires</span>
+            <select class="keys-select" id="keyExpirySelect">
+              <option value="">Never</option>
+              <option value="30">30 days</option>
+              <option value="90">90 days</option>
+              <option value="180">180 days</option>
+              <option value="365">1 year</option>
+            </select>
+          </label>
+        </div>
+        <div class="keys-form-foot">
+          <div class="keys-scopes" role="group" aria-label="Scopes">
+            <label class="keys-check"><input type="checkbox" id="keyScopePublish" checked><span>publish</span></label>
+            <label class="keys-check"><input type="checkbox" id="keyScopeAdmin"><span>admin</span></label>
+          </div>
+          <button type="submit" class="keys-btn primary" id="keyCreateBtn">Create key</button>
+        </div>
+        <div class="keys-error" id="keysFormError" hidden role="alert"></div>
+      </form>
+
+      <div class="keys-list-wrap">
+        <div class="keys-section-head">
+          <span>Keys</span>
+          <span id="keysCount"></span>
+        </div>
+        <div class="keys-list" id="keysList"></div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1938,9 +2351,36 @@ export function dashboardHtml(): string {
   const $lbNext = document.getElementById("lbNext");
   const $lbDownload = document.getElementById("lbDownload");
   const $mobileFab = document.getElementById("mobileFab");
+  const $apiKeysBtn = document.getElementById("apiKeysBtn");
   const $signOutBtn = document.getElementById("signOutBtn");
+  const $keysModal = document.getElementById("keysModal");
+  const $keysClose = document.getElementById("keysClose");
+  const $keysSecret = document.getElementById("keysSecret");
+  const $keysSecretValue = document.getElementById("keysSecretValue");
+  const $keysSecretCopy = document.getElementById("keysSecretCopy");
+  const $keysForm = document.getElementById("keysForm");
+  const $keyNameInput = document.getElementById("keyNameInput");
+  const $keyExpirySelect = document.getElementById("keyExpirySelect");
+  const $keyScopePublish = document.getElementById("keyScopePublish");
+  const $keyScopeAdmin = document.getElementById("keyScopeAdmin");
+  const $keyCreateBtn = document.getElementById("keyCreateBtn");
+  const $keysFormError = document.getElementById("keysFormError");
+  const $keysCount = document.getElementById("keysCount");
+  const $keysList = document.getElementById("keysList");
   const $toast = document.getElementById("toast");
   const ARTIFACTS_ENDPOINT = "/api/dashboard/artifacts";
+  const TOKENS_ENDPOINT = "/api/dashboard/tokens";
+  const keysState = {
+    open: false,
+    loading: false,
+    creating: false,
+    revokingId: null,
+    confirmRevokeId: null,
+    createdToken: null,
+    tokens: [],
+    loadError: null,
+    trigger: null
+  };
   let mutationPending = false;
   let lightboxTrigger = null;
 
@@ -2011,6 +2451,7 @@ export function dashboardHtml(): string {
     thumbUploadQueue.length = 0;
     closeRowMenu();
     closeLightbox();
+    closeKeysModal();
     renderSessionExpired();
   }
 
@@ -3840,6 +4281,245 @@ export function dashboardHtml(): string {
   document.getElementById("railClose").addEventListener("click", () => setDrawer(false));
   $drawerBackdrop.addEventListener("click", () => setDrawer(false));
 
+  function formatKeyDate(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  }
+
+  function setKeysFormError(message) {
+    $keysFormError.textContent = message || "";
+    $keysFormError.hidden = !message;
+  }
+
+  function showCreatedSecret(token) {
+    keysState.createdToken = token || null;
+    $keysSecretValue.textContent = keysState.createdToken || "";
+    $keysSecret.hidden = !keysState.createdToken;
+  }
+
+  function renderKeysList() {
+    if (keysState.loading) {
+      $keysCount.textContent = "";
+      $keysList.replaceChildren(el("div", { class: "keys-empty", role: "status", text: "Loading keys…" }));
+      return;
+    }
+
+    if (keysState.loadError) {
+      $keysCount.textContent = "";
+      $keysList.replaceChildren(el("div", { class: "keys-empty", role: "alert", text: keysState.loadError }));
+      return;
+    }
+
+    const active = keysState.tokens
+      .filter((t) => !t.revokedAt)
+      .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+    const revoked = keysState.tokens
+      .filter((t) => Boolean(t.revokedAt))
+      .sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
+    const ordered = [...active, ...revoked];
+
+    $keysCount.textContent = active.length + " active" + (revoked.length ? " · " + revoked.length + " revoked" : "");
+
+    if (ordered.length === 0) {
+      $keysList.replaceChildren(el("div", { class: "keys-empty", text: "No API keys yet." }));
+      return;
+    }
+
+    const now = Date.now();
+    const rows = ordered.map((record) => {
+      const isRevoked = Boolean(record.revokedAt);
+      const isExpired = !isRevoked && Boolean(record.expiresAt && Date.parse(record.expiresAt) <= now);
+      const badges = [
+        el("span", { class: "keys-badge", text: record.kind }),
+        ...(record.scopes || []).map((scope) => el("span", { class: "keys-badge scope", text: scope }))
+      ];
+      if (isRevoked) badges.push(el("span", { class: "keys-badge revoked", text: "Revoked" }));
+      else if (isExpired) badges.push(el("span", { class: "keys-badge revoked", text: "Expired" }));
+
+      const metaParts = [
+        "Created " + formatKeyDate(record.createdAt),
+        record.expiresAt ? "Expires " + formatKeyDate(record.expiresAt) : "Never expires"
+      ];
+      if (isRevoked) metaParts.push("Revoked " + formatKeyDate(record.revokedAt));
+
+      let actionNode = null;
+      if (!isRevoked) {
+        const confirming = keysState.confirmRevokeId === record.id;
+        const busy = keysState.revokingId === record.id;
+        actionNode = el("button", {
+          type: "button",
+          class: confirming ? "keys-btn danger" : "keys-btn",
+          disabled: busy || Boolean(keysState.revokingId),
+          text: busy ? "Revoking…" : confirming ? "Confirm revoke" : "Revoke",
+          onclick: () => {
+            if (keysState.confirmRevokeId !== record.id) {
+              keysState.confirmRevokeId = record.id;
+              renderKeysList();
+              return;
+            }
+            revokeApiKey(record.id);
+          }
+        });
+      }
+
+      return el(
+        "div",
+        { class: isRevoked ? "keys-row revoked" : "keys-row" },
+        el(
+          "div",
+          { class: "keys-row-main" },
+          el(
+            "div",
+            { class: "keys-row-top" },
+            el("span", { class: "keys-row-name", text: record.name }),
+            el("code", { class: "keys-prefix", text: record.prefix }),
+            ...badges
+          ),
+          el("div", { class: "keys-row-meta", text: metaParts.join(" · ") })
+        ),
+        actionNode
+      );
+    });
+
+    $keysList.replaceChildren(...rows);
+  }
+
+  async function loadApiKeys() {
+    keysState.loading = true;
+    keysState.loadError = null;
+    renderKeysList();
+    try {
+      const data = await requestJson(TOKENS_ENDPOINT, "Unable to load API keys");
+      keysState.tokens = Array.isArray(data.tokens) ? data.tokens : [];
+    } catch (error) {
+      if (error.status === 401) return;
+      keysState.loadError = error.message || "Unable to load API keys";
+    } finally {
+      keysState.loading = false;
+      if (keysState.open) renderKeysList();
+    }
+  }
+
+  async function revokeApiKey(id) {
+    if (keysState.revokingId) return;
+    keysState.revokingId = id;
+    renderKeysList();
+    try {
+      const data = await requestJson(
+        TOKENS_ENDPOINT + "/" + encodeURIComponent(id),
+        "Unable to revoke API key",
+        {
+          method: "DELETE",
+          headers: { "X-PageBin-Dashboard": "1" }
+        }
+      );
+      if (data.record) {
+        keysState.tokens = keysState.tokens.map((t) => (t.id === id ? data.record : t));
+      }
+      keysState.confirmRevokeId = null;
+      showToast("API key revoked");
+    } catch (error) {
+      if (error.status === 401) return;
+      showToast(error.message || "Unable to revoke API key");
+    } finally {
+      keysState.revokingId = null;
+      if (keysState.open) renderKeysList();
+    }
+  }
+
+  function openKeysModal(trigger) {
+    if (state.sessionExpired) return;
+    setDrawer(false);
+    closeRowMenu();
+    keysState.open = true;
+    keysState.trigger = trigger || document.activeElement;
+    keysState.confirmRevokeId = null;
+    setKeysFormError("");
+    showCreatedSecret(null);
+    $keysModal.hidden = false;
+    $keyNameInput.focus();
+    loadApiKeys();
+  }
+
+  function closeKeysModal() {
+    if (!keysState.open && !keysState.createdToken) return;
+    keysState.open = false;
+    keysState.confirmRevokeId = null;
+    showCreatedSecret(null);
+    setKeysFormError("");
+    $keysModal.hidden = true;
+    const trigger = keysState.trigger;
+    keysState.trigger = null;
+    if (!state.sessionExpired && trigger && typeof trigger.focus === "function") {
+      trigger.focus();
+    }
+  }
+
+  $apiKeysBtn.addEventListener("click", () => openKeysModal($apiKeysBtn));
+  $keysClose.addEventListener("click", closeKeysModal);
+  $keysModal.addEventListener("click", (e) => {
+    if (e.target === $keysModal) closeKeysModal();
+  });
+
+  $keysSecretCopy.addEventListener("click", async () => {
+    if (!keysState.createdToken) return;
+    await copyAndToast(keysState.createdToken, "API key copied", "Unable to copy API key");
+  });
+
+  $keysForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (keysState.creating) return;
+    setKeysFormError("");
+    const name = $keyNameInput.value.trim();
+    const scopes = [];
+    if ($keyScopePublish.checked) scopes.push("publish");
+    if ($keyScopeAdmin.checked) scopes.push("admin");
+    if (!name) {
+      setKeysFormError("Enter a name for this key.");
+      $keyNameInput.focus();
+      return;
+    }
+    if (scopes.length === 0) {
+      setKeysFormError("Select at least one scope.");
+      return;
+    }
+    const rawExpiry = $keyExpirySelect.value;
+    const expiresInDays = rawExpiry ? Number(rawExpiry) : null;
+
+    keysState.creating = true;
+    $keyCreateBtn.disabled = true;
+    try {
+      const data = await requestJson(TOKENS_ENDPOINT, "Unable to create API key", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-PageBin-Dashboard": "1"
+        },
+        body: JSON.stringify({ name, kind: "cli", scopes, expiresInDays })
+      });
+      if (data.record) {
+        keysState.tokens = [...keysState.tokens, data.record];
+      }
+      keysState.loadError = null;
+      keysState.confirmRevokeId = null;
+      showCreatedSecret(data.token);
+      $keyNameInput.value = "";
+      $keyScopePublish.checked = true;
+      $keyScopeAdmin.checked = false;
+      $keyExpirySelect.value = "";
+      renderKeysList();
+      $keysSecretCopy.focus();
+    } catch (error) {
+      if (error.status === 401) return;
+      setKeysFormError(error.message || "Unable to create API key.");
+    } finally {
+      keysState.creating = false;
+      $keyCreateBtn.disabled = false;
+    }
+  });
+
   $signOutBtn.addEventListener("click", async () => {
     $signOutBtn.disabled = true;
     try {
@@ -3934,6 +4614,13 @@ export function dashboardHtml(): string {
   });
 
   document.addEventListener("keydown", (e) => {
+    if (keysState.open) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeKeysModal();
+      }
+      return;
+    }
     if (state.lightboxId) {
       if (e.key === "Escape") closeLightbox();
       else if (!$lbMedia.contains(document.activeElement)) {
@@ -3944,7 +4631,7 @@ export function dashboardHtml(): string {
     }
     if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const tag = document.activeElement?.tagName;
-      if (tag !== "INPUT" && tag !== "TEXTAREA") {
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
         e.preventDefault();
         $searchInput.focus();
       }

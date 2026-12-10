@@ -14,8 +14,11 @@ import {
 import {
   cleanupExpiredLoginLinks,
   handleCreateLoginLink,
+  hasAdminGoogleAllowlist,
+  isAllowedAdminGoogleIdentity,
   readSessionCookie,
   routeAuth,
+  verifyGoogleIdToken,
   type AuthEnv,
 } from "./auth";
 import { dashboardHtml } from "./dashboard";
@@ -62,6 +65,7 @@ import {
   renderFileDownloadContent,
   renderMediaViewerHtml,
 } from "./viewer";
+import { handleMobileExchange, handleTokenManagementRoute, verifyBearerToken } from "./tokens";
 
 interface Env extends AuthEnv {
   ASSETS?: Fetcher;
@@ -75,6 +79,7 @@ interface Env extends AuthEnv {
   PAGEBIN_DEV_ADMIN_HOSTNAMES?: string;
   PAGEBIN_STAGE_ADMIN?: string;
   PAGEBIN_USERCONTENT_ORIGIN?: string;
+  PAGEBIN_GOOGLE_MOBILE_CLIENT_IDS?: string;
 }
 
 interface ArtifactMetadata {
@@ -324,6 +329,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   }
 
   if (isAdminHostname(hostname, env)) {
+    if (url.pathname === "/auth/mobile/exchange") {
+      return handleMobileExchangeRoute(request, env);
+    }
+
     const authResponse = await routeAuth(request, env, url);
 
     if (authResponse) {
@@ -350,7 +359,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     /^\/api\/artifacts\/[^/]+\/manifest\/[^/]+(?:\/v\/[1-9]\d*)?$/.test(url.pathname) ||
     isPublicReviewRequest(request, url.pathname);
 
-  if (hostname === "page-bin.com" && url.pathname.startsWith("/api/") && !publicVersionPath) {
+  if (
+    hostname === "page-bin.com" &&
+    ((url.pathname.startsWith("/api/") && !publicVersionPath) ||
+      url.pathname === "/auth/mobile/exchange")
+  ) {
     return misdirected();
   }
 
@@ -363,6 +376,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       url.pathname.startsWith("/download/"))
   ) {
     return misdirected();
+  }
+
+  if (hostname === "api.page-bin.com" && url.pathname === "/auth/mobile/exchange") {
+    return handleMobileExchangeRoute(request, env);
   }
 
   if (request.method === "GET" && url.pathname === "/robots.txt") {
@@ -574,16 +591,16 @@ async function routeDashboard(
   url: URL,
   hostname: string,
 ): Promise<Response | null> {
-  const isDashboardPath =
-    url.pathname === "/" ||
-    url.pathname.startsWith("/api/dashboard/") ||
-    url.pathname === "/api/dashboard/artifacts";
+  const isDashboardApiPath = url.pathname.startsWith("/api/dashboard/");
+  const isDashboardPath = url.pathname === "/" || isDashboardApiPath;
 
   if (!isDashboardPath) {
     return null;
   }
 
-  const auth = await authorizeDashboard(request, env, hostname);
+  const auth = await authorizeDashboard(request, env, hostname, {
+    allowBearer: isDashboardApiPath,
+  });
 
   if (!auth.authorized) {
     if (request.method === "GET" && url.pathname === "/") {
@@ -601,14 +618,37 @@ async function routeDashboard(
   }
 
   return withRefreshedSessionCookie(
-    await dispatchDashboard(request, env, url),
+    await dispatchDashboard(request, env, url, auth.source),
     auth.refreshedCookie,
   );
 }
 
-async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<Response> {
+async function dispatchDashboard(
+  request: Request,
+  env: Env,
+  url: URL,
+  authSource: DashboardAuthSource,
+): Promise<Response> {
   if (request.method === "GET" && url.pathname === "/") {
     return serveDashboard();
+  }
+
+  if (
+    url.pathname === "/api/dashboard/tokens" ||
+    url.pathname.startsWith("/api/dashboard/tokens/")
+  ) {
+    if (
+      (request.method === "POST" || request.method === "DELETE") &&
+      !isDashboardMutationAllowed(request, authSource)
+    ) {
+      return json({ error: "Missing dashboard mutation header." }, 403);
+    }
+
+    const tokenResponse = await handleTokenManagementRoute(request, env.ARTIFACTS, url.pathname);
+
+    if (tokenResponse) {
+      return tokenResponse;
+    }
   }
 
   if (request.method === "GET" && url.pathname === "/api/dashboard/artifacts") {
@@ -627,7 +667,7 @@ async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<
     }
 
     if (request.method === "PUT") {
-      if (!hasDashboardMutationHeader(request)) {
+      if (!isDashboardMutationAllowed(request, authSource)) {
         return json({ error: "Missing dashboard mutation header." }, 403);
       }
 
@@ -678,7 +718,7 @@ async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<
   const reissueMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/reissue$/);
 
   if (request.method === "POST" && reissueMatch?.[1]) {
-    if (!hasDashboardMutationHeader(request)) {
+    if (!isDashboardMutationAllowed(request, authSource)) {
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
@@ -688,7 +728,7 @@ async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<
   const rollbackMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/rollback$/);
 
   if (request.method === "POST" && rollbackMatch?.[1]) {
-    if (!hasDashboardMutationHeader(request)) {
+    if (!isDashboardMutationAllowed(request, authSource)) {
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
@@ -698,7 +738,7 @@ async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<
   const reviewMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/review$/);
 
   if (request.method === "PATCH" && reviewMatch?.[1]) {
-    if (!hasDashboardMutationHeader(request)) {
+    if (!isDashboardMutationAllowed(request, authSource)) {
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
@@ -708,7 +748,7 @@ async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<
   const artifactMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)$/);
 
   if (request.method === "DELETE" && artifactMatch?.[1]) {
-    if (!hasDashboardMutationHeader(request)) {
+    if (!isDashboardMutationAllowed(request, authSource)) {
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
@@ -720,6 +760,51 @@ async function dispatchDashboard(request: Request, env: Env, url: URL): Promise<
 
 function hasDashboardMutationHeader(request: Request): boolean {
   return request.headers.get("X-PageBin-Dashboard") === "1";
+}
+
+function isDashboardMutationAllowed(request: Request, authSource: DashboardAuthSource): boolean {
+  return authSource === "bearer" || hasDashboardMutationHeader(request);
+}
+
+async function handleMobileExchangeRoute(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") {
+    return handleMobileExchange(request, env.ARTIFACTS, {
+      verifyIdToken: async () => null,
+      isAllowedAdmin: () => false,
+    });
+  }
+
+  const expectedAudiences = configuredGoogleMobileAudiences(env);
+
+  if (expectedAudiences.length === 0 || !hasAdminGoogleAllowlist(env)) {
+    return json({ error: "Google mobile authentication is not configured." }, 503);
+  }
+
+  return handleMobileExchange(request, env.ARTIFACTS, {
+    verifyIdToken: (idToken) => verifyGoogleIdToken(idToken, { expectedAudiences }),
+    isAllowedAdmin: (claims) => isAllowedAdminGoogleIdentity(claims, env),
+  });
+}
+
+function configuredGoogleMobileAudiences(env: Env): string[] {
+  const raw = [
+    env.PAGEBIN_GOOGLE_CLIENT_ID ?? "",
+    ...(env.PAGEBIN_GOOGLE_MOBILE_CLIENT_IDS ?? "").split(","),
+  ];
+
+  const seen = new Set<string>();
+  const audiences: string[] = [];
+
+  for (const value of raw) {
+    const trimmed = value.trim();
+
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      audiences.push(trimmed);
+    }
+  }
+
+  return audiences;
 }
 
 function isAdminHostname(hostname: string, env: Env): boolean {
@@ -1353,19 +1438,9 @@ async function dashboardManagementRequest(
   id: string,
   action: "reissue" | "delete",
 ): Promise<Response> {
-  const path =
-    action === "reissue"
-      ? `/api/artifacts/${encodeURIComponent(id)}/reissue`
-      : `/api/artifacts/${encodeURIComponent(id)}`;
-
-  const internalRequest = new Request(`${new URL(request.url).origin}${path}`, {
-    method: action === "reissue" ? "POST" : "DELETE",
-    headers: { Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN ?? ""}` },
-  });
-
   return action === "reissue"
-    ? reissueArtifact(internalRequest, env, id)
-    : deleteArtifact(internalRequest, env, id);
+    ? reissueArtifact(request, env, id, true)
+    : deleteArtifact(request, env, id, true);
 }
 
 async function dashboardRollbackRequest(
@@ -1374,16 +1449,7 @@ async function dashboardRollbackRequest(
   id: string,
   expectedTokenHash?: string,
 ): Promise<Response> {
-  const internalRequest = new Request(request.url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN ?? ""}`,
-      "Content-Type": "application/json",
-    },
-    body: await request.text(),
-  });
-
-  return rollbackArtifact(internalRequest, env, id, expectedTokenHash);
+  return rollbackArtifact(request, env, id, expectedTokenHash, true);
 }
 
 // The dashboard only changes review settings; TTL edits stay with the publisher API.
@@ -1412,14 +1478,13 @@ async function dashboardReviewRequest(request: Request, env: Env, id: string): P
     {
       method: "PATCH",
       headers: {
-        Authorization: `Bearer ${env.PAGEBIN_PUBLISH_TOKEN ?? ""}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
     },
   );
 
-  return updateArtifactMetadata(internalRequest, env, id);
+  return updateArtifactMetadata(internalRequest, env, id, true);
 }
 
 async function readAllArtifactMetadata(env: Env): Promise<ArtifactMetadata[]> {
@@ -1495,13 +1560,30 @@ async function readListedArtifactMetadata(
   return results.filter((metadata): metadata is ArtifactMetadata => metadata !== null);
 }
 
+type DashboardAuthSource = "dev" | "cookie" | "access" | "bearer";
+
+type DashboardAuthResult =
+  | { authorized: true; source: DashboardAuthSource; refreshedCookie?: string }
+  | { authorized: false; refreshedCookie?: undefined };
+
 async function authorizeDashboard(
   request: Request,
   env: Env,
   hostname: string,
-): Promise<{ authorized: boolean; refreshedCookie?: string }> {
+  options: { allowBearer?: boolean } = {},
+): Promise<DashboardAuthResult> {
+  if (options.allowBearer) {
+    const bearer = extractBearerToken(request);
+
+    if (bearer !== null) {
+      const verified = await verifyBearerToken(env.ARTIFACTS, bearer, "admin");
+
+      return verified ? { authorized: true, source: "bearer" } : { authorized: false };
+    }
+  }
+
   if (isLocalDevHostname(hostname) || devAdminHostnames(env).includes(hostname)) {
-    return { authorized: true };
+    return { authorized: true, source: "dev" };
   }
 
   const session = await readSessionCookie(request, env);
@@ -1509,6 +1591,7 @@ async function authorizeDashboard(
   if (session) {
     return {
       authorized: true,
+      source: "cookie",
       ...(session.refreshedCookie ? { refreshedCookie: session.refreshedCookie } : {}),
     };
   }
@@ -1524,7 +1607,9 @@ async function authorizeDashboard(
     return { authorized: false };
   }
 
-  return { authorized: await validateAccessJwt(token, teamDomain, audience) };
+  return (await validateAccessJwt(token, teamDomain, audience))
+    ? { authorized: true, source: "access" }
+    : { authorized: false };
 }
 
 function withRefreshedSessionCookie(response: Response, refreshedCookie?: string): Response {
@@ -2085,8 +2170,13 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
   return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
 }
 
-async function updateArtifactMetadata(request: Request, env: Env, id: string): Promise<Response> {
-  if (!(await isAuthorized(request, env))) {
+async function updateArtifactMetadata(
+  request: Request,
+  env: Env,
+  id: string,
+  skipAuth = false,
+): Promise<Response> {
+  if (!skipAuth && !(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized." }, 401);
   }
 
@@ -2210,8 +2300,13 @@ async function listArtifacts(request: Request, env: Env): Promise<Response> {
   return json({ artifacts });
 }
 
-async function reissueArtifact(request: Request, env: Env, id: string): Promise<Response> {
-  if (!(await isAuthorized(request, env))) {
+async function reissueArtifact(
+  request: Request,
+  env: Env,
+  id: string,
+  skipAuth = false,
+): Promise<Response> {
+  if (!skipAuth && !(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized." }, 401);
   }
 
@@ -2266,8 +2361,9 @@ async function rollbackArtifact(
   env: Env,
   id: string,
   expectedTokenHash?: string,
+  skipAuth = false,
 ): Promise<Response> {
-  if (!(await isAuthorized(request, env))) {
+  if (!skipAuth && !(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized." }, 401);
   }
 
@@ -2775,8 +2871,13 @@ async function cleanupOrphanedContent(env: Env, object: R2Object): Promise<void>
   await env.ARTIFACTS.delete(object.key);
 }
 
-async function deleteArtifact(request: Request, env: Env, id: string): Promise<Response> {
-  if (!(await isAuthorized(request, env))) {
+async function deleteArtifact(
+  request: Request,
+  env: Env,
+  id: string,
+  skipAuth = false,
+): Promise<Response> {
+  if (!skipAuth && !(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized." }, 401);
   }
 
@@ -3093,18 +3194,32 @@ async function readAuthorizedMetadata(
   return metadata;
 }
 
-async function isAuthorized(request: Request, env: Env): Promise<boolean> {
+function extractBearerToken(request: Request): string | null {
   const header = request.headers.get("Authorization") ?? "";
   const match = header.match(/^Bearer\s+(.+)$/i);
 
-  if (!match?.[1] || !env.PAGEBIN_PUBLISH_TOKEN) {
+  return match?.[1] ?? null;
+}
+
+async function isAuthorized(request: Request, env: Env): Promise<boolean> {
+  const token = extractBearerToken(request);
+
+  if (!token) {
     return false;
   }
 
-  const providedHash = await sha256Hex(match[1]);
-  const expectedHash = await sha256Hex(env.PAGEBIN_PUBLISH_TOKEN);
+  const staticToken = env.PAGEBIN_PUBLISH_TOKEN?.trim();
 
-  return constantTimeEqual(providedHash, expectedHash);
+  if (staticToken) {
+    const providedHash = await sha256Hex(token);
+    const expectedHash = await sha256Hex(staticToken);
+
+    if (constantTimeEqual(providedHash, expectedHash)) {
+      return true;
+    }
+  }
+
+  return (await verifyBearerToken(env.ARTIFACTS, token, "publish")) !== null;
 }
 
 async function readHtmlUpload(

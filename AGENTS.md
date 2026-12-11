@@ -17,7 +17,7 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 
 - One server per checkout: `.wrangler/state` (local R2) and `.dev/local.env` belong to the checkout, and a second `bun run dev` there refuses to start. Parallel servers run from separate worktrees.
 - The dashboard at `/` skips sign-in on `localhost`, `127.0.0.1`, `::1` and hosts in `PAGEBIN_DEV_ADMIN_HOSTNAMES`; other hosts fall through to the branded artifact 404. `bun src/cli.ts auth login-link` mints a one-time link (two-minute expiry) for exercising the sign-in flow itself.
-- `--tailnet` binds to `tailscale ip -4`, sets that IP as the public origin and dev-admin host, and relays `127.0.0.1:<port>` to it so `.dev/local.env` keeps a localhost endpoint. Share dev URLs by IP: `.ts.net` names are HSTS-preloaded, so browsers force HTTPS against plain-HTTP wrangler.
+- `--tailnet` binds to `tailscale ip -4`, sets that IP as the public origin and dev-admin host, and relays `127.0.0.1:<port>` to it so `.dev/local.env` keeps a localhost endpoint. Minted viewer URLs carry the IP, which the CLI rejects as a target, so pass it artifact IDs. Share dev URLs by IP: `.ts.net` names are HSTS-preloaded, so browsers force HTTPS against plain-HTTP wrangler.
 - Local QA uses `wrangler.dev.toml`. The production `wrangler.toml` routes custom domains, which turns localhost requests into misleading 421s.
 - Run wrangler from `node_modules` (`bunx wrangler`, `bun run dev`, `bun run cf`). The nix devshell's `wrangler` can lag the version in `package.json`.
 

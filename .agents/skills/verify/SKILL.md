@@ -56,7 +56,7 @@ Expected: 2s initial delay, ×1.5 backoff per unchanged poll up to 60s, reset to
 
 ## 4. Hand a server to the user
 
-Run `bun run dev --tailnet` in a named tmux session and share the printed IP origin; viewer URLs from that server already carry it. Publish a few artifacts with multi-version history (publish, then several updates with changed content) before handing over URLs, and give the user the exact `tmux kill-session -t <name>` command.
+Run `bun run dev --tailnet` in a named tmux session and share the printed IP origin; viewer URLs from that server already carry it. The CLI rejects those plain-http IP URLs as targets, so drive it with artifact IDs. Publish a few artifacts with multi-version history (publish, then several updates with changed content) before handing over URLs, and give the user the exact `tmux kill-session -t <name>` command.
 
 ## Gotchas
 

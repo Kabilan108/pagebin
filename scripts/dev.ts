@@ -92,7 +92,7 @@ function freePort(hostname: string): number {
 
 // The CLI accepts plain http only for localhost endpoints, so tailnet mode relays
 // 127.0.0.1:<port> to the Tailscale-bound listener on the same port.
-function forwardLoopback(port: number, targetHost: string): Server {
+async function forwardLoopback(port: number, targetHost: string): Promise<Server> {
   const server = createServer((client) => {
     const upstream = createConnection({ host: targetHost, port });
 
@@ -102,19 +102,32 @@ function forwardLoopback(port: number, targetHost: string): Server {
     upstream.pipe(client);
   });
 
-  server.on("error", (error) =>
-    fail(`loopback forward on 127.0.0.1:${port} failed: ${error.message}`),
-  );
-  server.listen(port, "127.0.0.1");
+  await new Promise<void>((resolveListening, rejectListening) => {
+    server.once("error", rejectListening);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", rejectListening);
+      resolveListening();
+    });
+  });
+
+  server.on("error", (error) => console.error(`dev: loopback forward error: ${error.message}`));
 
   return server;
 }
 
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
+function isDevServer(pid: number): boolean {
+  if (!existsSync("/proc/self")) {
+    try {
+      process.kill(pid, 0);
 
-    return true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("scripts/dev.ts");
   } catch {
     return false;
   }
@@ -134,18 +147,37 @@ function readLock(): DevLock | null {
   return match?.[1] && match[2] ? { pid: Number(match[1]), origin: match[2] } : null;
 }
 
+function tryCreateLock(origin: string): boolean {
+  try {
+    writeFileSync(LOCK_PATH, `${process.pid} ${origin}\n`, { flag: "wx" });
+
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "EEXIST") return false;
+
+    throw error;
+  }
+}
+
 function claimCheckout(origin: string): void {
+  mkdirSync(DEV_DIR, { recursive: true });
+
+  if (tryCreateLock(origin)) return;
+
   const existing = readLock();
 
-  if (existing && existing.pid !== process.pid && isProcessAlive(existing.pid)) {
+  if (existing && isDevServer(existing.pid)) {
     fail(
       `another \`bun run dev\` (pid ${existing.pid}) already serves this checkout at ${existing.origin}. ` +
         "Stop it first, or run the second server from a separate worktree; both would share .wrangler/state and .dev/local.env.",
     );
   }
 
-  mkdirSync(DEV_DIR, { recursive: true });
-  writeFileSync(LOCK_PATH, `${process.pid} ${origin}\n`);
+  rmSync(LOCK_PATH, { force: true });
+
+  if (!tryCreateLock(origin)) {
+    fail("another `bun run dev` claimed this checkout at the same moment; stop it or retry.");
+  }
 }
 
 function writeLocalEnv(origin: string, publishToken: string): void {
@@ -168,7 +200,9 @@ async function waitUntilReady(origin: string, child: Bun.Subprocess): Promise<bo
 
   while (Date.now() < deadline && child.exitCode === null) {
     try {
-      const response = await fetch(`${origin}/robots.txt`);
+      const response = await fetch(`${origin}/robots.txt`, {
+        signal: AbortSignal.timeout(2_000),
+      });
 
       if (response.ok) return true;
     } catch {
@@ -199,7 +233,8 @@ function printBanner(origin: string, cliEndpoint: string): void {
   if (cliEndpoint !== origin) {
     lines.push(
       `  tailnet     share ${origin} by IP; .ts.net names are HSTS-preloaded and force HTTPS`,
-      `  CLI         .dev/local.env targets ${cliEndpoint}, relayed to the tailnet listener`,
+      `  CLI         .dev/local.env targets ${cliEndpoint}, relayed to the tailnet listener;`,
+      "              pass artifact IDs, since the CLI rejects plain-http viewer URLs off localhost",
     );
   }
 
@@ -228,9 +263,20 @@ async function main(): Promise<void> {
   const sessionSecret = randomBytes(32).toString("base64url");
 
   claimCheckout(origin);
+  process.on("exit", releaseCheckout);
   writeLocalEnv(cliEndpoint, publishToken);
 
-  const loopbackForward = options.tailnet ? forwardLoopback(port, host) : null;
+  let loopbackForward: Server | null = null;
+
+  if (options.tailnet) {
+    try {
+      loopbackForward = await forwardLoopback(port, host);
+    } catch (error) {
+      fail(
+        `loopback forward on 127.0.0.1:${port} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
 
   const vars = [
     `PAGEBIN_PUBLISH_TOKEN:${publishToken}`,
@@ -264,13 +310,16 @@ async function main(): Promise<void> {
 
   const forward = (signal: NodeJS.Signals): void => {
     stopRequested = true;
+
+    // A terminal Ctrl-C already reaches wrangler through the foreground process group.
+    if (signal === "SIGINT" && process.stdin.isTTY) return;
+
     child.kill(signal);
   };
 
   process.on("SIGINT", forward);
   process.on("SIGTERM", forward);
   process.on("SIGHUP", forward);
-  process.on("exit", releaseCheckout);
 
   void waitUntilReady(origin, child).then((ready) => {
     if (ready) {

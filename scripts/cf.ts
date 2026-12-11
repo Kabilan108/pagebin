@@ -33,4 +33,12 @@ const child = Bun.spawn([agentOp, "run", `--env-file=${ENV_FILE}`, "--", WRANGLE
   stdio: ["inherit", "inherit", "inherit"],
 });
 
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  process.on(signal, () => {
+    if (signal === "SIGINT" && process.stdin.isTTY) return;
+
+    child.kill(signal);
+  });
+}
+
 process.exit(await child.exited);

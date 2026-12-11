@@ -13,22 +13,24 @@ Treat Worker deployment and CLI release as separate operations. Do only the oper
 2. Preserve unrelated user changes. Stop if the requested release cannot be isolated safely.
 3. Run `bun test`, `bun run typecheck`, `bun run build`, and `git diff --check` in proportion to the change.
 4. Run the requested review boundary and resolve true positives before publishing.
-5. Never print, inspect, source verbosely, or include `.envrc` in tool output.
+5. Never print resolved Cloudflare credentials or include them in tool output.
 
 ## Deploy the Worker
 
-The repo's Nix shell provides tools; direnv loads the repo-scoped credentials. Deploy with:
+Merging to `main` deploys the Worker through Cloudflare Workers Builds. For a manual deploy, `bun run cf` loads Cloudflare credentials from 1Password through `agent-op` and `.env.cloudflare`:
 
 ```sh
-direnv exec . bun run deploy
+bun run cf -- deploy
 ```
+
+If `agent-op` is missing or cannot resolve the references, stop and report it.
 
 Capture the Cloudflare Worker version ID. Verify production with read-only checks:
 
 - `https://page-bin.com/robots.txt` returns 200.
 - A missing public route returns the branded HTML 404.
 - A missing API route returns a plain-text 404.
-- If the change affects the authenticated dashboard, verify it through Cloudflare Access without exposing capability URLs.
+- If the change affects the authenticated dashboard, sign in at `https://admin.page-bin.com` (Google, passkey, or a one-time link from `pagebin auth login-link`) without exposing the link or capability URLs.
 
 Do not treat a successful Worker upload as a CLI release.
 

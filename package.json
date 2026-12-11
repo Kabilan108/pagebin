@@ -11,6 +11,7 @@
     "build:linux": "bun build ./src/cli.ts --compile --target=bun-linux-x64 --outfile dist/pagebin-linux-x64",
     "deploy": "wrangler deploy",
     "dev": "bun scripts/dev.ts",
+    "dev:seed": "bun scripts/fixtures/seed.ts",
     "cf": "bun scripts/cf.ts",
     "test": "bun test",
     "typecheck": "tsc -p tsconfig.cli.json --noEmit && tsc -p tsconfig.worker.json --noEmit",

@@ -9,6 +9,7 @@
     "tests/cli.test.ts",
     "tests/file-upload.test.ts",
     "tests/markdown-template.test.ts",
+    "tests/seed-fixtures.test.ts",
     "package.json"
   ]
 }

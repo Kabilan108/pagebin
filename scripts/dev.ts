@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server } from "node:net";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -20,7 +21,8 @@ const USAGE = `Usage: bun run dev [--port N] [--tailnet] [-- <extra wrangler dev
 Starts the Worker locally with wrangler.dev.toml and writes .dev/local.env for the checkout CLI.
 
   --port N     Listen on port N (default: a free port).
-  --tailnet    Bind to this machine's Tailscale IPv4 so other tailnet devices can open it.
+  --tailnet    Bind to this machine's Tailscale IPv4 so other tailnet devices can open it;
+               the CLI still reaches it on 127.0.0.1 through a loopback forward.
   -h, --help   Show this help.`;
 
 interface DevOptions {
@@ -86,6 +88,26 @@ function freePort(hostname: string): number {
   listener.stop(true);
 
   return port;
+}
+
+// The CLI accepts plain http only for localhost endpoints, so tailnet mode relays
+// 127.0.0.1:<port> to the Tailscale-bound listener on the same port.
+function forwardLoopback(port: number, targetHost: string): Server {
+  const server = createServer((client) => {
+    const upstream = createConnection({ host: targetHost, port });
+
+    client.on("error", () => upstream.destroy());
+    upstream.on("error", () => client.destroy());
+    client.pipe(upstream);
+    upstream.pipe(client);
+  });
+
+  server.on("error", (error) =>
+    fail(`loopback forward on 127.0.0.1:${port} failed: ${error.message}`),
+  );
+  server.listen(port, "127.0.0.1");
+
+  return server;
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -159,7 +181,7 @@ async function waitUntilReady(origin: string, child: Bun.Subprocess): Promise<bo
   return false;
 }
 
-function printBanner(origin: string, tailnet: boolean): void {
+function printBanner(origin: string, cliEndpoint: string): void {
   const envOverrides = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN"].filter(
     (key) => process.env[key] !== undefined,
   );
@@ -167,16 +189,17 @@ function printBanner(origin: string, tailnet: boolean): void {
   const lines = [
     "",
     `PageBin dev ready at ${origin}`,
-    `  dashboard   ${origin}/ (sign in with a login link)`,
+    `  dashboard   ${origin}/ (dev hosts skip sign-in)`,
     "  CLI config  .dev/local.env",
     "  publish     PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts publish page.html",
-    "  login link  PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts auth login-link",
+    "  login link  PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts auth login-link  (tests the sign-in flow)",
     "  R2 state    .wrangler/state (this checkout only)",
   ];
 
-  if (tailnet) {
+  if (cliEndpoint !== origin) {
     lines.push(
       `  tailnet     share ${origin} by IP; .ts.net names are HSTS-preloaded and force HTTPS`,
+      `  CLI         .dev/local.env targets ${cliEndpoint}, relayed to the tailnet listener`,
     );
   }
 
@@ -197,14 +220,17 @@ async function main(): Promise<void> {
   }
 
   const host = options.tailnet ? tailscaleIPv4() : "127.0.0.1";
-  const port = options.port ?? freePort(host);
+  const port = options.port ?? freePort(options.tailnet ? "0.0.0.0" : host);
   const inspectorPort = freePort("127.0.0.1");
   const origin = `http://${host}:${port}`;
+  const cliEndpoint = `http://127.0.0.1:${port}`;
   const publishToken = `dev-${randomBytes(18).toString("base64url")}`;
   const sessionSecret = randomBytes(32).toString("base64url");
 
   claimCheckout(origin);
-  writeLocalEnv(origin, publishToken);
+  writeLocalEnv(cliEndpoint, publishToken);
+
+  const loopbackForward = options.tailnet ? forwardLoopback(port, host) : null;
 
   const vars = [
     `PAGEBIN_PUBLISH_TOKEN:${publishToken}`,
@@ -234,7 +260,10 @@ async function main(): Promise<void> {
     { cwd: ROOT, stdio: ["inherit", "inherit", "inherit"] },
   );
 
+  let stopRequested = false;
+
   const forward = (signal: NodeJS.Signals): void => {
+    stopRequested = true;
     child.kill(signal);
   };
 
@@ -245,7 +274,7 @@ async function main(): Promise<void> {
 
   void waitUntilReady(origin, child).then((ready) => {
     if (ready) {
-      printBanner(origin, options.tailnet);
+      printBanner(origin, cliEndpoint);
     } else if (child.exitCode === null) {
       console.error(`dev: ${origin}/robots.txt did not answer within ${READY_TIMEOUT_MS / 1000}s.`);
     }
@@ -253,8 +282,9 @@ async function main(): Promise<void> {
 
   const exitCode = await child.exited;
 
+  loopbackForward?.close();
   releaseCheckout();
-  process.exit(exitCode);
+  process.exit(stopRequested ? 0 : exitCode);
 }
 
 await main();

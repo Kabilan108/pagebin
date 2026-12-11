@@ -151,6 +151,8 @@ interface CloudflareCredentials {
   apiToken: string;
 }
 
+const REST_ATTEMPTS = 4;
+
 const REEXEC_MARKER = "PAGEBIN_FIXTURES_UNDER_AGENT_OP";
 
 // Returns credentials from the environment, or re-runs this script under agent-op with
@@ -275,10 +277,24 @@ export class R2Rest {
     return headers;
   }
 
+  // The R2 REST API returns sporadic 5xx and 429s under bursts of writes; retry those.
+  private async send(url: string, init: RequestInit = {}): Promise<Response> {
+    for (let attempt = 1; ; attempt += 1) {
+      const response = await fetch(url, init);
+
+      if (attempt >= REST_ATTEMPTS || (response.status < 500 && response.status !== 429)) {
+        return response;
+      }
+
+      await response.arrayBuffer();
+      await Bun.sleep(500 * 2 ** attempt);
+    }
+  }
+
   async ensureBucket(bucket: string): Promise<"created" | "exists"> {
     assertWritableBucket(bucket);
 
-    const response = await fetch(this.url(""), {
+    const response = await this.send(this.url(""), {
       method: "POST",
       headers: this.headers("application/json"),
       body: JSON.stringify({ name: bucket }),
@@ -305,7 +321,7 @@ export class R2Rest {
 
       if (cursor) query.set("cursor", cursor);
 
-      const response = await fetch(`${this.url(`/${bucket}/objects`)}?${query}`, {
+      const response = await this.send(`${this.url(`/${bucket}/objects`)}?${query}`, {
         headers: this.headers(),
       });
 
@@ -327,7 +343,7 @@ export class R2Rest {
   }
 
   async get(bucket: string, key: string): Promise<Uint8Array | null> {
-    const response = await fetch(this.url(`/${bucket}/objects/${objectPath(key)}`), {
+    const response = await this.send(this.url(`/${bucket}/objects/${objectPath(key)}`), {
       headers: this.headers(),
     });
 
@@ -347,7 +363,7 @@ export class R2Rest {
   ): Promise<void> {
     assertWritableBucket(bucket);
 
-    const response = await fetch(this.url(`/${bucket}/objects/${objectPath(key)}`), {
+    const response = await this.send(this.url(`/${bucket}/objects/${objectPath(key)}`), {
       method: "PUT",
       headers: this.headers(contentType),
       body: new Uint8Array(bytes),
@@ -361,7 +377,7 @@ export class R2Rest {
   async delete(bucket: string, key: string): Promise<void> {
     assertWritableBucket(bucket);
 
-    const response = await fetch(this.url(`/${bucket}/objects/${objectPath(key)}`), {
+    const response = await this.send(this.url(`/${bucket}/objects/${objectPath(key)}`), {
       method: "DELETE",
       headers: this.headers(),
     });

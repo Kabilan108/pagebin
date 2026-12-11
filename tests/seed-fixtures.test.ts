@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { cleanArtifact, cleanMetadata, selectArtifactKeys } from "../scripts/fixtures/clean";
+import {
+  cleanArtifact,
+  cleanMetadata,
+  countCapabilityLinks,
+  redactCapabilityLinks,
+  selectArtifactKeys,
+} from "../scripts/fixtures/clean";
 import {
   assertWritableBucket,
   FixtureError,
@@ -299,5 +305,35 @@ describe("fixture cleaning", () => {
       objects.find((object) => object.key === head.key)!.bytes.byteLength,
     );
     expect(metadata.contentSha256).toBe(sha256Hex(head.bytes));
+  });
+
+  test("redacts escaped links byte-for-byte, whatever the content type says", () => {
+    const token = "Q".repeat(43);
+
+    const html = [
+      "\uFEFF<p>caf\u00e9</p>",
+      `<script>const u = "https:\\/\\/page-bin.com\\/p\\/AAAAAAAAAAAAAAAAAAAAAA\\/${token}";</script>`,
+      `<a href="https://page-bin.com/raw%2FAAAAAAAAAAAAAAAAAAAAAA%2F${token}">raw</a>`,
+    ].join("\n");
+
+    const bytes = new Uint8Array([...new TextEncoder().encode(html), 0xff]);
+
+    const object = {
+      key: "artifacts/x/content/1.bin",
+      bytes,
+      contentType: null,
+      customMetadata: {},
+    };
+
+    expect(countCapabilityLinks([object])).toBe(2);
+
+    const redaction = redactCapabilityLinks(bytes);
+
+    expect(redaction.count).toBe(2);
+    expect(redaction.bytes.byteLength).toBe(bytes.byteLength);
+    expect(redaction.bytes.slice(0, 3)).toEqual(new Uint8Array([0xef, 0xbb, 0xbf]));
+    expect(redaction.bytes.at(-1)).toBe(0xff);
+    expect(Buffer.from(redaction.bytes).toString("latin1")).not.toContain(token);
+    expect(countCapabilityLinks([{ ...object, bytes: redaction.bytes }])).toBe(0);
   });
 });

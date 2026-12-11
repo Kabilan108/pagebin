@@ -66,14 +66,20 @@ const VERSION_KEYS = new Set([
 
 const FUTURE_EXPIRY_DAYS = 30;
 
+// A path separator as published content may spell it: plain, JSON-escaped, percent-encoded or
+// as an HTML entity.
+const SEP = String.raw`(?:/|\\/|%2[Ff]|&#[xX]2[Ff];|&#47;)`;
+
+const ID = "[A-Za-z0-9_-]{16,64}";
+
 // /p|raw|download|frame/<id>/<token> and the viewer review API path carry a live viewer token
 // (group 2). Published HTML sometimes links other production artifacts this way.
-const CAPABILITY_LINK_PATTERN =
-  /(\/(?:p|raw|download|frame|api\/artifacts\/[A-Za-z0-9_-]{16,64}\/review)\/(?:[A-Za-z0-9_-]{16,64}\/)?)([A-Za-z0-9_-]{40,})/g;
+const CAPABILITY_LINK_PATTERN = new RegExp(
+  `(${SEP}(?:p|raw|download|frame|api${SEP}artifacts${SEP}${ID}${SEP}review)${SEP}(?:${ID}${SEP})?)([A-Za-z0-9_-]{40,})`,
+  "g",
+);
 
 const REDACTED_TOKEN = "redacted-capability";
-
-const TEXT_CONTENT_TYPE = /^(?:text\/|application\/(?:json|javascript)|image\/svg\+xml)/;
 
 export interface CleanedArtifact {
   artifact: Omit<BundleArtifact, "source" | "note">;
@@ -243,17 +249,18 @@ export function cleanReview(id: string, stored: JsonObject): CleanedReview {
   return { review: { ...review, comments }, counts };
 }
 
-function isTextual(object: ObjectRecord): boolean {
-  return object.key.endsWith(".json") || TEXT_CONTENT_TYPE.test(object.contentType ?? "");
+// Latin-1 maps every byte to one code unit, so matching and replacing ASCII links never
+// changes a file's length, BOM or non-UTF-8 bytes.
+function latin1(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("latin1");
 }
 
+// Scans every object regardless of content type, so a mislabeled file cannot hide a token.
 export function countCapabilityLinks(objects: ObjectRecord[]): number {
   let count = 0;
 
   for (const object of objects) {
-    if (!isTextual(object)) continue;
-
-    for (const match of new TextDecoder().decode(object.bytes).matchAll(CAPABILITY_LINK_PATTERN)) {
+    for (const match of latin1(object.bytes).matchAll(CAPABILITY_LINK_PATTERN)) {
       if (!match[2]?.startsWith(REDACTED_TOKEN)) count += 1;
     }
   }
@@ -261,24 +268,29 @@ export function countCapabilityLinks(objects: ObjectRecord[]): number {
   return count;
 }
 
-// Same-length replacement keeps every recorded size valid; only hashes need recomputing.
 export interface Redaction {
   bytes: Uint8Array;
   count: number;
 }
 
+// Same-length replacement keeps every recorded size valid; only hashes need recomputing.
 export function redactCapabilityLinks(bytes: Uint8Array): Redaction {
   let count = 0;
 
-  const text = new TextDecoder()
-    .decode(bytes)
-    .replace(CAPABILITY_LINK_PATTERN, (_match, path: string, token: string) => {
+  const text = latin1(bytes).replace(
+    CAPABILITY_LINK_PATTERN,
+    (match, path: string, token: string) => {
+      if (token.startsWith(REDACTED_TOKEN)) return match;
+
       count += 1;
 
       return `${path}${REDACTED_TOKEN.padEnd(token.length, "x").slice(0, token.length)}`;
-    });
+    },
+  );
 
-  return count === 0 ? { bytes, count } : { bytes: new TextEncoder().encode(text), count };
+  return count === 0
+    ? { bytes, count }
+    : { bytes: new Uint8Array(Buffer.from(text, "latin1")), count };
 }
 
 function manifestFiles(manifest: JsonObject): ContentFile[] {
@@ -293,16 +305,27 @@ function manifestFiles(manifest: JsonObject): ContentFile[] {
   });
 }
 
+export interface Rehash {
+  metadata: JsonObject;
+  // Manifest versions store their manifest at contentKey; these need rewriting to match.
+  manifests: Map<string, JsonObject>;
+}
+
 // Recomputes the hashes the Worker records for rewritten content: a file's sha256, the
 // manifestSource hash a manifest version uses as contentSha256, and the head contentSha256.
-export function rehashContent(metadata: JsonObject, changed: Map<string, string>): JsonObject {
+export function rehashContent(metadata: JsonObject, changed: Map<string, string>): Rehash {
   // SAFETY: structuredClone of a JSON object yields the same JSON structure.
   const updated = structuredClone(metadata) as JsonObject;
   const headKey = stringField(updated, "contentKey");
+  const manifests = new Map<string, JsonObject>();
+  let headRewritten = false;
 
   const replaceHead = (key: string | null, previous: JsonValue | undefined, next: string): void => {
-    if (key !== null && key === headKey && updated.contentSha256 === previous)
-      updated.contentSha256 = next;
+    if (key === null || key !== headKey) return;
+
+    headRewritten = true;
+
+    if (updated.contentSha256 === previous) updated.contentSha256 = next;
   };
 
   for (const version of objectArray(updated.versions)) {
@@ -325,9 +348,14 @@ export function rehashContent(metadata: JsonObject, changed: Map<string, string>
 
       const next = sha256Hex(manifestSource(manifest.entrypoint, manifestFiles(manifest)));
 
+      const manifestKey = stringField(version, "contentKey");
+
       manifest.sha256 = next;
       version.contentSha256 = next;
-      replaceHead(stringField(version, "contentKey"), previous, next);
+
+      if (manifestKey) manifests.set(manifestKey, manifest);
+
+      replaceHead(manifestKey, previous, next);
     } else {
       const key = stringField(version, "contentKey");
       const next = key ? changed.get(key) : undefined;
@@ -339,13 +367,14 @@ export function rehashContent(metadata: JsonObject, changed: Map<string, string>
     }
   }
 
-  const legacyHead = headKey ? changed.get(headKey) : undefined;
+  // Legacy metadata, or a head no versions[] entry references (normalizeMetadata heals those).
+  const unversionedHead = headKey ? changed.get(headKey) : undefined;
 
-  if (legacyHead && objectArray(updated.versions).length === 0 && isString(updated.contentSha256)) {
-    updated.contentSha256 = legacyHead;
+  if (unversionedHead && !headRewritten && isString(updated.contentSha256)) {
+    updated.contentSha256 = unversionedHead;
   }
 
-  return updated;
+  return { metadata: updated, manifests };
 }
 
 function contentKindLabel(metadata: JsonObject): string {
@@ -440,9 +469,7 @@ export function cleanArtifact(
       continue;
     }
 
-    const redaction = isTextual(object)
-      ? redactCapabilityLinks(object.bytes)
-      : { bytes: object.bytes, count: 0 };
+    const redaction = redactCapabilityLinks(object.bytes);
 
     if (redaction.count > 0) {
       redactedLinks += redaction.count;
@@ -452,8 +479,17 @@ export function cleanArtifact(
     kept.push({ ...object, bytes: redaction.bytes });
   }
 
-  const hashedMetadata = rehashed.size > 0 ? rehashContent(metadata, rehashed) : metadata;
+  const rehash: Rehash =
+    rehashed.size > 0 ? rehashContent(metadata, rehashed) : { metadata, manifests: new Map() };
+
+  const hashedMetadata = rehash.metadata;
   const cleanedMetadata = cleanMetadata(id, hashedMetadata, sha256Hex(testToken));
+
+  for (const [index, object] of kept.entries()) {
+    const manifest = rehash.manifests.get(object.key);
+
+    if (manifest) kept[index] = { ...object, bytes: encodeJson(manifest) };
+  }
 
   kept.unshift({ ...metadataObject, bytes: encodeJson(cleanedMetadata) });
 

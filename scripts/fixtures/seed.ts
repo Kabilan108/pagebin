@@ -1,6 +1,6 @@
 // `bun run dev:seed`: loads a fixture bundle from the private fixtures bucket into local dev R2
 // or the Worker Previews bucket, then prints each artifact with its test viewer token.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -298,10 +298,13 @@ async function main(): Promise<void> {
     viewerUrl: endpoint ? `${endpoint}/p/${artifact.id}/${artifact.testToken}` : null,
   }));
 
+  // A --bucket override gets its own record so it never clobbers the default preview list.
   const outputPath =
     options.target === "local"
       ? join(ROOT, ".dev", "fixtures.json")
-      : fixturesStateFile(options.target);
+      : fixturesStateFile(
+          options.bucket === PREVIEW_BUCKET ? "preview" : `preview-${options.bucket}`,
+        );
 
   mkdirSync(dirname(outputPath), { recursive: true });
   writeFileSync(
@@ -309,6 +312,8 @@ async function main(): Promise<void> {
     `${JSON.stringify({ target: options.target, bucket: options.bucket, bundle: manifest.bundle, seededAt: new Date(now).toISOString(), endpoint, objects: objects.length, artifacts }, null, 2)}\n`,
     { mode: 0o600 },
   );
+  // writeFileSync's mode applies only on create; the file holds test tokens either way.
+  chmodSync(outputPath, 0o600);
 
   for (const artifact of artifacts) {
     console.log(

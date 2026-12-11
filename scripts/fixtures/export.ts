@@ -31,16 +31,16 @@ import {
 import { listLocalKeys, type LocalBucket, openLocalBucket } from "./local.ts";
 import { loadWorker, verifyArtifact } from "./verify.ts";
 
-const USAGE = `Usage: bun scripts/fixtures/export.ts [--bundle v1] [--prod-ids FILE] [--synthetic FILE] [--out DIR] [--replace]
+const USAGE = `Usage: bun scripts/fixtures/export.ts [--bundle v1] [--prod-ids FILE] [--synthetic FILE] [--out DIR]
 
 Exports a seed-data bundle to the ${FIXTURES_BUCKET} R2 bucket. Reads ${PROD_BUCKET} (get and
 list only) and this checkout's local R2 for the synthetic ids.
 
-  --bundle NAME     Bundle version to write (default v1). Bundles are immutable without --replace.
+  --bundle NAME     Bundle version to write (default v1). Bundles are immutable: fix one by
+                    exporting the next version, since seeders cache each version forever.
   --prod-ids FILE   Approved production ids, one per line (default scripts/fixtures/prod-ids.txt).
   --synthetic FILE  Synthetic ids from synthetic.ts (default .dev/synthetic.json; skipped if absent).
-  --out DIR         Write bundle.zip and manifest.json to DIR instead of uploading.
-  --replace         Overwrite an existing bundle of the same name.`;
+  --out DIR         Write bundle.zip and manifest.json to DIR instead of uploading.`;
 
 const STORED_TYPES = /^(?:image|video|audio)\/|^application\/(?:pdf|zip)/;
 
@@ -49,7 +49,6 @@ interface Options {
   prodIds: string;
   synthetic: string;
   out: string | null;
-  replace: boolean;
 }
 
 interface ArtifactSnapshot {
@@ -74,7 +73,6 @@ function parseOptions(): Options {
       "prod-ids": { type: "string", default: join(ROOT, "scripts", "fixtures", "prod-ids.txt") },
       synthetic: { type: "string", default: join(ROOT, ".dev", "synthetic.json") },
       out: { type: "string" },
-      replace: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -91,7 +89,6 @@ function parseOptions(): Options {
     prodIds: resolve(values["prod-ids"]),
     synthetic: resolve(values.synthetic),
     out: values.out ? resolve(values.out) : null,
-    replace: values.replace,
   };
 }
 
@@ -219,9 +216,9 @@ async function main(): Promise<void> {
 
     const existing = await rest.list(FIXTURES_BUCKET, prefix);
 
-    if (existing.length > 0 && !options.replace) {
+    if (existing.length > 0) {
       throw new FixtureError(
-        `${FIXTURES_BUCKET}/${prefix} already exists; bundles are immutable. Pick a new --bundle or pass --replace.`,
+        `${FIXTURES_BUCKET}/${prefix} already exists; bundles are immutable, so export the next version.`,
       );
     }
   }

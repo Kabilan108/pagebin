@@ -10,6 +10,8 @@
     "build": "bun run build:linux",
     "build:linux": "bun build ./src/cli.ts --compile --target=bun-linux-x64 --outfile dist/pagebin-linux-x64",
     "deploy": "wrangler deploy",
+    "dev": "bun scripts/dev.ts",
+    "cf": "bun scripts/cf.ts",
     "test": "bun test",
     "typecheck": "tsc -p tsconfig.cli.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "lint": "oxlint --deny-warnings .",
@@ -26,7 +28,7 @@
     "oxfmt": "0.72.0",
     "oxlint": "1.87.0",
     "typescript": "^5.8.3",
-    "wrangler": "^4.18.0"
+    "wrangler": "^4.173.1"
   },
   "dependencies": {
     "highlight.js": "11.11.1",

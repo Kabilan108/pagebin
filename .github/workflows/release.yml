@@ -19,14 +19,22 @@ on:
       - flake.nix
       - flake.lock
       - nix/**
+      - scripts/**
       - wrangler.toml
+      - wrangler.dev.toml
       - .github/workflows/release.yml
+      - .github/workflows/checks.yml
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+
   validate:
     runs-on: ubuntu-latest
     permissions:
@@ -45,18 +53,6 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Check formatting
-        run: bun run format:check
-
-      - name: Lint
-        run: bun run lint
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Test
-        run: bun test
 
       - name: Build Linux x64 binary
         run: |
@@ -134,6 +130,7 @@ jobs:
 
   release:
     needs:
+      - checks
       - validate
       - nix-validate
       - detect-version

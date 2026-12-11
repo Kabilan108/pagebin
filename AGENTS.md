@@ -7,6 +7,7 @@ A Cloudflare Worker (`worker/`) serves artifacts from R2; a Bun CLI (`src/cli.ts
 The default CLI config (`~/.config/pagebin/env`) and the globally installed `pagebin` point at production. Every CLI run names its target:
 
 - Local: `PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>`, or `--endpoint http://127.0.0.1:<port>`.
+- Stage: `PAGEBIN_CONFIG=~/.local/state/pagebin/stages/<name>.env bun src/cli.ts <command>`, the file `bun run stage:up` writes.
 - Run the checkout CLI (`bun src/cli.ts`). The global `pagebin` is only for compatibility checks of an older CLI against a new Worker.
 - `PAGEBIN_ENDPOINT` / `PAGEBIN_PUBLISH_TOKEN` exported in the shell beat the `PAGEBIN_CONFIG` file. Unset them before relying on `.dev/local.env`.
 - The CLI accepts plain `http` only for localhost endpoints and viewer URLs.
@@ -41,7 +42,14 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 - Every merge to `main` deploys the Worker to production through Cloudflare Workers Builds. Publishing a CLI release (version bump, tag, `release.yml`) is separate; the `pagebin-release-deploy` skill covers both.
 - `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request.
 
-<!-- PR C (Worker Previews): add a short "Staging" section directly below this line. -->
+## Staging
+
+`bun run stage:up [name]` deploys this checkout as a Cloudflare Worker Preview of `pagebin`: a temporary copy with its own URL, secrets and sign-in. Reach for it when a check needs the real Cloudflare runtime or R2; `bun run dev` stays the default. Agents run `stage:*` whenever a check needs it, since it touches only Previews and the `pagebin-preview` bucket. `bun run stage:up --help` lists the commands.
+
+- The name defaults to the branch, made DNS-safe. `stage:up` prints the URL and a login link and writes the Stage target's env file (see Targets). Re-running it keeps that file's tokens, so sessions survive a redeploy.
+- Sign in with the printed link or `bun run stage:login`. Google sign-in only works on `admin.page-bin.com`.
+- Previews read only the `[previews]` block in `wrangler.toml`. They all share the `pagebin-preview` bucket, so a branch that changes the stored format points that block at its own bucket. Cron Triggers run on production only.
+- Run `bun run stage:down` when the check is done. Closing a PR deletes the Preview named after its head branch (`preview-cleanup.yml`); Previews under other names stay until `stage:down`.
 
 ## Code invariants
 

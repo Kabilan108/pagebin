@@ -10,6 +10,7 @@
     "tests/file-upload.test.ts",
     "tests/markdown-template.test.ts",
     "tests/seed-fixtures.test.ts",
+    "tests/stage-name.test.ts",
     "package.json"
   ]
 }

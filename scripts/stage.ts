@@ -1,0 +1,678 @@
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { ROOT, WRANGLER_BIN, agentOpPrefix } from "./cloudflare";
+import { stageName, stageNameRefusal } from "./stage-name";
+
+const WORKER_NAME = "pagebin";
+
+const PREVIEW_BUCKET = "pagebin-preview";
+
+const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
+
+const CREDENTIALS_MARKER = "PAGEBIN_STAGE_CLOUDFLARE_LOADED";
+
+const READY_TIMEOUT_MS = 90_000;
+
+const WORKER_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
+
+const MIN_SESSION_SECRET_BYTES = 32;
+
+const PREVIEW_NOT_FOUND = 10025;
+
+const BUCKET_NOT_FOUND = 10006;
+
+const BUCKET_ALREADY_EXISTS = 10004;
+
+const USAGE = `Usage: bun run stage:<up|login|down> [name]
+       bun run stage:list
+
+Temporary Cloudflare Worker Previews of this checkout's Worker, for changes that need real
+Cloudflare. \`bun run dev\` stays the default for everything else.
+
+  stage:up [name]     Create or update the Preview, write its CLI env file, print a login link.
+  stage:login [name]  Mint a fresh one-time login link for the Preview.
+  stage:down [name]   Delete the Preview and its env file. The shared ${PREVIEW_BUCKET} bucket keeps its data.
+  stage:list          List Previews with their age and whether this machine has their env file.
+
+The name defaults to the current branch, made DNS-safe; prod, production and main are refused.
+Env files live in \${XDG_STATE_HOME:-~/.local/state}/pagebin/stages/<name>.env.`;
+
+interface StageSecrets {
+  publishToken: string;
+  sessionSecret: string;
+}
+
+interface StageEnv extends StageSecrets {
+  endpoint: string | null;
+}
+
+interface CloudflareError {
+  code: number;
+  message: string;
+}
+
+interface CloudflareEnvelope<T> {
+  success: boolean;
+  errors?: CloudflareError[];
+  result: T | null;
+  result_info?: { page: number; per_page: number; count: number; total_count?: number };
+}
+
+interface PreviewResource {
+  name: string;
+  urls?: string[];
+  created_on?: string;
+}
+
+interface WranglerPreviewOutput {
+  type?: string;
+  preview_urls?: string[];
+}
+
+function fail(message: string): never {
+  console.error(`stage: ${message}`);
+  process.exit(1);
+}
+
+function note(message: string): void {
+  console.error(`stage: ${message}`);
+}
+
+function stagesDir(): string {
+  const stateHome = process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+
+  return join(stateHome, "pagebin", "stages");
+}
+
+function stageEnvPath(name: string): string {
+  return join(stagesDir(), `${name}.env`);
+}
+
+function readStageEnv(name: string): StageEnv | null {
+  let contents: string;
+
+  try {
+    contents = readFileSync(stageEnvPath(name), "utf8");
+  } catch {
+    return null;
+  }
+
+  const values = new Map<string, string>();
+
+  for (const line of contents.split("\n")) {
+    const match = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+
+    if (match?.[1] && match[2] !== undefined) values.set(match[1], match[2]);
+  }
+
+  const publishToken = values.get("PAGEBIN_PUBLISH_TOKEN") ?? "";
+  const sessionSecret = values.get("PAGEBIN_SESSION_SECRET") ?? "";
+
+  if (!publishToken || Buffer.byteLength(sessionSecret) < MIN_SESSION_SECRET_BYTES) return null;
+
+  return { endpoint: values.get("PAGEBIN_ENDPOINT") || null, publishToken, sessionSecret };
+}
+
+function writeStageEnv(name: string, env: StageEnv): void {
+  const path = stageEnvPath(name);
+  const temporary = `${path}.${process.pid}.tmp`;
+
+  const lines = [
+    `# Written by \`bun run stage:up\`; points the checkout CLI at the "${name}" Worker Preview.`,
+    "# PAGEBIN_SESSION_SECRET is kept so re-running stage:up does not sign anyone out.",
+    ...(env.endpoint ? [`PAGEBIN_ENDPOINT=${env.endpoint}`] : []),
+    `PAGEBIN_PUBLISH_TOKEN=${env.publishToken}`,
+    `PAGEBIN_SESSION_SECRET=${env.sessionSecret}`,
+  ];
+
+  mkdirSync(stagesDir(), { recursive: true, mode: 0o700 });
+  writeFileSync(temporary, `${lines.join("\n")}\n`, { mode: 0o600 });
+  chmodSync(temporary, 0o600);
+  renameSync(temporary, path);
+}
+
+function generateSecrets(): StageSecrets {
+  return {
+    publishToken: `stage-${randomBytes(24).toString("base64url")}`,
+    sessionSecret: randomBytes(32).toString("base64url"),
+  };
+}
+
+function git(...args: string[]): string | null {
+  const result = Bun.spawnSync(["git", ...args], { cwd: ROOT, stderr: "pipe" });
+
+  return result.success ? result.stdout.toString().trim() : null;
+}
+
+function resolveName(requested: string | undefined): string {
+  let source = requested;
+
+  if (source === undefined) {
+    const branch = git("rev-parse", "--abbrev-ref", "HEAD");
+
+    if (!branch || branch === "HEAD") {
+      fail(
+        "cannot take a name from a detached HEAD; pass one, for example `bun run stage:up my-test`.",
+      );
+    }
+
+    source = branch;
+  }
+
+  const name = stageName(source);
+  const refusal = stageNameRefusal(name);
+
+  if (refusal) fail(`refusing Preview name "${name}" (from "${source}"): ${refusal}.`);
+
+  if (name !== source) note(`using Preview name "${name}" for "${source}".`);
+
+  return name;
+}
+
+// The checkout CLI reads only the stage env file: shell overrides and Cloudflare credentials stay out.
+function cliEnv(name: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, PAGEBIN_CONFIG: stageEnvPath(name) };
+
+  for (const key of [
+    "PAGEBIN_ENDPOINT",
+    "PAGEBIN_PUBLISH_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
+    CREDENTIALS_MARKER,
+  ]) {
+    delete env[key];
+  }
+
+  return env;
+}
+
+async function runInherited(
+  argv: string[],
+  env: Record<string, string | undefined> = process.env,
+): Promise<number> {
+  const child = Bun.spawn(argv, { cwd: ROOT, env, stdio: ["inherit", "inherit", "inherit"] });
+
+  const forward = (signal: NodeJS.Signals): void => {
+    // A terminal Ctrl-C already reaches the child through the foreground process group.
+    if (signal === "SIGINT" && process.stdin.isTTY) return;
+
+    child.kill(signal);
+  };
+
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+  for (const signal of signals) process.on(signal, forward);
+
+  try {
+    return await child.exited;
+  } finally {
+    for (const signal of signals) process.off(signal, forward);
+  }
+}
+
+// Re-runs this script under agent-op so every Cloudflare call uses the .env.cloudflare token,
+// the same mechanism as `bun run cf`.
+async function ensureCloudflareCredentials(argv: string[]): Promise<void> {
+  if (process.env[CREDENTIALS_MARKER] === "1") return;
+
+  const prefix = agentOpPrefix();
+
+  if ("error" in prefix) fail(prefix.error);
+
+  const code = await runInherited([...prefix.argv, process.execPath, import.meta.path, ...argv], {
+    ...process.env,
+    [CREDENTIALS_MARKER]: "1",
+  });
+
+  process.exit(code);
+}
+
+async function cloudflareApi<T>(
+  path: string,
+  init: { method?: string; body?: string } = {},
+): Promise<{ status: number; body: CloudflareEnvelope<T> }> {
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+
+  if (!token || !accountId) {
+    fail(
+      "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is missing; .env.cloudflare did not resolve.",
+    );
+  }
+
+  const response = await fetch(`${CLOUDFLARE_API}/accounts/${accountId}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+  });
+
+  // SAFETY: Cloudflare API v4 answers with this envelope; callers check `success` before
+  // reading `result`, and a non-JSON body becomes a failed envelope here.
+  const body = (await response.json().catch(() => ({
+    success: false,
+    errors: [{ code: 0, message: `HTTP ${response.status} with a non-JSON body` }],
+    result: null,
+  }))) as CloudflareEnvelope<T>;
+
+  return { status: response.status, body };
+}
+
+function hasError(body: CloudflareEnvelope<unknown>, code: number): boolean {
+  return body.errors?.some((error) => error.code === code) ?? false;
+}
+
+function apiFailure(action: string, status: number, body: CloudflareEnvelope<unknown>): never {
+  const detail = body.errors?.map((error) => `${error.code} ${error.message}`).join("; ");
+
+  fail(`${action} failed (HTTP ${status}${detail ? `: ${detail}` : ""}).`);
+}
+
+async function ensurePreviewBucket(): Promise<void> {
+  const bucketPath = `/r2/buckets/${PREVIEW_BUCKET}`;
+  const existing = await cloudflareApi(bucketPath);
+
+  if (existing.body.success) return;
+
+  if (!hasError(existing.body, BUCKET_NOT_FOUND)) {
+    apiFailure(`reading R2 bucket ${PREVIEW_BUCKET}`, existing.status, existing.body);
+  }
+
+  const created = await cloudflareApi("/r2/buckets", {
+    method: "POST",
+    body: JSON.stringify({ name: PREVIEW_BUCKET }),
+  });
+
+  if (created.body.success) {
+    note(`created R2 bucket ${PREVIEW_BUCKET}.`);
+  } else if (!hasError(created.body, BUCKET_ALREADY_EXISTS)) {
+    apiFailure(`creating R2 bucket ${PREVIEW_BUCKET}`, created.status, created.body);
+  }
+}
+
+async function previewBucketHasArtifacts(): Promise<boolean> {
+  const { status, body } = await cloudflareApi<unknown[]>(
+    `/r2/buckets/${PREVIEW_BUCKET}/objects?prefix=artifacts/&per_page=1`,
+  );
+
+  if (!body.success) apiFailure(`listing R2 bucket ${PREVIEW_BUCKET}`, status, body);
+
+  return (body.result?.length ?? 0) > 0;
+}
+
+function hasSeedScript(): boolean {
+  // SAFETY: package.json is this repository's manifest; only its optional scripts map is read.
+  const manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+    scripts?: Record<string, string>;
+  };
+
+  return manifest.scripts?.["dev:seed"] !== undefined;
+}
+
+async function seedIfEmpty(): Promise<string> {
+  const seedCommand = "bun run dev:seed --target preview";
+
+  if (await previewBucketHasArtifacts()) {
+    return `${PREVIEW_BUCKET} already holds artifacts, shared by every Preview`;
+  }
+
+  if (!hasSeedScript()) {
+    return `${PREVIEW_BUCKET} is empty; seed it with \`${seedCommand}\` once this checkout has that script`;
+  }
+
+  note(`${PREVIEW_BUCKET} is empty; running ${seedCommand}.`);
+
+  const code = await runInherited([process.execPath, "run", "dev:seed", "--target", "preview"]);
+
+  return code === 0
+    ? `seeded ${PREVIEW_BUCKET} with \`${seedCommand}\``
+    : `\`${seedCommand}\` exited with ${code}; rerun it to seed ${PREVIEW_BUCKET}`;
+}
+
+function previewUrlsFromOutput(outputFile: string): string[] {
+  let contents: string;
+
+  try {
+    contents = readFileSync(outputFile, "utf8");
+  } catch {
+    return [];
+  }
+
+  for (const line of contents.split("\n")) {
+    if (!line.trim()) continue;
+
+    // SAFETY: wrangler writes one JSON object per line to WRANGLER_OUTPUT_FILE_PATH; both fields
+    // read here are optional and checked before use.
+    const entry = JSON.parse(line) as WranglerPreviewOutput;
+
+    if (entry.type === "preview") return entry.preview_urls ?? [];
+  }
+
+  return [];
+}
+
+async function deployPreview(name: string, secrets: StageSecrets): Promise<string[]> {
+  const commit = git("rev-parse", "--short", "HEAD") ?? "unknown";
+  const dirty = git("status", "--porcelain") ? " with uncommitted changes" : "";
+  const workDir = mkdtempSync(join(tmpdir(), "pagebin-stage-"));
+  const secretsFile = join(workDir, "secrets.json");
+  const outputFile = join(workDir, "wrangler-output.ndjson");
+
+  let code: number;
+  let urls: string[] = [];
+
+  try {
+    writeFileSync(
+      secretsFile,
+      JSON.stringify({
+        PAGEBIN_PUBLISH_TOKEN: secrets.publishToken,
+        PAGEBIN_SESSION_SECRET: secrets.sessionSecret,
+      }),
+      { mode: 0o600 },
+    );
+
+    code = await runInherited(
+      [
+        WRANGLER_BIN,
+        "preview",
+        "--config",
+        "wrangler.toml",
+        "--name",
+        name,
+        "--secrets-file",
+        secretsFile,
+        "--message",
+        `stage:up at ${commit}${dirty}`,
+      ],
+      { ...process.env, WRANGLER_OUTPUT_FILE_PATH: outputFile },
+    );
+
+    if (code === 0) urls = previewUrlsFromOutput(outputFile);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+
+  if (code !== 0) fail(`wrangler preview exited with ${code}.`);
+
+  return urls;
+}
+
+// Cloudflare answers /robots.txt with its own 200 on workers.dev hosts that no Worker serves yet,
+// so readiness waits for the Worker's exact body.
+async function waitUntilReady(endpoint: string): Promise<boolean> {
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${endpoint}/robots.txt`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+
+      if (response.ok && (await response.text()) === WORKER_ROBOTS_TXT) return true;
+    } catch {
+      // The Preview hostname is still propagating.
+    }
+
+    await Bun.sleep(2_000);
+  }
+
+  return false;
+}
+
+async function mintLoginLink(name: string): Promise<string | null> {
+  const child = Bun.spawn([process.execPath, join(ROOT, "src", "cli.ts"), "auth", "login-link"], {
+    cwd: ROOT,
+    env: cliEnv(name),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+
+  const output = await new Response(child.stdout).text();
+
+  return (await child.exited) === 0 ? output.trim() : null;
+}
+
+function shellOverrideWarning(): string[] {
+  const overrides = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN"].filter(
+    (key) => process.env[key] !== undefined,
+  );
+
+  return overrides.length > 0
+    ? [
+        `  WARNING     ${overrides.join(", ")} set in this shell override PAGEBIN_CONFIG; unset them before using the env file.`,
+      ]
+    : [];
+}
+
+async function up(requested: string | undefined): Promise<void> {
+  const name = resolveName(requested);
+
+  await ensurePreviewBucket();
+
+  const existing = readStageEnv(name);
+  const secrets = existing ?? generateSecrets();
+
+  note(
+    existing
+      ? `reusing the publish token and session secret from ${stageEnvPath(name)}.`
+      : "generated a new publish token and session secret.",
+  );
+
+  const endpoint = (await deployPreview(name, secrets))[0] ?? null;
+
+  writeStageEnv(name, { ...secrets, endpoint });
+
+  if (!endpoint) {
+    fail(
+      `Preview "${name}" was deployed but has no URL: the ${WORKER_NAME} Worker serves Previews on neither workers.dev nor a custom domain. ` +
+        `Its secrets are saved in ${stageEnvPath(name)}; remove the Preview with \`bun run stage:down ${name}\`.`,
+    );
+  }
+
+  if (!(await waitUntilReady(endpoint))) {
+    fail(
+      `${endpoint}/robots.txt did not serve PageBin's robots.txt within ${READY_TIMEOUT_MS / 1000}s.`,
+    );
+  }
+
+  const data = await seedIfEmpty();
+  const loginLink = await mintLoginLink(name);
+  const envPath = stageEnvPath(name);
+
+  const lines = [
+    "",
+    `PageBin Preview "${name}" ready at ${endpoint}`,
+    `  dashboard   ${endpoint}/  (open the login link first)`,
+    `  login link  ${loginLink ?? "minting failed; run bun run stage:login"}  (single use, two minutes)`,
+    `  CLI config  ${envPath}`,
+    `  publish     PAGEBIN_CONFIG=${envPath} bun src/cli.ts publish page.html`,
+    `  new link    bun run stage:login ${name}`,
+    `  data        ${data}`,
+    `  tear down   bun run stage:down ${name}`,
+    ...shellOverrideWarning(),
+  ];
+
+  console.log(`${lines.join("\n")}\n`);
+
+  if (!loginLink) process.exit(1);
+}
+
+async function login(requested: string | undefined): Promise<void> {
+  const name = resolveName(requested);
+
+  if (!readStageEnv(name)?.endpoint) {
+    fail(`no usable env file at ${stageEnvPath(name)}; run \`bun run stage:up ${name}\` first.`);
+  }
+
+  const loginLink = await mintLoginLink(name);
+
+  if (!loginLink) fail("the checkout CLI could not mint a login link.");
+
+  console.log(loginLink);
+}
+
+async function down(requested: string | undefined): Promise<void> {
+  const name = resolveName(requested);
+
+  const { status, body } = await cloudflareApi(
+    `/workers/workers/${WORKER_NAME}/previews/${encodeURIComponent(name)}`,
+    { method: "DELETE" },
+  );
+
+  if (body.success) {
+    note(`deleted Preview "${name}".`);
+  } else if (status === 404 && hasError(body, PREVIEW_NOT_FOUND)) {
+    note(`no Preview named "${name}" on ${WORKER_NAME}.`);
+  } else {
+    apiFailure(`deleting Preview "${name}"`, status, body);
+  }
+
+  const envPath = stageEnvPath(name);
+
+  if (existsSync(envPath)) {
+    rmSync(envPath);
+    note(`removed ${envPath}.`);
+  }
+
+  note(`the shared ${PREVIEW_BUCKET} bucket keeps its data.`);
+}
+
+async function listPreviews(): Promise<PreviewResource[]> {
+  const previews: PreviewResource[] = [];
+  const perPage = 50;
+
+  for (let page = 1; ; page += 1) {
+    const { status, body } = await cloudflareApi<PreviewResource[]>(
+      `/workers/workers/${WORKER_NAME}/previews?page=${page}&per_page=${perPage}`,
+    );
+
+    if (!body.success) apiFailure(`listing Previews of ${WORKER_NAME}`, status, body);
+
+    const batch = body.result ?? [];
+
+    previews.push(...batch);
+
+    if (batch.length < perPage) return previews;
+  }
+}
+
+function formatAge(createdOn: string | undefined): string {
+  const created = createdOn ? Date.parse(createdOn) : Number.NaN;
+
+  if (Number.isNaN(created)) return "?";
+
+  const minutes = Math.max(0, Math.floor((Date.now() - created) / 60_000));
+
+  if (minutes < 60) return `${minutes}m`;
+
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)}h`;
+
+  return `${Math.floor(minutes / (24 * 60))}d`;
+}
+
+function localEnvNames(): Set<string> {
+  try {
+    return new Set(
+      readdirSync(stagesDir())
+        .filter((file) => file.endsWith(".env"))
+        .map((file) => file.slice(0, -".env".length)),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+async function list(): Promise<void> {
+  const previews = await listPreviews();
+  const localNames = localEnvNames();
+
+  if (previews.length === 0) {
+    console.log(`No Previews on ${WORKER_NAME}.`);
+  } else {
+    const rows = previews.map((preview) => [
+      preview.name,
+      formatAge(preview.created_on),
+      localNames.has(preview.name) ? "yes" : "no",
+      preview.urls?.[0] ?? "(no URL)",
+    ]);
+
+    const header = ["NAME", "AGE", "LOCAL ENV", "URL"];
+
+    const widths = header.map((title, column) =>
+      Math.max(title.length, ...rows.map((row) => row[column]?.length ?? 0)),
+    );
+
+    for (const row of [header, ...rows]) {
+      console.log(
+        row
+          .map((cell, column) => cell.padEnd(widths[column] ?? 0))
+          .join("  ")
+          .trimEnd(),
+      );
+    }
+  }
+
+  const previewNames = new Set(previews.map((preview) => preview.name));
+  const orphaned = [...localNames].filter((name) => !previewNames.has(name)).sort();
+
+  if (orphaned.length > 0) {
+    console.log(
+      `\nEnv files without a Preview (remove with bun run stage:down <name>): ${orphaned.join(", ")}`,
+    );
+  }
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  const [command, ...rest] = argv;
+
+  if (
+    !command ||
+    ["-h", "--help", "help"].includes(command) ||
+    rest.some((arg) => arg === "-h" || arg === "--help")
+  ) {
+    console.log(USAGE);
+    process.exit(command ? 0 : 1);
+  }
+
+  const unknownFlag = rest.find((arg) => arg.startsWith("-"));
+
+  if (unknownFlag) fail(`unknown option ${unknownFlag}.\n\n${USAGE}`);
+
+  if (rest.length > (command === "list" ? 0 : 1)) fail(`too many arguments.\n\n${USAGE}`);
+
+  switch (command) {
+    case "login":
+      return login(rest[0]);
+    case "up":
+      await ensureCloudflareCredentials(argv);
+
+      return up(rest[0]);
+    case "down":
+      await ensureCloudflareCredentials(argv);
+
+      return down(rest[0]);
+    case "list":
+      await ensureCloudflareCredentials(argv);
+
+      return list();
+    default:
+      fail(`unknown command ${command}.\n\n${USAGE}`);
+  }
+}
+
+await main();

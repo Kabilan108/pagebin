@@ -1027,6 +1027,12 @@ describe("Google OIDC PKCE routes", () => {
     expect(await loginHtml(blankSecretEnv, "https://admin.page-bin.com")).not.toContain(
       "Sign in with Google",
     );
+
+    const { env: shortSessionSecretEnv } = createAuthEnv({ PAGEBIN_SESSION_SECRET: "too-short" });
+
+    expect(await loginHtml(shortSessionSecretEnv, "https://admin.page-bin.com")).not.toContain(
+      "Sign in with Google",
+    );
   });
 });
 

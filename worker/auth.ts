@@ -1059,7 +1059,8 @@ export function hasValidSessionSecret(env: AuthEnv): boolean {
 function isGoogleLoginConfigured(env: AuthEnv): boolean {
   return (
     Boolean(env.PAGEBIN_GOOGLE_CLIENT_ID?.trim() && env.PAGEBIN_GOOGLE_CLIENT_SECRET?.trim()) &&
-    hasAdminGoogleAllowlist(env)
+    hasAdminGoogleAllowlist(env) &&
+    hasValidSessionSecret(env)
   );
 }
 

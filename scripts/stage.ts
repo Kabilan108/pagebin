@@ -182,21 +182,22 @@ function resolveName(requested: string | undefined): string {
   return name;
 }
 
-// The checkout CLI reads only the stage env file: shell overrides and Cloudflare credentials stay out.
-function cliEnv(name: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, PAGEBIN_CONFIG: stageEnvPath(name) };
+// direnv can export production PageBin credentials; children see only the stage's own.
+const PAGEBIN_SHELL_KEYS = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN", "PAGEBIN_SESSION_SECRET"];
 
-  for (const key of [
-    "PAGEBIN_ENDPOINT",
-    "PAGEBIN_PUBLISH_TOKEN",
-    "CLOUDFLARE_API_TOKEN",
-    "CLOUDFLARE_ACCOUNT_ID",
-    CREDENTIALS_MARKER,
-  ]) {
-    delete env[key];
-  }
+function childEnv(dropped: string[], added: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...added };
+
+  for (const key of dropped) delete env[key];
 
   return env;
+}
+
+function cliEnv(name: string): NodeJS.ProcessEnv {
+  return childEnv(
+    [...PAGEBIN_SHELL_KEYS, "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", CREDENTIALS_MARKER],
+    { PAGEBIN_CONFIG: stageEnvPath(name) },
+  );
 }
 
 async function runInherited(
@@ -336,7 +337,10 @@ async function seedIfEmpty(): Promise<string> {
 
   note(`${PREVIEW_BUCKET} is empty; running ${seedCommand}.`);
 
-  const code = await runInherited([process.execPath, "run", "dev:seed", "--target", "preview"]);
+  const code = await runInherited(
+    [process.execPath, "run", "dev:seed", "--target", "preview"],
+    childEnv(PAGEBIN_SHELL_KEYS),
+  );
 
   return code === 0
     ? `seeded ${PREVIEW_BUCKET} with \`${seedCommand}\``
@@ -355,9 +359,15 @@ function previewUrlsFromOutput(outputFile: string): string[] {
   for (const line of contents.split("\n")) {
     if (!line.trim()) continue;
 
-    // SAFETY: wrangler writes one JSON object per line to WRANGLER_OUTPUT_FILE_PATH; both fields
-    // read here are optional and checked before use.
-    const entry = JSON.parse(line) as WranglerPreviewOutput;
+    let entry: WranglerPreviewOutput;
+
+    try {
+      // SAFETY: wrangler writes one JSON object per line to WRANGLER_OUTPUT_FILE_PATH; both fields
+      // read here are optional and checked before use.
+      entry = JSON.parse(line) as WranglerPreviewOutput;
+    } catch {
+      continue;
+    }
 
     if (entry.type === "preview") return entry.preview_urls ?? [];
   }
@@ -395,10 +405,11 @@ async function deployPreview(name: string, secrets: StageSecrets): Promise<strin
         name,
         "--secrets-file",
         secretsFile,
+        "--ignore-base-config",
         "--message",
         `stage:up at ${commit}${dirty}`,
       ],
-      { ...process.env, WRANGLER_OUTPUT_FILE_PATH: outputFile },
+      childEnv(PAGEBIN_SHELL_KEYS, { WRANGLER_OUTPUT_FILE_PATH: outputFile }),
     );
 
     if (code === 0) urls = previewUrlsFromOutput(outputFile);
@@ -563,10 +574,16 @@ async function listPreviews(): Promise<PreviewResource[]> {
     if (!body.success) apiFailure(`listing Previews of ${WORKER_NAME}`, status, body);
 
     const batch = body.result ?? [];
+    const total = body.result_info?.total_count;
 
     previews.push(...batch);
 
-    if (batch.length < perPage) return previews;
+    if (
+      batch.length === 0 ||
+      (total === undefined ? batch.length < perPage : previews.length >= total)
+    ) {
+      return previews;
+    }
   }
 }
 

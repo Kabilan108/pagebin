@@ -977,6 +977,57 @@ describe("Google OIDC PKCE routes", () => {
     expect(res.status).toBe(302);
     expect(res.headers.get("Location")).toBe("/auth/login?error=config");
   });
+
+  test("shows the Google button only where Google login is fully configured", async () => {
+    const loginHtml = async (env: TestAuthEnv, origin: string): Promise<string> => {
+      const res = await worker.fetch(new Request(`${origin}/auth/login`), env as never);
+
+      expect(res.status).toBe(200);
+
+      return res.text();
+    };
+
+    const { env: prodEnv } = createAuthEnv();
+    const prodHtml = await loginHtml(prodEnv, "https://admin.page-bin.com");
+
+    expect(prodHtml).toContain('<a class="btn" href="/auth/google">Sign in with Google</a>');
+    expect(prodHtml).toContain("Sign in with your authorized Google account to manage artifacts.");
+
+    const { env: previewEnv } = createAuthEnv({ PAGEBIN_STAGE_ADMIN: "1" });
+
+    for (const key of [
+      "PAGEBIN_GOOGLE_CLIENT_ID",
+      "PAGEBIN_GOOGLE_CLIENT_SECRET",
+      "PAGEBIN_ADMIN_GOOGLE_EMAILS",
+      "PAGEBIN_SESSION_COOKIE_DOMAIN",
+      "PAGEBIN_PUBLIC_ORIGIN",
+      "PAGEBIN_USERCONTENT_ORIGIN",
+    ] as const) {
+      delete previewEnv[key];
+    }
+
+    const previewHtml = await loginHtml(
+      previewEnv,
+      "https://feature-x-pagebin.example.workers.dev",
+    );
+
+    expect(previewHtml).not.toContain("/auth/google");
+    expect(previewHtml).not.toContain("Sign in with Google");
+    expect(previewHtml).toContain("<code>pagebin auth login-link</code>");
+
+    const { env: noAllowlistEnv } = createAuthEnv();
+    delete noAllowlistEnv.PAGEBIN_ADMIN_GOOGLE_EMAILS;
+
+    expect(await loginHtml(noAllowlistEnv, "https://admin.page-bin.com")).not.toContain(
+      "Sign in with Google",
+    );
+
+    const { env: blankSecretEnv } = createAuthEnv({ PAGEBIN_GOOGLE_CLIENT_SECRET: " " });
+
+    expect(await loginHtml(blankSecretEnv, "https://admin.page-bin.com")).not.toContain(
+      "Sign in with Google",
+    );
+  });
 });
 
 describe("single-use login links, staging admin, and origin isolation", () => {

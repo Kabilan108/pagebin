@@ -451,7 +451,10 @@ async function handleAuthLogin(
 
   const hasPasskeys = options?.hasPasskeys ? await options.hasPasskeys() : false;
 
-  return renderLoginPageResponse(errorCode, next, 200, hasPasskeys);
+  return renderLoginPageResponse(errorCode, next, 200, {
+    google: isGoogleLoginConfigured(env),
+    passkeys: hasPasskeys,
+  });
 }
 
 async function handleAuthGoogle(request: Request, env: AuthEnv, url: URL): Promise<Response> {
@@ -585,7 +588,11 @@ async function handleAuthCallback(request: Request, env: AuthEnv, url: URL): Pro
   }
 
   if (!isAllowedAdminGoogleIdentity(claims, env)) {
-    const response = renderLoginPageResponse("unauthorized", "/", 403);
+    const response = renderLoginPageResponse("unauthorized", "/", 403, {
+      google: true,
+      passkeys: false,
+    });
+
     const headers = new Headers(response.headers);
     headers.append("Set-Cookie", clearState);
 
@@ -700,16 +707,38 @@ function loginErrorMessage(code: string | null): string | undefined {
   }
 }
 
+interface LoginMethods {
+  google: boolean;
+  passkeys: boolean;
+}
+
+function loginSubtitle({ google, passkeys }: LoginMethods): string {
+  if (google && passkeys) {
+    return "Sign in with a passkey or your authorized Google account to manage artifacts.";
+  }
+
+  if (google) return "Sign in with your authorized Google account to manage artifacts.";
+
+  if (passkeys) return "Sign in with a passkey to manage artifacts.";
+
+  return "Sign in with a one-time link from <code>pagebin auth login-link</code>.";
+}
+
 function renderLoginPageResponse(
   errorCode: string | null,
   next: string,
   status: number,
-  hasPasskeys = false,
+  methods: LoginMethods,
 ): Response {
+  const hasPasskeys = methods.passkeys;
   const safeError = loginErrorMessage(errorCode);
 
   const googleHref =
     next !== "/" ? `/auth/google?next=${encodeURIComponent(next)}` : "/auth/google";
+
+  const googleButton = methods.google
+    ? `<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>`
+    : "";
 
   const errorBlock = hasPasskeys
     ? `<p class="error" id="loginError" role="alert"${safeError ? "" : " hidden"}>${safeError ? escapeHtml(safeError) : ""}</p>`
@@ -717,16 +746,14 @@ function renderLoginPageResponse(
       ? `<p class="error" role="alert">${escapeHtml(safeError)}</p>`
       : "";
 
-  const subtitle = hasPasskeys
-    ? "Sign in with a passkey or your authorized Google account to manage artifacts."
-    : "Sign in with your authorized Google account to manage artifacts.";
+  const subtitle = loginSubtitle(methods);
 
   const actionsBlock = hasPasskeys
     ? `<div class="actions">
 <button type="button" class="btn btn-primary" id="passkeyBtn" data-next="${escapeHtml(next)}">Sign in with Passkey</button>
-<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>
+${googleButton}
 </div>`
-    : `<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>`;
+    : googleButton;
 
   const passkeyScript = hasPasskeys
     ? `
@@ -1027,6 +1054,13 @@ export function hasValidSessionSecret(env: AuthEnv): boolean {
   }
 
   return new TextEncoder().encode(secret).byteLength >= MIN_SESSION_SECRET_BYTES;
+}
+
+function isGoogleLoginConfigured(env: AuthEnv): boolean {
+  return (
+    Boolean(env.PAGEBIN_GOOGLE_CLIENT_ID?.trim() && env.PAGEBIN_GOOGLE_CLIENT_SECRET?.trim()) &&
+    hasAdminGoogleAllowlist(env)
+  );
 }
 
 export function hasAdminGoogleAllowlist(env: AuthEnv): boolean {

@@ -28,11 +28,15 @@ const CREDENTIALS_MARKER = "PAGEBIN_STAGE_CLOUDFLARE_LOADED";
 
 const READY_TIMEOUT_MS = 90_000;
 
+const REDEPLOY_SETTLE_MS = 20_000;
+
 const WORKER_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
 
 const MIN_SESSION_SECRET_BYTES = 32;
 
 const PREVIEW_NOT_FOUND = 10025;
+
+const WORKER_NOT_FOUND = 10007;
 
 const BUCKET_NOT_FOUND = 10006;
 
@@ -321,9 +325,17 @@ async function previewBucketHasArtifacts(): Promise<boolean> {
   return (body.result?.length ?? 0) > 0;
 }
 
-async function seedIfEmpty(): Promise<string> {
+interface SeedResult {
+  ok: boolean;
+  summary: string;
+}
+
+async function seedIfEmpty(): Promise<SeedResult> {
   if (await previewBucketHasArtifacts()) {
-    return `${PREVIEW_BUCKET} already holds artifacts, shared by every Preview`;
+    return {
+      ok: true,
+      summary: `${PREVIEW_BUCKET} already holds artifacts, shared by every Preview`,
+    };
   }
 
   note(`${PREVIEW_BUCKET} is empty; running ${SEED_COMMAND}.`);
@@ -334,8 +346,11 @@ async function seedIfEmpty(): Promise<string> {
   );
 
   return code === 0
-    ? `seeded ${PREVIEW_BUCKET} with \`${SEED_COMMAND}\``
-    : `\`${SEED_COMMAND}\` exited with ${code}; rerun it to seed ${PREVIEW_BUCKET}`;
+    ? { ok: true, summary: `seeded ${PREVIEW_BUCKET} with \`${SEED_COMMAND}\`` }
+    : {
+        ok: false,
+        summary: `\`${SEED_COMMAND}\` exited with ${code}; rerun it to seed ${PREVIEW_BUCKET}`,
+      };
 }
 
 interface SeededFixture {
@@ -462,26 +477,68 @@ async function deployPreview(name: string, secrets: StageSecrets): Promise<strin
   return urls;
 }
 
+async function servesPageBin(endpoint: string, publishToken: string): Promise<boolean> {
+  const robots = await fetch(`${endpoint}/robots.txt`, { signal: AbortSignal.timeout(5_000) });
+
+  if (!robots.ok || (await robots.text()) !== WORKER_ROBOTS_TXT) return false;
+
+  const artifacts = await fetch(`${endpoint}/api/artifacts`, {
+    headers: { Authorization: `Bearer ${publishToken}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  await artifacts.body?.cancel();
+
+  return artifacts.ok;
+}
+
 // Cloudflare answers /robots.txt with its own 200 on workers.dev hosts that no Worker serves yet,
-// so readiness waits for the Worker's exact body.
-async function waitUntilReady(endpoint: string): Promise<boolean> {
-  const deadline = Date.now() + READY_TIMEOUT_MS;
+// so readiness waits for the Worker's exact body and this run's publish token. After a redeploy,
+// Cloudflare keeps routing some requests to the previous deployment for a while (18s observed), so
+// an updated Preview must answer correctly for an unbroken settle window.
+async function waitUntilReady(
+  endpoint: string,
+  publishToken: string,
+  settleMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + READY_TIMEOUT_MS + settleMs;
+  let healthySince: number | null = null;
 
   while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`${endpoint}/robots.txt`, {
-        signal: AbortSignal.timeout(5_000),
-      });
+    let healthy = false;
 
-      if (response.ok && (await response.text()) === WORKER_ROBOTS_TXT) return true;
+    try {
+      healthy = await servesPageBin(endpoint, publishToken);
     } catch {
       // The Preview hostname is still propagating.
     }
 
-    await Bun.sleep(2_000);
+    if (!healthy) {
+      healthySince = null;
+    } else {
+      healthySince ??= Date.now();
+
+      if (Date.now() - healthySince >= settleMs) return true;
+    }
+
+    await Bun.sleep(1_000);
   }
 
   return false;
+}
+
+async function previewExists(name: string): Promise<boolean> {
+  const { status, body } = await cloudflareApi(
+    `/workers/workers/${STAGE_WORKER}/previews/${encodeURIComponent(name)}`,
+  );
+
+  if (body.success) return true;
+
+  if (status === 404 && (hasError(body, PREVIEW_NOT_FOUND) || hasError(body, WORKER_NOT_FOUND))) {
+    return false;
+  }
+
+  apiFailure(`reading Preview "${name}"`, status, body);
 }
 
 async function mintLoginLink(name: string): Promise<string | null> {
@@ -523,19 +580,24 @@ async function up(requested: string | undefined): Promise<void> {
       : "generated a new publish token and session secret.",
   );
 
+  const settleMs = (await previewExists(name)) ? REDEPLOY_SETTLE_MS : 0;
   const endpoint = (await deployPreview(name, secrets))[0];
 
   if (!endpoint) fail(`wrangler preview reported no URL for Preview "${name}".`);
 
   writeStageEnv(name, { ...secrets, endpoint });
 
-  if (!(await waitUntilReady(endpoint))) {
+  if (settleMs > 0) {
+    note(`waiting until only the new deployment answers (${settleMs / 1000}s settle window).`);
+  }
+
+  if (!(await waitUntilReady(endpoint, secrets.publishToken, settleMs))) {
     fail(
-      `${endpoint}/robots.txt did not serve PageBin's robots.txt within ${READY_TIMEOUT_MS / 1000}s.`,
+      `${endpoint} did not serve PageBin with this run's publish token within ${READY_TIMEOUT_MS / 1000}s.`,
     );
   }
 
-  const data = await seedIfEmpty();
+  const seed = await seedIfEmpty();
   const loginLink = await mintLoginLink(name);
   const envPath = stageEnvPath(name);
 
@@ -547,7 +609,7 @@ async function up(requested: string | undefined): Promise<void> {
     `  CLI config  ${envPath}`,
     `  publish     PAGEBIN_CONFIG=${envPath} bun src/cli.ts publish page.html`,
     `  new link    bun run stage:login ${name}`,
-    `  data        ${data}`,
+    `  data        ${seed.summary}`,
     ...fixtureLines(endpoint),
     `  tear down   bun run stage:down ${name}`,
     ...shellOverrideWarning(),
@@ -555,7 +617,7 @@ async function up(requested: string | undefined): Promise<void> {
 
   console.log(`${lines.join("\n")}\n`);
 
-  if (!loginLink) process.exit(1);
+  if (!loginLink || !seed.ok) process.exit(1);
 }
 
 async function login(requested: string | undefined): Promise<void> {
@@ -582,7 +644,10 @@ async function down(requested: string | undefined): Promise<void> {
 
   if (body.success) {
     note(`deleted Preview "${name}".`);
-  } else if (status === 404 && hasError(body, PREVIEW_NOT_FOUND)) {
+  } else if (
+    status === 404 &&
+    (hasError(body, PREVIEW_NOT_FOUND) || hasError(body, WORKER_NOT_FOUND))
+  ) {
     note(`no Preview named "${name}" on ${STAGE_WORKER}.`);
   } else {
     apiFailure(`deleting Preview "${name}"`, status, body);

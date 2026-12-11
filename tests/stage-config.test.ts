@@ -53,21 +53,32 @@ describe("stageConfigProblems", () => {
     ).toMatch(/\[previews\] binds R2 bucket pagebin-artifacts/);
   });
 
-  test("refuses routes, crons, named environments and production-only vars", () => {
+  test("refuses settings outside the allow-lists and production-only vars", () => {
     const stage = {
       ...safeStage(),
       routes: [{ pattern: "page-bin.com", custom_domain: true }],
       triggers: { crons: ["0 0 * * SUN"] },
       env: { prod: {} },
+      kv_namespaces: [{ binding: "CACHE", id: "prod" }],
       vars: { PAGEBIN_GOOGLE_CLIENT_ID: "x", PAGEBIN_SESSION_COOKIE_DOMAIN: ".page-bin.com" },
     };
 
     expect(stageConfigProblems(stage, PROD)).toEqual([
-      "has routes",
-      "has cron triggers",
-      "defines named environments",
+      "the base config sets routes, which Previews do not allow",
+      "the base config sets triggers, which Previews do not allow",
+      "the base config sets env, which Previews do not allow",
+      "the base config sets kv_namespaces, which Previews do not allow",
       "the base config sets production-only var PAGEBIN_GOOGLE_CLIENT_ID",
       "the base config sets production-only var PAGEBIN_SESSION_COOKIE_DOMAIN",
+    ]);
+  });
+
+  test("refuses bindings and routes added to [previews]", () => {
+    const stage = safeStage();
+    const previews = { ...stage.previews, services: [{ binding: "PROD", service: "pagebin" }] };
+
+    expect(stageConfigProblems({ ...stage, previews }, PROD)).toEqual([
+      "[previews] sets services, which Previews do not allow",
     ]);
   });
 

@@ -19,6 +19,24 @@ const FORBIDDEN_VARS = [
 
 const FORBIDDEN_VAR_PREFIXES = ["PAGEBIN_GOOGLE_", "PAGEBIN_ADMIN_GOOGLE_"];
 
+// Allow-lists, so a new binding type, route, cron or named environment is refused until reviewed.
+const ALLOWED_KEYS = new Set([
+  "name",
+  "main",
+  "compatibility_date",
+  "compatibility_flags",
+  "workers_dev",
+  "preview_urls",
+  "r2_buckets",
+  "vars",
+  "previews",
+  "observability",
+  "build",
+  "assets",
+]);
+
+const ALLOWED_PREVIEW_KEYS = new Set(["r2_buckets", "vars", "observability"]);
+
 interface R2Binding {
   binding?: unknown;
   bucket_name?: unknown;
@@ -33,15 +51,18 @@ interface WranglerConfig extends WorkerSettings {
   name?: unknown;
   main?: unknown;
   compatibility_date?: unknown;
-  route?: unknown;
-  routes?: unknown[];
-  triggers?: { crons?: unknown[] };
   previews?: WorkerSettings;
-  env?: unknown;
 }
 
-function settingsProblems(scope: string, settings: WorkerSettings | undefined): string[] {
-  const problems: string[] = [];
+function settingsProblems(
+  scope: string,
+  settings: WorkerSettings | undefined,
+  allowedKeys: Set<string>,
+): string[] {
+  const problems = Object.keys(settings ?? {})
+    .filter((key) => !allowedKeys.has(key))
+    .map((key) => `${scope} sets ${key}, which Previews do not allow`);
+
   const buckets = settings?.r2_buckets ?? [];
 
   if (buckets.length === 0) problems.push(`${scope} binds no R2 bucket`);
@@ -63,7 +84,10 @@ function settingsProblems(scope: string, settings: WorkerSettings | undefined): 
   return problems;
 }
 
-/** Lists why a stage config could reach production; empty when it is safe to deploy Previews. */
+/**
+ * Lists why a stage config is unsafe for Previews: a production Worker name, a bucket other than
+ * pagebin-preview, a production-only var, or any setting outside the allow-lists. Empty when safe.
+ */
 export function stageConfigProblems(stage: WranglerConfig, prod: WranglerConfig): string[] {
   const problems: string[] = [];
 
@@ -73,20 +97,14 @@ export function stageConfigProblems(stage: WranglerConfig, prod: WranglerConfig)
 
   if (stage.name === prod.name) problems.push(`name matches the production Worker ${prod.name}`);
 
-  if (stage.route !== undefined || (stage.routes?.length ?? 0) > 0) problems.push("has routes");
-
-  if ((stage.triggers?.crons?.length ?? 0) > 0) problems.push("has cron triggers");
-
-  if (stage.env !== undefined) problems.push("defines named environments");
-
   if (stage.main !== prod.main || stage.compatibility_date !== prod.compatibility_date) {
     problems.push(`main or compatibility_date differs from ${PROD_CONFIG}`);
   }
 
   return [
     ...problems,
-    ...settingsProblems("the base config", stage),
-    ...settingsProblems("[previews]", stage.previews),
+    ...settingsProblems("the base config", stage, ALLOWED_KEYS),
+    ...settingsProblems("[previews]", stage.previews, ALLOWED_PREVIEW_KEYS),
   ];
 }
 

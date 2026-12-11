@@ -40,11 +40,11 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 ## Cloudflare and production
 
 - Every merge to `main` deploys the Worker to production through Cloudflare Workers Builds. Publishing a CLI release (version bump, tag, `release.yml`) is separate; the `pagebin-release-deploy` skill covers both.
-- `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request.
+- `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request; `stage:*` (Staging) is the exception.
 
 ## Staging
 
-`bun run stage:up [name]` deploys this checkout as a Cloudflare Worker Preview with its own URL, secrets and sign-in, for checks that need the real Cloudflare runtime or R2; `bun run dev` stays the default. Agents run `stage:*` whenever a check needs it. `stage:up` prints a login link and seeded viewer URLs and writes the Stage env file (see Targets); re-running it keeps that file's tokens. `bun run stage:up --help` lists the commands.
+`bun run stage:up [name]` deploys this checkout as a Cloudflare Worker Preview with its own URL, secrets and sign-in, for checks that need the real Cloudflare runtime or R2; `bun run dev` stays the default. Agents run `stage:*` whenever a check needs it: it touches only Previews of `pagebin-stage` and the `pagebin-preview` bucket. `stage:up` prints a login link and seeded viewer URLs and writes the Stage env file (see Targets); re-running it keeps that file's tokens. `bun run stage:up --help` lists the commands.
 
 - Previews belong to the `pagebin-stage` Worker (`wrangler.stage.toml`), never `pagebin`. Preview URLs need `preview_urls = true` on the parent Worker, which also serves every uploaded version of it at a Version URL with its bindings and secrets.
 - All Previews share the single `pagebin-preview` bucket, which `stage:up` seeds when it is empty.

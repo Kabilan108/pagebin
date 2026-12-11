@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # Previews live under this dedicated parent Worker (wrangler.stage.toml), never the production pagebin Worker.
+      STAGE_WORKER: pagebin-stage
 
     steps:
       # The name rule comes from the default branch, so a pull request cannot change which Preview it deletes.
@@ -56,7 +59,7 @@ jobs:
           response=$(mktemp)
           code=$(curl -sS -o "${response}" -w '%{http_code}' -X DELETE \
             -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/pagebin/previews/${name}")
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/workers/${STAGE_WORKER}/previews/${name}")
 
           if [ "${code}" = "200" ]; then
             echo "Deleted Preview ${name}."

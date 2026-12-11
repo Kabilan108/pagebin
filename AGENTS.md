@@ -44,12 +44,12 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 
 ## Staging
 
-`bun run stage:up [name]` deploys this checkout as a Cloudflare Worker Preview of `pagebin`: a temporary copy with its own URL, secrets and sign-in. Reach for it when a check needs the real Cloudflare runtime or R2; `bun run dev` stays the default. Agents run `stage:*` whenever a check needs it, since it touches only Previews and the `pagebin-preview` bucket. `bun run stage:up --help` lists the commands.
+`bun run stage:up [name]` deploys this checkout as a Cloudflare Worker Preview with its own URL, secrets and sign-in, for checks that need the real Cloudflare runtime or R2; `bun run dev` stays the default. Agents run `stage:*` whenever a check needs it. `stage:up` prints a login link and seeded viewer URLs and writes the Stage env file (see Targets); re-running it keeps that file's tokens. `bun run stage:up --help` lists the commands.
 
-- The name defaults to the branch, made DNS-safe. `stage:up` prints the URL and a login link and writes the Stage target's env file (see Targets). Re-running it keeps that file's tokens, so sessions survive a redeploy.
-- Sign in with the printed link or `bun run stage:login`. Google sign-in only works on `admin.page-bin.com`.
-- Previews read only the `[previews]` block in `wrangler.toml`. They all share the `pagebin-preview` bucket, so a branch that changes the stored format points that block at its own bucket. Cron Triggers run on production only.
-- Run `bun run stage:down` when the check is done. Closing a PR deletes the Preview named after its head branch (`preview-cleanup.yml`); Previews under other names stay until `stage:down`.
+- Previews belong to the `pagebin-stage` Worker (`wrangler.stage.toml`), never `pagebin`. Preview URLs need `preview_urls = true` on the parent Worker, which also serves every uploaded version of it at a Version URL with its bindings and secrets.
+- All Previews share the single `pagebin-preview` bucket, which `stage:up` seeds when it is empty.
+- Crons don't run on Previews, so expired artifacts and login-link records pile up; `bun run dev:seed --target preview --reset` restores the clean fixture bundle.
+- `bun run stage:down` removes a Preview when the check is done. Closing a PR deletes the Preview named after its head branch (`preview-cleanup.yml`).
 
 ## Code invariants
 

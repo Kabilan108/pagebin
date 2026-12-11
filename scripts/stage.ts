@@ -14,11 +14,13 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ROOT, WRANGLER_BIN, agentOpPrefix } from "./cloudflare";
+import { PREVIEW_BUCKET, fixturesStateFile, isJsonObject } from "./fixtures/lib.ts";
+import { STAGE_CONFIG, STAGE_WORKER, checkStageConfig } from "./stage-config";
 import { stageName, stageNameRefusal } from "./stage-name";
 
-const WORKER_NAME = "pagebin";
+const SEED_COMMAND = "bun run dev:seed --target preview";
 
-const PREVIEW_BUCKET = "pagebin-preview";
+const FIXTURE_SAMPLE_SIZE = 2;
 
 const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
 
@@ -39,8 +41,9 @@ const BUCKET_ALREADY_EXISTS = 10004;
 const USAGE = `Usage: bun run stage:<up|login|down> [name]
        bun run stage:list
 
-Temporary Cloudflare Worker Previews of this checkout's Worker, for changes that need real
-Cloudflare. \`bun run dev\` stays the default for everything else.
+Temporary Cloudflare Worker Previews of this checkout, under the ${STAGE_WORKER} Worker
+(${STAGE_CONFIG}), for changes that need real Cloudflare. \`bun run dev\` stays the default
+for everything else.
 
   stage:up [name]     Create or update the Preview, write its CLI env file, print a login link.
   stage:login [name]  Mint a fresh one-time login link for the Preview.
@@ -56,7 +59,7 @@ interface StageSecrets {
 }
 
 interface StageEnv extends StageSecrets {
-  endpoint: string | null;
+  endpoint: string;
 }
 
 interface CloudflareError {
@@ -118,12 +121,15 @@ function readStageEnv(name: string): StageEnv | null {
     if (match?.[1] && match[2] !== undefined) values.set(match[1], match[2]);
   }
 
+  const endpoint = values.get("PAGEBIN_ENDPOINT") ?? "";
   const publishToken = values.get("PAGEBIN_PUBLISH_TOKEN") ?? "";
   const sessionSecret = values.get("PAGEBIN_SESSION_SECRET") ?? "";
 
-  if (!publishToken || Buffer.byteLength(sessionSecret) < MIN_SESSION_SECRET_BYTES) return null;
+  if (!endpoint || !publishToken || Buffer.byteLength(sessionSecret) < MIN_SESSION_SECRET_BYTES) {
+    return null;
+  }
 
-  return { endpoint: values.get("PAGEBIN_ENDPOINT") || null, publishToken, sessionSecret };
+  return { endpoint, publishToken, sessionSecret };
 }
 
 function writeStageEnv(name: string, env: StageEnv): void {
@@ -133,7 +139,7 @@ function writeStageEnv(name: string, env: StageEnv): void {
   const lines = [
     `# Written by \`bun run stage:up\`; points the checkout CLI at the "${name}" Worker Preview.`,
     "# PAGEBIN_SESSION_SECRET is kept so re-running stage:up does not sign anyone out.",
-    ...(env.endpoint ? [`PAGEBIN_ENDPOINT=${env.endpoint}`] : []),
+    `PAGEBIN_ENDPOINT=${env.endpoint}`,
     `PAGEBIN_PUBLISH_TOKEN=${env.publishToken}`,
     `PAGEBIN_SESSION_SECRET=${env.sessionSecret}`,
   ];
@@ -315,27 +321,12 @@ async function previewBucketHasArtifacts(): Promise<boolean> {
   return (body.result?.length ?? 0) > 0;
 }
 
-function hasSeedScript(): boolean {
-  // SAFETY: package.json is this repository's manifest; only its optional scripts map is read.
-  const manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
-    scripts?: Record<string, string>;
-  };
-
-  return manifest.scripts?.["dev:seed"] !== undefined;
-}
-
 async function seedIfEmpty(): Promise<string> {
-  const seedCommand = "bun run dev:seed --target preview";
-
   if (await previewBucketHasArtifacts()) {
     return `${PREVIEW_BUCKET} already holds artifacts, shared by every Preview`;
   }
 
-  if (!hasSeedScript()) {
-    return `${PREVIEW_BUCKET} is empty; seed it with \`${seedCommand}\` once this checkout has that script`;
-  }
-
-  note(`${PREVIEW_BUCKET} is empty; running ${seedCommand}.`);
+  note(`${PREVIEW_BUCKET} is empty; running ${SEED_COMMAND}.`);
 
   const code = await runInherited(
     [process.execPath, "run", "dev:seed", "--target", "preview"],
@@ -343,8 +334,55 @@ async function seedIfEmpty(): Promise<string> {
   );
 
   return code === 0
-    ? `seeded ${PREVIEW_BUCKET} with \`${seedCommand}\``
-    : `\`${seedCommand}\` exited with ${code}; rerun it to seed ${PREVIEW_BUCKET}`;
+    ? `seeded ${PREVIEW_BUCKET} with \`${SEED_COMMAND}\``
+    : `\`${SEED_COMMAND}\` exited with ${code}; rerun it to seed ${PREVIEW_BUCKET}`;
+}
+
+interface SeededFixture {
+  id: string;
+  title: string;
+  testToken: string;
+}
+
+function isLiveFixture(value: unknown): value is SeededFixture {
+  return (
+    isJsonObject(value) &&
+    typeof value.id === "string" &&
+    typeof value.title === "string" &&
+    typeof value.testToken === "string" &&
+    value.expiry !== "past"
+  );
+}
+
+// dev:seed records each fixture's test token; a couple of them become viewer URLs on this Preview.
+function fixtureLines(endpoint: string): string[] {
+  const path = fixturesStateFile("preview");
+
+  let artifacts: unknown[] = [];
+
+  try {
+    const state: unknown = JSON.parse(readFileSync(path, "utf8"));
+
+    if (isJsonObject(state) && Array.isArray(state.artifacts)) artifacts = state.artifacts;
+  } catch {
+    // No fixture record on this machine yet.
+  }
+
+  const fixtures = artifacts.filter(isLiveFixture);
+
+  if (fixtures.length === 0) {
+    return [`  fixtures    no fixture tokens on this machine; \`${SEED_COMMAND}\` writes ${path}`];
+  }
+
+  return [
+    `  fixtures    test tokens for every seeded artifact are in ${path}`,
+    ...fixtures
+      .slice(0, FIXTURE_SAMPLE_SIZE)
+      .map(
+        (fixture) =>
+          `              ${endpoint}/p/${fixture.id}/${fixture.testToken}  ${fixture.title}`,
+      ),
+  ];
 }
 
 function previewUrlsFromOutput(outputFile: string): string[] {
@@ -400,7 +438,9 @@ async function deployPreview(name: string, secrets: StageSecrets): Promise<strin
         WRANGLER_BIN,
         "preview",
         "--config",
-        "wrangler.toml",
+        STAGE_CONFIG,
+        "--worker-name",
+        STAGE_WORKER,
         "--name",
         name,
         "--secrets-file",
@@ -483,16 +523,11 @@ async function up(requested: string | undefined): Promise<void> {
       : "generated a new publish token and session secret.",
   );
 
-  const endpoint = (await deployPreview(name, secrets))[0] ?? null;
+  const endpoint = (await deployPreview(name, secrets))[0];
+
+  if (!endpoint) fail(`wrangler preview reported no URL for Preview "${name}".`);
 
   writeStageEnv(name, { ...secrets, endpoint });
-
-  if (!endpoint) {
-    fail(
-      `Preview "${name}" was deployed but has no URL: the ${WORKER_NAME} Worker serves Previews on neither workers.dev nor a custom domain. ` +
-        `Its secrets are saved in ${stageEnvPath(name)}; remove the Preview with \`bun run stage:down ${name}\`.`,
-    );
-  }
 
   if (!(await waitUntilReady(endpoint))) {
     fail(
@@ -513,6 +548,7 @@ async function up(requested: string | undefined): Promise<void> {
     `  publish     PAGEBIN_CONFIG=${envPath} bun src/cli.ts publish page.html`,
     `  new link    bun run stage:login ${name}`,
     `  data        ${data}`,
+    ...fixtureLines(endpoint),
     `  tear down   bun run stage:down ${name}`,
     ...shellOverrideWarning(),
   ];
@@ -525,7 +561,7 @@ async function up(requested: string | undefined): Promise<void> {
 async function login(requested: string | undefined): Promise<void> {
   const name = resolveName(requested);
 
-  if (!readStageEnv(name)?.endpoint) {
+  if (!readStageEnv(name)) {
     fail(`no usable env file at ${stageEnvPath(name)}; run \`bun run stage:up ${name}\` first.`);
   }
 
@@ -540,14 +576,14 @@ async function down(requested: string | undefined): Promise<void> {
   const name = resolveName(requested);
 
   const { status, body } = await cloudflareApi(
-    `/workers/workers/${WORKER_NAME}/previews/${encodeURIComponent(name)}`,
+    `/workers/workers/${STAGE_WORKER}/previews/${encodeURIComponent(name)}`,
     { method: "DELETE" },
   );
 
   if (body.success) {
     note(`deleted Preview "${name}".`);
   } else if (status === 404 && hasError(body, PREVIEW_NOT_FOUND)) {
-    note(`no Preview named "${name}" on ${WORKER_NAME}.`);
+    note(`no Preview named "${name}" on ${STAGE_WORKER}.`);
   } else {
     apiFailure(`deleting Preview "${name}"`, status, body);
   }
@@ -568,10 +604,10 @@ async function listPreviews(): Promise<PreviewResource[]> {
 
   for (let page = 1; ; page += 1) {
     const { status, body } = await cloudflareApi<PreviewResource[]>(
-      `/workers/workers/${WORKER_NAME}/previews?page=${page}&per_page=${perPage}`,
+      `/workers/workers/${STAGE_WORKER}/previews?page=${page}&per_page=${perPage}`,
     );
 
-    if (!body.success) apiFailure(`listing Previews of ${WORKER_NAME}`, status, body);
+    if (!body.success) apiFailure(`listing Previews of ${STAGE_WORKER}`, status, body);
 
     const batch = body.result ?? [];
     const total = body.result_info?.total_count;
@@ -618,7 +654,7 @@ async function list(): Promise<void> {
   const localNames = localEnvNames();
 
   if (previews.length === 0) {
-    console.log(`No Previews on ${WORKER_NAME}.`);
+    console.log(`No Previews on ${STAGE_WORKER}.`);
   } else {
     const rows = previews.map((preview) => [
       preview.name,
@@ -671,6 +707,12 @@ async function main(): Promise<void> {
   if (unknownFlag) fail(`unknown option ${unknownFlag}.\n\n${USAGE}`);
 
   if (rest.length > (command === "list" ? 0 : 1)) fail(`too many arguments.\n\n${USAGE}`);
+
+  const configProblems = checkStageConfig(ROOT);
+
+  if (configProblems.length > 0) {
+    fail(`refusing to use ${STAGE_CONFIG}: ${configProblems.join("; ")}.`);
+  }
 
   switch (command) {
     case "login":

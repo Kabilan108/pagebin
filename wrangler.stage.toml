@@ -1,0 +1,40 @@
+# Parent Worker for Worker Previews (`bun run stage:*`); it never takes a production deploy.
+# Preview URLs need `preview_urls = true`, which also serves every uploaded version of the parent
+# at a Version URL. Keeping Previews off the production `pagebin` Worker keeps prod versions,
+# bindings and secrets off workers.dev. Bind only pagebin-preview here, never pagebin-artifacts.
+name = "pagebin-stage"
+main = "worker/index.ts"
+compatibility_date = "2024-11-01"
+workers_dev = false
+preview_urls = true
+
+[[r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "pagebin-preview"
+
+[vars]
+PAGEBIN_MAX_BYTES = "10485760"
+PAGEBIN_CAPABILITY_KEY_VERSION = "v1"
+PAGEBIN_STAGE_ADMIN = "1"
+
+[[previews.r2_buckets]]
+binding = "ARTIFACTS"
+bucket_name = "pagebin-preview"
+
+[previews.vars]
+PAGEBIN_MAX_BYTES = "10485760"
+PAGEBIN_CAPABILITY_KEY_VERSION = "v1"
+PAGEBIN_STAGE_ADMIN = "1"
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[build]
+command = "bun run scripts/build-pdf-viewer.ts"
+watch_dir = ["worker", "scripts", "shared", "assets"]
+
+[assets]
+directory = "./dist/worker-assets"
+binding = "ASSETS"
+run_worker_first = true

@@ -21,7 +21,14 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 - Local QA uses `wrangler.dev.toml`. The production `wrangler.toml` routes custom domains, which turns localhost requests into misleading 421s.
 - Run wrangler from `node_modules` (`bunx wrangler`, `bun run dev`, `bun run cf`). The nix devshell's `wrangler` can lag the version in `package.json`.
 
-<!-- PR B (seed data): add a short "Seed data" section directly below this line. -->
+## Seed data
+
+`bun run dev:seed --target local` loads the fixture bundle (copies of chosen production artifacts plus synthetic edge cases) into this checkout's local R2. A running `bun run dev` serves it without a restart. It prints each id with its test viewer token and writes them, with viewer URLs, to `.dev/fixtures.json`. Seed whenever a check needs realistic data; `--reset` first drops everything published locally.
+
+- `--target preview` loads the `pagebin-preview` bucket for Worker Previews and writes `~/.local/state/pagebin/fixtures/preview.json`. Preview thumbnails lack R2 custom metadata, so the dashboard regenerates them.
+- Bundles live in the private `pagebin-fixtures` bucket, never in git, because the repo is public. The first run downloads through `agent-op` and caches under `~/.cache/pagebin/fixtures/`.
+- Fixtures answer only to their test tokens; production viewer URLs never open them. Expired fixtures return 404 by design.
+- A new bundle: run `bun scripts/fixtures/synthetic.ts` against a running `bun run dev`, then `bun scripts/fixtures/export.ts --bundle v2`. Export only reads `pagebin-artifacts`, and every fixture write path refuses that bucket. Ids added to `scripts/fixtures/prod-ids.txt` need the maintainer's approval before export.
 
 ## Checks
 

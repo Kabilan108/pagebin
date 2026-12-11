@@ -48,7 +48,7 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 
 - Previews belong to the `pagebin-stage` Worker (`wrangler.stage.toml`), never `pagebin`. Preview URLs need `preview_urls = true` on the parent Worker, which also serves every uploaded version of it at a Version URL with its bindings and secrets.
 - All Previews share the single `pagebin-preview` bucket, which `stage:up` seeds when it is empty.
-- Crons don't run on Previews, so expired artifacts and login-link records pile up; `bun run dev:seed --target preview --reset` restores the clean fixture bundle.
+- Crons don't run on Previews, so expired and test artifacts pile up in that bucket; `bun run dev:seed --target preview --reset` restores the clean fixture bundle.
 - `bun run stage:down` removes a Preview when the check is done. Closing a PR deletes the Preview named after its head branch (`preview-cleanup.yml`).
 
 ## Code invariants

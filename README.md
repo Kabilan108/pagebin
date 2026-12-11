@@ -199,10 +199,10 @@ Create a Google OAuth web client with `https://admin.page-bin.com/auth/callback`
 
 After signing in, register passkeys and create revocable API keys in the dashboard. API keys carry `publish` and/or `admin` scopes and are stored as hashes in R2. For Android app association, optionally set `PAGEBIN_ANDROID_ASSETLINKS` to a JSON array of Digital Asset Links statements.
 
-The custom domains are declared in `wrangler.toml`; `workers.dev` and preview URLs are disabled. Deploy with:
+The custom domains are declared in `wrangler.toml`; `workers.dev` and preview URLs are disabled. Merging to `main` deploys through Cloudflare Workers Builds. To deploy by hand with the maintainer's 1Password-backed Cloudflare credentials:
 
 ```bash
-direnv exec . bun run deploy
+bun run cf -- deploy
 ```
 
 After deployment, smoke-test publish with `--verify`, dashboard authentication, link recovery, reissue revocation, host isolation, and deletion.
@@ -241,17 +241,22 @@ Wrangler builds the reader assets before local development and deployment with `
 Install dependencies and the local commit hook after cloning:
 
 ```bash
-direnv exec . bun install --frozen-lockfile
-direnv exec . prek install
+bun install --frozen-lockfile
+prek install
 ```
 
-`direnv exec . prek run --all-files` runs formatting checks, lint, TypeScript
+`prek run --all-files` runs formatting checks, lint, TypeScript
 typechecking, and the full Bun test suite. The installed pre-commit hook runs all
-four checks before each commit. The release workflow also runs these checks on
-relevant pushes to `main`.
+four checks before each commit. CI runs the same checks on every pull request and
+on relevant pushes to `main`.
 
-Use `direnv exec . bun run format` to apply Oxfmt formatting and
-`direnv exec . bun run lint:fix` for safe Oxlint fixes. Lint warnings fail the check.
+Use `bun run format` to apply Oxfmt formatting and
+`bun run lint:fix` for safe Oxlint fixes. Lint warnings fail the check.
+
+`bun run dev` starts the Worker locally on a free port with throwaway credentials
+and writes `.dev/local.env`; point the checkout CLI at it with
+`PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>`. Run `bun run dev --help`
+for options.
 
 The generic [anti-slop rules](https://github.com/dmmulroy/anti-slop) are vendored
 under `tools/oxlint/anti-slop`, with their source revision and licenses. PageBin

@@ -1,11 +1,42 @@
-# PageBin repository guidance
+# PageBin
 
-- Run production deploys with `direnv exec . bun run deploy`; `nix develop` provides tools but does not load the repo's `.envrc`. Never print or inspect `.envrc` in tool output. This deploys the Worker only; publishing a CLI release is a separate workflow.
-- Every push to `main` also auto-deploys the Worker to production via the Cloudflare Workers Builds GitHub integration (the "Workers Builds: pagebin" PR check) — merging a PR ships it immediately. "Cutting a release" (version bump, tag, `release.yml`) publishes the CLI binary only.
-- `nix/package.nix` (the `callPackage` derivation behind both `packages` and `overlays.default` in `flake.nix`) interpolates runtime dependency versions from `package.json` into fetchzip URLs but pins hardcoded sha256 hashes: bumping argparse/highlight.js/js-yaml/marked breaks the `nix-validate` CI check until the matching hash is updated. Verify with `nix build .#pagebin` before pushing a dep bump.
-- `.envrc` exports a real `PAGEBIN_ENDPOINT`/`PAGEBIN_PUBLISH_TOKEN`. Any test, probe, or CLI invocation that omits an explicit `--endpoint`/env override silently targets production under direnv.
-- Launch local Worker QA with `wrangler.dev.toml`, not the production config: `bunx wrangler dev --config wrangler.dev.toml --port 8790 --var PAGEBIN_PUBLISH_TOKEN:test-publish-token --var PAGEBIN_PUBLIC_ORIGIN:http://127.0.0.1:8790`. Production custom-domain routing can otherwise turn localhost requests into misleading 421 responses.
-- The dashboard at `/` only renders for hostnames in `PAGEBIN_DEV_ADMIN_HOSTNAMES` (wrangler.dev.toml lists jacurutu's only); other hosts fall through to the branded artifact 404. On another machine, pass its Tailscale IP via `--var` for both that allowlist and `PAGEBIN_PUBLIC_ORIGIN`, and share dev URLs by IP — `.ts.net` MagicDNS names are HSTS-preloaded, so browsers force HTTPS against plain-HTTP wrangler.
-- CLI tests use `Bun.serve({ port: 0 })`; restricted sandboxes can report `EADDRINUSE` for every server test when local socket binding is denied. Retry with localhost binding permission before diagnosing a port conflict.
-- Keep the Markdown renderer dynamically imported from the CLI so non-Markdown startup stays fast. Use the renderer's parsed `hasMermaid` result as the sandbox/runtime source of truth; fence regexes diverge on nested and documented code blocks.
-- Dashboard and authenticated-list metadata reads share a six-worker pool per R2 list page. Malformed metadata is skipped, while R2 `get()` and body-read failures must propagate so transient storage failures are not silently hidden.
+A Cloudflare Worker (`worker/`) serves artifacts from R2; a Bun CLI (`src/cli.ts`) publishes them. `worker/AGENTS.md` and `tests/AGENTS.md` hold area rules.
+
+## Targets
+
+The default CLI config (`~/.config/pagebin/env`) and the globally installed `pagebin` point at production. Every CLI run names its target:
+
+- Local: `PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>`, or `--endpoint http://127.0.0.1:<port>`.
+- Run the checkout CLI (`bun src/cli.ts`). The global `pagebin` is only for compatibility checks of an older CLI against a new Worker.
+- `PAGEBIN_ENDPOINT` / `PAGEBIN_PUBLISH_TOKEN` exported in the shell beat the `PAGEBIN_CONFIG` file. Unset them before relying on `.dev/local.env`.
+- The CLI accepts plain `http` only for localhost endpoints and viewer URLs.
+
+## Local dev loop
+
+`bun run dev` starts the Worker with `wrangler.dev.toml` on a free port and prints a ready banner once `/robots.txt` answers. It mints a random publish token and session secret per run and writes them as `.dev/local.env` (gitignored). `--port N` fixes the port; `bun run dev --help` lists the rest.
+
+- One server per checkout: `.wrangler/state` (local R2) and `.dev/local.env` belong to the checkout, and a second `bun run dev` there refuses to start. Parallel servers run from separate worktrees.
+- The dashboard at `/` skips sign-in on `localhost`, `127.0.0.1`, `::1` and hosts in `PAGEBIN_DEV_ADMIN_HOSTNAMES`; other hosts fall through to the branded artifact 404. `bun src/cli.ts auth login-link` mints a one-time link (two-minute expiry) for exercising the sign-in flow itself.
+- `--tailnet` binds to `tailscale ip -4`, sets that IP as the public origin and dev-admin host, and relays `127.0.0.1:<port>` to it so `.dev/local.env` keeps a localhost endpoint. Minted viewer URLs carry the IP, which the CLI rejects as a target, so pass it artifact IDs. Share dev URLs by IP: `.ts.net` names are HSTS-preloaded, so browsers force HTTPS against plain-HTTP wrangler.
+- Local QA uses `wrangler.dev.toml`. The production `wrangler.toml` routes custom domains, which turns localhost requests into misleading 421s.
+- Run wrangler from `node_modules` (`bunx wrangler`, `bun run dev`, `bun run cf`). The nix devshell's `wrangler` can lag the version in `package.json`.
+
+<!-- PR B (seed data): add a short "Seed data" section directly below this line. -->
+
+## Checks
+
+- `checks.yml` runs `format:check`, `lint`, `typecheck` and `test` on every pull request. On pushes to `main` that touch code, `release.yml` calls the same workflow alongside `nix-validate`, and both gate the CLI release.
+- `nix/package.nix` interpolates runtime dependency versions from `package.json` into fetchzip URLs but pins their sha256 hashes. Bumping argparse, highlight.js, js-yaml or marked breaks `nix-validate` until the hash is updated; run `nix build .#pagebin` before pushing a dependency bump.
+- CLI tests use `Bun.serve({ port: 0 })`. When every server test reports `EADDRINUSE`, the sandbox is denying local socket binding: retry with localhost binding permission before suspecting a port conflict.
+
+## Cloudflare and production
+
+- Every merge to `main` deploys the Worker to production through Cloudflare Workers Builds. Publishing a CLI release (version bump, tag, `release.yml`) is separate; the `pagebin-release-deploy` skill covers both.
+- `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request.
+
+<!-- PR C (Worker Previews): add a short "Staging" section directly below this line. -->
+
+## Code invariants
+
+- Keep the Markdown renderer dynamically imported from the CLI so non-Markdown startup stays fast. The renderer's parsed `hasMermaid` result is the source of truth for sandbox and runtime choices; fence regexes diverge on nested and documented code blocks.
+- Dashboard and authenticated-list metadata reads share a six-worker pool per R2 list page. Malformed metadata is skipped; R2 `get()` and body-read failures propagate, so transient storage failures stay visible.

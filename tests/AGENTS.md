@@ -1,5 +1,5 @@
-# Test guidance
+# Tests
 
-- When reproducing CLI failures against an in-process fake worker, never use `spawnSync`: it blocks the event loop that `Bun.serve` runs on and deadlocks. Spawn the CLI async, as the harness does.
-- The update endpoint treats a missing `Content-Length` header as over-limit; hand-rolled probe requests must set it explicitly.
-- Always pass an explicit `--endpoint` when spawning the CLI in tests — omitting it makes the test depend on (and potentially hit) the real endpoint direnv exports from `.envrc`.
+- Spawn the CLI asynchronously, as the harness in `cli.test.ts` does. `spawnSync` blocks the event loop that the in-process fake Worker (`Bun.serve`) runs on, and the test deadlocks.
+- Pass an explicit `--endpoint` on every spawned CLI and point `PAGEBIN_CONFIG` at a throwaway path, as the top of `cli.test.ts` does. Otherwise the CLI falls back to `~/.config/pagebin/env`, which targets production.
+- The update endpoint treats a missing `Content-Length` header as over the size limit, so hand-rolled probe requests set it explicitly.

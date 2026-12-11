@@ -7,6 +7,7 @@ A Cloudflare Worker (`worker/`) serves artifacts from R2; a Bun CLI (`src/cli.ts
 The default CLI config (`~/.config/pagebin/env`) and the globally installed `pagebin` point at production. Every CLI run names its target:
 
 - Local: `PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>`, or `--endpoint http://127.0.0.1:<port>`.
+- Stage: `PAGEBIN_CONFIG=~/.local/state/pagebin/stages/<name>.env bun src/cli.ts <command>`, the file `bun run stage:up` writes.
 - Run the checkout CLI (`bun src/cli.ts`). The global `pagebin` is only for compatibility checks of an older CLI against a new Worker.
 - `PAGEBIN_ENDPOINT` / `PAGEBIN_PUBLISH_TOKEN` exported in the shell beat the `PAGEBIN_CONFIG` file. Unset them before relying on `.dev/local.env`.
 - The CLI accepts plain `http` only for localhost endpoints and viewer URLs.
@@ -39,9 +40,16 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 ## Cloudflare and production
 
 - Every merge to `main` deploys the Worker to production through Cloudflare Workers Builds. Publishing a CLI release (version bump, tag, `release.yml`) is separate; the `pagebin-release-deploy` skill covers both.
-- `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request.
+- `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request; `stage:*` (Staging) is the exception.
 
-<!-- PR C (Worker Previews): add a short "Staging" section directly below this line. -->
+## Staging
+
+`bun run stage:up [name]` deploys this checkout as a Cloudflare Worker Preview with its own URL, secrets and sign-in, for checks that need the real Cloudflare runtime or R2; `bun run dev` stays the default. Agents run `stage:*` whenever a check needs it: it touches only Previews of `pagebin-stage` and the `pagebin-preview` bucket. `stage:up` prints a login link and seeded viewer URLs and writes the Stage env file (see Targets); re-running it keeps that file's tokens. `bun run stage:up --help` lists the commands.
+
+- Previews belong to the `pagebin-stage` Worker (`wrangler.stage.toml`), never `pagebin`. Preview URLs need `preview_urls = true` on the parent Worker, which also serves every uploaded version of it at a Version URL with its bindings and secrets.
+- All Previews share the single `pagebin-preview` bucket, which `stage:up` seeds when it is empty.
+- Crons don't run on Previews, so expired and test artifacts pile up in that bucket; `bun run dev:seed --target preview --reset` restores the clean fixture bundle.
+- `bun run stage:down` removes a Preview when the check is done. Closing a PR deletes the Preview named after its head branch (`preview-cleanup.yml`).
 
 ## Code invariants
 

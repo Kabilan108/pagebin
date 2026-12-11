@@ -5,6 +5,7 @@
   },
   "include": [
     "src/**/*.ts",
+    "scripts/**/*.ts",
     "tests/cli.test.ts",
     "tests/file-upload.test.ts",
     "tests/markdown-template.test.ts",

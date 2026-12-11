@@ -1,0 +1,260 @@
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const ROOT = resolve(import.meta.dir, "..");
+
+const DEV_DIR = join(ROOT, ".dev");
+
+const LOCAL_ENV_PATH = join(DEV_DIR, "local.env");
+
+const LOCK_PATH = join(DEV_DIR, "dev.lock");
+
+const WRANGLER_BIN = join(ROOT, "node_modules", ".bin", "wrangler");
+
+const READY_TIMEOUT_MS = 120_000;
+
+const USAGE = `Usage: bun run dev [--port N] [--tailnet] [-- <extra wrangler dev args>]
+
+Starts the Worker locally with wrangler.dev.toml and writes .dev/local.env for the checkout CLI.
+
+  --port N     Listen on port N (default: a free port).
+  --tailnet    Bind to this machine's Tailscale IPv4 so other tailnet devices can open it.
+  -h, --help   Show this help.`;
+
+interface DevOptions {
+  port: number | null;
+  tailnet: boolean;
+  wranglerArgs: string[];
+}
+
+interface DevLock {
+  pid: number;
+  origin: string;
+}
+
+function fail(message: string): never {
+  console.error(`dev: ${message}`);
+  process.exit(1);
+}
+
+function parseOptions(argv: string[]): DevOptions {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      port: { type: "string" },
+      tailnet: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+
+  if (values.help) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+
+  let port: number | null = null;
+
+  if (values.port !== undefined) {
+    port = Number(values.port);
+
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      fail(`--port must be an integer between 1 and 65535, got ${values.port}.`);
+    }
+  }
+
+  return { port, tailnet: values.tailnet, wranglerArgs: positionals };
+}
+
+function tailscaleIPv4(): string {
+  const result = Bun.spawnSync(["tailscale", "ip", "-4"], { stderr: "pipe" });
+  const ip = result.stdout.toString().trim().split("\n")[0]?.trim() ?? "";
+
+  if (!result.success || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    fail(`--tailnet needs a Tailscale IPv4; \`tailscale ip -4\` returned "${ip}".`);
+  }
+
+  return ip;
+}
+
+function freePort(hostname: string): number {
+  const listener = Bun.listen({ hostname, port: 0, socket: { data() {} } });
+  const { port } = listener;
+
+  listener.stop(true);
+
+  return port;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLock(): DevLock | null {
+  let contents: string;
+
+  try {
+    contents = readFileSync(LOCK_PATH, "utf8");
+  } catch {
+    return null;
+  }
+
+  const match = /^(\d+) (\S+)$/.exec(contents.trim());
+
+  return match?.[1] && match[2] ? { pid: Number(match[1]), origin: match[2] } : null;
+}
+
+function claimCheckout(origin: string): void {
+  const existing = readLock();
+
+  if (existing && existing.pid !== process.pid && isProcessAlive(existing.pid)) {
+    fail(
+      `another \`bun run dev\` (pid ${existing.pid}) already serves this checkout at ${existing.origin}. ` +
+        "Stop it first, or run the second server from a separate worktree; both would share .wrangler/state and .dev/local.env.",
+    );
+  }
+
+  mkdirSync(DEV_DIR, { recursive: true });
+  writeFileSync(LOCK_PATH, `${process.pid} ${origin}\n`);
+}
+
+function writeLocalEnv(origin: string, publishToken: string): void {
+  writeFileSync(
+    LOCAL_ENV_PATH,
+    `# Written by \`bun run dev\`; points the checkout CLI at the local Worker.\nPAGEBIN_ENDPOINT=${origin}\nPAGEBIN_PUBLISH_TOKEN=${publishToken}\n`,
+    { mode: 0o600 },
+  );
+  chmodSync(LOCAL_ENV_PATH, 0o600);
+}
+
+function releaseCheckout(): void {
+  if (readLock()?.pid === process.pid) {
+    rmSync(LOCK_PATH, { force: true });
+  }
+}
+
+async function waitUntilReady(origin: string, child: Bun.Subprocess): Promise<boolean> {
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+
+  while (Date.now() < deadline && child.exitCode === null) {
+    try {
+      const response = await fetch(`${origin}/robots.txt`);
+
+      if (response.ok) return true;
+    } catch {
+      // The listener is not up yet.
+    }
+
+    await Bun.sleep(500);
+  }
+
+  return false;
+}
+
+function printBanner(origin: string, tailnet: boolean): void {
+  const envOverrides = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN"].filter(
+    (key) => process.env[key] !== undefined,
+  );
+
+  const lines = [
+    "",
+    `PageBin dev ready at ${origin}`,
+    `  dashboard   ${origin}/ (sign in with a login link)`,
+    "  CLI config  .dev/local.env",
+    "  publish     PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts publish page.html",
+    "  login link  PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts auth login-link",
+    "  R2 state    .wrangler/state (this checkout only)",
+  ];
+
+  if (tailnet) {
+    lines.push(
+      `  tailnet     share ${origin} by IP; .ts.net names are HSTS-preloaded and force HTTPS`,
+    );
+  }
+
+  if (envOverrides.length > 0) {
+    lines.push(
+      `  WARNING     ${envOverrides.join(", ")} set in this shell override PAGEBIN_CONFIG; unset them before using .dev/local.env.`,
+    );
+  }
+
+  console.log(`${lines.join("\n")}\n`);
+}
+
+async function main(): Promise<void> {
+  const options = parseOptions(process.argv.slice(2));
+
+  if (!existsSync(WRANGLER_BIN)) {
+    fail("project-local wrangler is missing; run `bun install` first.");
+  }
+
+  const host = options.tailnet ? tailscaleIPv4() : "127.0.0.1";
+  const port = options.port ?? freePort(host);
+  const inspectorPort = freePort("127.0.0.1");
+  const origin = `http://${host}:${port}`;
+  const publishToken = `dev-${randomBytes(18).toString("base64url")}`;
+  const sessionSecret = randomBytes(32).toString("base64url");
+
+  claimCheckout(origin);
+  writeLocalEnv(origin, publishToken);
+
+  const vars = [
+    `PAGEBIN_PUBLISH_TOKEN:${publishToken}`,
+    `PAGEBIN_SESSION_SECRET:${sessionSecret}`,
+    `PAGEBIN_PUBLIC_ORIGIN:${origin}`,
+  ];
+
+  if (options.tailnet) {
+    vars.push(`PAGEBIN_DEV_ADMIN_HOSTNAMES:${host}`);
+  }
+
+  const child = Bun.spawn(
+    [
+      WRANGLER_BIN,
+      "dev",
+      "--config",
+      "wrangler.dev.toml",
+      "--ip",
+      host,
+      "--port",
+      String(port),
+      "--inspector-port",
+      String(inspectorPort),
+      ...vars.flatMap((value) => ["--var", value]),
+      ...options.wranglerArgs,
+    ],
+    { cwd: ROOT, stdio: ["inherit", "inherit", "inherit"] },
+  );
+
+  const forward = (signal: NodeJS.Signals): void => {
+    child.kill(signal);
+  };
+
+  process.on("SIGINT", forward);
+  process.on("SIGTERM", forward);
+  process.on("SIGHUP", forward);
+  process.on("exit", releaseCheckout);
+
+  void waitUntilReady(origin, child).then((ready) => {
+    if (ready) {
+      printBanner(origin, options.tailnet);
+    } else if (child.exitCode === null) {
+      console.error(`dev: ${origin}/robots.txt did not answer within ${READY_TIMEOUT_MS / 1000}s.`);
+    }
+  });
+
+  const exitCode = await child.exited;
+
+  releaseCheckout();
+  process.exit(exitCode);
+}
+
+await main();

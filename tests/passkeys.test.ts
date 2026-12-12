@@ -2364,7 +2364,11 @@ describe("worker WebAuthn passkeys end-to-end integration", () => {
   });
 
   test("renders /auth/login Passkey button only when passkeys exist with strict CSP, and exposes dashboard modal", async () => {
-    const { env } = createWorkerEnv();
+    const { env } = createWorkerEnv({
+      PAGEBIN_GOOGLE_CLIENT_ID: "pagebin-google-client.apps.googleusercontent.com",
+      PAGEBIN_GOOGLE_CLIENT_SECRET: "google-client-secret-value",
+    });
+
     const cookie = await mintAdminCookieHeader(env);
 
     // No passkeys registered -> button and inline script omitted, zero-script CSP preserved.
@@ -2430,6 +2434,17 @@ describe("worker WebAuthn passkeys end-to-end integration", () => {
     expect(withHtml).toContain("Sign in with Passkey");
     expect(withHtml).toContain("Sign in with Google");
     expect(withHtml).toContain('data-next="/?view=media"');
+
+    const passkeyOnlyHtml = await (
+      await worker.fetch(new Request("https://admin.page-bin.com/auth/login"), {
+        ...env,
+        PAGEBIN_GOOGLE_CLIENT_ID: undefined,
+      } as never)
+    ).text();
+
+    expect(passkeyOnlyHtml).toContain("Sign in with Passkey");
+    expect(passkeyOnlyHtml).not.toContain("Sign in with Google");
+    expect(passkeyOnlyHtml).toContain("Sign in with a passkey to manage artifacts.");
 
     // Open-redirect next param is sanitized to "/" in data-next.
     const maliciousNextRes = await worker.fetch(

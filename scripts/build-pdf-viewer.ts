@@ -48,6 +48,23 @@ replaceOnce("...apiParams,", "...apiParams,\n      isEvalSupported: false,");
 
 files[viewerPath] = new TextEncoder().encode(viewer);
 
+const viewerHtmlPath = "web/viewer.html";
+
+const viewerHtml = new TextDecoder().decode(files[viewerHtmlPath]);
+
+const viewerScriptTag = '<script src="viewer.mjs" type="module"></script>';
+
+if (viewerHtml.split(viewerScriptTag).length !== 2) {
+  throw new Error(`PDF.js viewer.html patch no longer matches: ${viewerScriptTag}`);
+}
+
+files[viewerHtmlPath] = new TextEncoder().encode(
+  viewerHtml.replace(
+    viewerScriptTag,
+    `<link rel="stylesheet" href="pagebin-citations.css" />\n  ${viewerScriptTag}\n  <script src="pagebin-citations.mjs" type="module"></script>`,
+  ),
+);
+
 const output = "dist/worker-assets/pdfjs";
 
 // Keep the directory intact: Wrangler may rebuild while another preview is serving it.
@@ -60,10 +77,29 @@ for (const [path, bytes] of Object.entries(files)) {
   await writeFile(target, bytes);
 }
 
+const citationBundle = await Bun.build({
+  entrypoints: ["assets/pdf-citations.mjs"],
+  target: "browser",
+  format: "esm",
+  minify: false,
+});
+
+if (!citationBundle.success || citationBundle.outputs.length !== 1) {
+  throw new Error(
+    `Failed to build PDF citation module: ${citationBundle.logs.map((log) => log.message).join("; ")}`,
+  );
+}
+
+await writeFile(join(output, "web/pagebin-citations.mjs"), await citationBundle.outputs[0]!.text());
+
+await copyFile("assets/pdf-citations.css", join(output, "web/pagebin-citations.css"));
+
 const logoTarget = "dist/worker-assets/icons/pagebin.svg";
 
 await mkdir(dirname(logoTarget), { recursive: true });
 
 await copyFile("assets/pagebin.svg", logoTarget);
 
-console.log(`Prepared PDF.js ${version} with PDF scripting disabled and copied pagebin.svg.`);
+console.log(
+  `Prepared PDF.js ${version} with PDF scripting disabled, citation layer, and copied pagebin.svg.`,
+);

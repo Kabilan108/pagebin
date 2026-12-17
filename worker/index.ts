@@ -24,6 +24,17 @@ import {
   type AuthEnv,
   type SessionPayload,
 } from "./auth";
+import {
+  citationNotFound,
+  citationObjectKey,
+  createPublisherCitations,
+  deletePublisherCitation,
+  getPublisherCitations,
+  getViewerCitations,
+  isCitationObjectKey,
+  type CitationArtifact,
+} from "./citations";
+import { type PdfCitationsViewerConfig } from "./citations-ui";
 import { dashboardHtml } from "./dashboard";
 import {
   DASHBOARD_INDEX_KEY,
@@ -396,7 +407,8 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   const publicVersionPath =
     /^\/api\/artifacts\/[^/]+\/(?:versions?|rollback)\/[^/]+$/.test(url.pathname) ||
     /^\/api\/artifacts\/[^/]+\/manifest\/[^/]+(?:\/v\/[1-9]\d*)?$/.test(url.pathname) ||
-    isPublicReviewRequest(request, url.pathname);
+    isPublicReviewRequest(request, url.pathname) ||
+    isPublicCitationRequest(request, url.pathname);
 
   if (
     hostname === "page-bin.com" &&
@@ -440,6 +452,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   const reviewResponse = await routeReviewRequest(request, env, url, hostname);
 
   if (reviewResponse) return reviewResponse;
+
+  const citationResponse = await routeCitationRequest(request, env, url, hostname);
+
+  if (citationResponse) return citationResponse;
 
   const manifestMatch = /^\/api\/artifacts\/([^/]+)\/manifest\/([^/]+)(?:\/v\/([1-9]\d*))?$/.exec(
     url.pathname,
@@ -3098,6 +3114,113 @@ function reviewArtifact(env: Env, metadata: ArtifactMetadata): ReviewArtifact {
   };
 }
 
+function isPublicCitationRequest(request: Request, pathname: string): boolean {
+  return request.method === "GET" && /^\/api\/artifacts\/[^/]+\/citations\/[^/]+$/.test(pathname);
+}
+
+function isPdfEntry(entry: ArtifactVersion): boolean {
+  return entrypointFile(entry)?.contentType === "application/pdf";
+}
+
+function citationArtifact(env: Env, metadata: ArtifactMetadata): CitationArtifact {
+  return {
+    id: metadata.id,
+    filename: metadata.filename,
+    title: metadata.attributes.title ?? metadata.filename,
+    version: artifactHead(metadata).version,
+    versions: metadata.versions.map((version) => version.version),
+    isLive: async () => {
+      const stored = await readStoredMetadata(env, metadata.id);
+
+      return Boolean(
+        stored &&
+        !stored.metadata.deletedAt &&
+        (!stored.metadata.expiresAt || Date.now() < Date.parse(stored.metadata.expiresAt)),
+      );
+    },
+    isDeleted: async () => {
+      const stored = await readStoredMetadata(env, metadata.id);
+
+      return !stored || Boolean(stored.metadata.deletedAt);
+    },
+  };
+}
+
+async function routeCitationRequest(
+  request: Request,
+  env: Env,
+  url: URL,
+  hostname: string,
+): Promise<Response | null> {
+  const collectionMatch = /^\/api\/artifacts\/([^/]+)\/citations$/.exec(url.pathname);
+
+  if (collectionMatch && (request.method === "GET" || request.method === "POST")) {
+    if (!(await isAuthorized(request, env))) {
+      return json({ error: "Unauthorized." }, 401);
+    }
+
+    const id = decodePathSegment(collectionMatch[1]);
+
+    if (!id || !isValidId(id)) return citationNotFound();
+
+    const stored = await readStoredMetadata(env, id);
+
+    if (!stored || stored.metadata.deletedAt) return citationNotFound();
+
+    if (!isPdfEntry(artifactHead(stored.metadata))) {
+      return json({ error: "Citations are only supported for PDF artifacts." }, 400);
+    }
+
+    const artifact = citationArtifact(env, stored.metadata);
+
+    if (request.method === "GET") return getPublisherCitations(env, artifact);
+
+    return createPublisherCitations(request, env, artifact);
+  }
+
+  const itemMatch = /^\/api\/artifacts\/([^/]+)\/citations\/([^/]+)$/.exec(url.pathname);
+
+  if (!itemMatch) return null;
+
+  if (request.method === "DELETE") {
+    if (!(await isAuthorized(request, env))) {
+      return json({ error: "Unauthorized." }, 401);
+    }
+
+    const id = decodePathSegment(itemMatch[1]);
+    const citeId = decodePathSegment(itemMatch[2]);
+
+    if (!id || !isValidId(id) || !citeId) return citationNotFound();
+
+    const stored = await readStoredMetadata(env, id);
+
+    if (!stored || stored.metadata.deletedAt) return citationNotFound();
+
+    if (!isPdfEntry(artifactHead(stored.metadata))) {
+      return json({ error: "Citations are only supported for PDF artifacts." }, 400);
+    }
+
+    return deletePublisherCitation(env, citationArtifact(env, stored.metadata), citeId);
+  }
+
+  if (request.method === "GET") {
+    if (hostname === "api.page-bin.com") return misdirected();
+
+    const id = decodePathSegment(itemMatch[1]);
+    const token = decodePathSegment(itemMatch[2]);
+
+    if (!id || !token) return citationNotFound();
+
+    const metadata = await readAuthorizedMetadata(env, id, token);
+
+    if (!metadata || !metadata.versions.some(isPdfEntry)) return citationNotFound();
+
+    return getViewerCitations(request, env, citationArtifact(env, metadata));
+  }
+
+  return null;
+}
+
 function decodePathSegment(value: string | undefined): string | null {
   if (!value) return null;
 
@@ -3126,6 +3249,8 @@ async function cleanupExpiredArtifacts(env: Env): Promise<void> {
           await cleanupExpiredArtifact(env, object.key);
         } else if (isReviewObjectKey(object.key)) {
           await cleanupRetiredReview(env, object.key);
+        } else if (isCitationObjectKey(object.key)) {
+          await cleanupRetiredCitations(env, object.key);
         } else if (isArtifactContentKey(object.key)) {
           await cleanupOrphanedContent(env, object);
         }
@@ -3144,6 +3269,16 @@ async function cleanupRetiredReview(env: Env, key: string): Promise<void> {
   const id = key.split("/").at(-2);
 
   if (!id || reviewObjectKey(id) !== key) return;
+
+  const stored = await readStoredMetadata(env, id);
+
+  if (!stored || stored.metadata.deletedAt) await env.ARTIFACTS.delete(key);
+}
+
+async function cleanupRetiredCitations(env: Env, key: string): Promise<void> {
+  const id = key.split("/").at(-2);
+
+  if (!id || citationObjectKey(id) !== key) return;
 
   const stored = await readStoredMetadata(env, id);
 
@@ -3417,6 +3552,19 @@ async function serveArtifactViewer(
   const isLive =
     kind === "document" && Boolean(watchLeaseUntil && Date.parse(watchLeaseUntil) > Date.now());
 
+  const isPdf = isPdfEntry(entry);
+  const viewerBasePath = `/p/${encodeURIComponent(id)}/${encodeURIComponent(token)}`;
+
+  const pdfCitations: PdfCitationsViewerConfig | null = isPdf
+    ? {
+        id,
+        token,
+        version: entry.version,
+        basePath: pinned ? `${viewerBasePath}/v/${entry.version}` : viewerBasePath,
+        apiPath: `/api/artifacts/${encodeURIComponent(id)}/citations/${encodeURIComponent(token)}`,
+      }
+    : null;
+
   return withRefreshedSessionCookie(
     text(
       renderDocumentViewerHtml({
@@ -3433,6 +3581,7 @@ async function serveArtifactViewer(
         allowLive: kind === "document",
         isOwner,
         review: reviewViewerConfig(metadata, entry, token, frameOrigin),
+        pdfCitations,
         contentHtml,
         isFileFallback,
       }),

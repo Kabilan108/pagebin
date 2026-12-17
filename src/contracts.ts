@@ -1,3 +1,12 @@
+import {
+  CITATION_LIMITS,
+  type CitationRect,
+  type PdfCitation,
+  type PdfCitationInput,
+  isValidCitationId,
+  isValidPageNumber,
+  normalizeCitationRect,
+} from "../shared/citations";
 import { type ContentFile, validPath, FILE_COUNT_LIMIT } from "../shared/content";
 import {
   type DecisionControl,
@@ -210,6 +219,39 @@ export interface DeleteReviewCommentResponse {
 export interface LoginLinkResponse {
   url: string;
   expiresAt: string;
+}
+
+export interface CitationsListResponse {
+  id: string;
+  version: number;
+  title: string;
+  filename: string;
+  citations: PdfCitation[];
+  rev?: number;
+}
+
+export interface CreateCitationResponse {
+  id: string;
+  version: number;
+  citation: PdfCitation;
+  rev?: number;
+}
+
+export interface CreateBatchCitationsResponse {
+  id: string;
+  version: number;
+  citations: PdfCitation[];
+  rev?: number;
+}
+
+export interface BatchCitationsRequest {
+  citations: PdfCitationInput[];
+}
+
+export interface DeleteCitationResponse {
+  deleted: true;
+  id: string;
+  rev?: number;
 }
 
 // This module validates untrusted JSON at the CLI's API and receipt boundaries.
@@ -689,6 +731,97 @@ function isLoginLinkResponse(value: unknown): value is LoginLinkResponse {
   return isObject(value) && isHttpUrl(value.url) && isDate(value.expiresAt);
 }
 
+function isCitationRectContract(value: unknown): value is CitationRect {
+  return (
+    isObject(value) &&
+    typeof value.page === "number" &&
+    typeof value.x === "number" &&
+    typeof value.y === "number" &&
+    typeof value.w === "number" &&
+    typeof value.h === "number" &&
+    normalizeCitationRect({
+      page: value.page,
+      x: value.x,
+      y: value.y,
+      w: value.w,
+      h: value.h,
+    }) !== null
+  );
+}
+
+function isPdfCitationContract(value: unknown): value is PdfCitation {
+  return (
+    isObject(value) &&
+    isString(value.id) &&
+    isValidCitationId(value.id) &&
+    isRevision(value.version) &&
+    isDate(value.createdAt) &&
+    isDate(value.updatedAt) &&
+    (value.page === undefined ||
+      (typeof value.page === "number" && isValidPageNumber(value.page))) &&
+    (value.endPage === undefined ||
+      (typeof value.endPage === "number" && isValidPageNumber(value.endPage))) &&
+    (value.quote === undefined ||
+      (isString(value.quote) && value.quote.length <= CITATION_LIMITS.quote)) &&
+    (value.prefix === undefined ||
+      (isString(value.prefix) && value.prefix.length <= CITATION_LIMITS.context)) &&
+    (value.suffix === undefined ||
+      (isString(value.suffix) && value.suffix.length <= CITATION_LIMITS.context)) &&
+    (value.label === undefined ||
+      (isString(value.label) && value.label.length <= CITATION_LIMITS.label)) &&
+    (value.note === undefined ||
+      (isString(value.note) && value.note.length <= CITATION_LIMITS.note)) &&
+    (value.rects === undefined ||
+      (Array.isArray(value.rects) &&
+        value.rects.length <= CITATION_LIMITS.rects &&
+        value.rects.every(isCitationRectContract)))
+  );
+}
+
+function isCitationsListResponse(value: unknown): value is CitationsListResponse {
+  return (
+    isObject(value) &&
+    isId(value.id) &&
+    isRevision(value.version) &&
+    isString(value.title) &&
+    isString(value.filename) &&
+    Array.isArray(value.citations) &&
+    value.citations.every(isPdfCitationContract) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
+function isCreateCitationResponse(value: unknown): value is CreateCitationResponse {
+  return (
+    isObject(value) &&
+    isId(value.id) &&
+    isRevision(value.version) &&
+    isPdfCitationContract(value.citation) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
+function isCreateBatchCitationsResponse(value: unknown): value is CreateBatchCitationsResponse {
+  return (
+    isObject(value) &&
+    isId(value.id) &&
+    isRevision(value.version) &&
+    Array.isArray(value.citations) &&
+    value.citations.every(isPdfCitationContract) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
+function isDeleteCitationResponse(value: unknown): value is DeleteCitationResponse {
+  return (
+    isObject(value) &&
+    value.deleted === true &&
+    isString(value.id) &&
+    isValidCitationId(value.id) &&
+    (value.rev === undefined || isSize(value.rev))
+  );
+}
+
 // Older Workers omit review settings; they predate both toggles, so review was on in owner mode.
 function withReviewDefaults<T extends { review: boolean; reviewMode: ReviewMode }>(value: T): T {
   return { ...value, review: value.review ?? true, reviewMode: value.reviewMode ?? "owner" };
@@ -767,5 +900,67 @@ export function parseDeleteReviewCommentResponse(value: unknown): DeleteReviewCo
 
 export function parseLoginLinkResponse(value: unknown): LoginLinkResponse {
   return parseContract(value, isLoginLinkResponse, "login link response");
+}
+
+export function parseCitationsListResponse(value: unknown): CitationsListResponse {
+  return parseContract(value, isCitationsListResponse, "citations list response");
+}
+
+export function parseCreateCitationResponse(value: unknown): CreateCitationResponse {
+  return parseContract(value, isCreateCitationResponse, "create citation response");
+}
+
+export function parseCreateBatchCitationsResponse(value: unknown): CreateBatchCitationsResponse {
+  return parseContract(value, isCreateBatchCitationsResponse, "create batch citations response");
+}
+
+function isPdfCitationInputContract(value: unknown): value is PdfCitationInput {
+  if (!isObject(value)) return false;
+
+  const page = value.page;
+  const endPage = value.endPage;
+  const rects = value.rects;
+
+  if (page !== undefined && (typeof page !== "number" || !isValidPageNumber(page))) return false;
+
+  if (endPage !== undefined && (typeof endPage !== "number" || !isValidPageNumber(endPage)))
+    return false;
+
+  if (value.quote !== undefined && !isString(value.quote)) return false;
+
+  if (value.prefix !== undefined && !isString(value.prefix)) return false;
+
+  if (value.suffix !== undefined && !isString(value.suffix)) return false;
+
+  if (value.label !== undefined && !isString(value.label)) return false;
+
+  if (value.note !== undefined && !isString(value.note)) return false;
+
+  if (
+    rects !== undefined &&
+    (!Array.isArray(rects) ||
+      rects.length > CITATION_LIMITS.rects ||
+      !rects.every(isCitationRectContract))
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+export function parseBatchCitationsInput(value: unknown): BatchCitationsRequest | null {
+  const items = Array.isArray(value)
+    ? value
+    : isObject(value) && Array.isArray(value.citations)
+      ? value.citations
+      : null;
+
+  if (!items || !items.every(isPdfCitationInputContract)) return null;
+
+  return { citations: items };
+}
+
+export function parseDeleteCitationResponse(value: unknown): DeleteCitationResponse {
+  return parseContract(value, isDeleteCitationResponse, "delete citation response");
 }
 // oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type

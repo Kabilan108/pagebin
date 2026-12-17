@@ -1,3 +1,9 @@
+import {
+  type PdfCitationsViewerConfig,
+  PDF_CITATIONS_CSS,
+  pdfCitationsButtonHtml,
+  pdfCitationsStageHtml,
+} from "./citations-ui";
 import { harnessBrand } from "./icons";
 import { escapeScriptText } from "./review-frame";
 import {
@@ -27,6 +33,7 @@ export interface DocumentViewerOptions {
   allowLive?: boolean;
   isOwner: boolean;
   review: ReviewViewerConfig | null;
+  pdfCitations?: PdfCitationsViewerConfig | null;
   contentHtml: string;
   isFileFallback?: boolean;
 }
@@ -213,13 +220,15 @@ function versionMenuHtml(options: DocumentViewerOptions, basePath: string): stri
   return `<details class="pb-dd" id="pagebin-dd"><summary${pinned ? ' class="pb-pinned"' : ""}>${label}${CHEVRON_ICON}</summary><div class="pb-version-menu">${rows}</div></details>`;
 }
 
-function copyScript(path: string | null): string {
+function copyScript(path: string | null, includeLocationSuffix = false): string {
+  const suffix = includeLocationSuffix ? " + location.search + location.hash" : "";
+
   return `
 const pagebinCopyPath = ${path === null ? "location.pathname" : escapeScriptText(JSON.stringify(path))};
 const pagebinCopyButton = document.getElementById("pagebin-copy");
 let pagebinCopyTimer;
 pagebinCopyButton.addEventListener("click", async () => {
-  const url = location.origin + pagebinCopyPath;
+  const url = location.origin + pagebinCopyPath${suffix};
   let copied = false;
   try {
     await navigator.clipboard.writeText(url);
@@ -393,7 +402,13 @@ export function renderDocumentViewerHtml(options: DocumentViewerOptions): string
       ? `<span id="pagebin-live" class="pb-live" title="${escapeHtml(LIVE_TITLE)}"></span>`
       : "";
 
-  const { review, contentHtml } = options;
+  const { review, pdfCitations, contentHtml } = options;
+
+  const stageHtml = review
+    ? reviewStageHtml(contentHtml, review)
+    : pdfCitations
+      ? pdfCitationsStageHtml(contentHtml, pdfCitations)
+      : contentHtml;
 
   return `<!doctype html>
 <html lang="en">
@@ -403,18 +418,18 @@ export function renderDocumentViewerHtml(options: DocumentViewerOptions): string
 <meta name="robots" content="noindex,nofollow,noarchive">
 <title>${escapeHtml(pageTitle)}</title>
 ${FAVICON_LINK}
-<style>${review ? REVIEW_CSS : ""}${VIEWER_CSS}${DOCUMENT_CSS}${options.isFileFallback ? FILE_CSS : ""}</style>
+<style>${review ? REVIEW_CSS : ""}${VIEWER_CSS}${DOCUMENT_CSS}${pdfCitations ? PDF_CITATIONS_CSS : ""}${options.isFileFallback ? FILE_CSS : ""}</style>
 </head>
 <body>
 <header class="pagebin-bar">
 <div class="pb-identity">${liveDot}<span class="pb-doc-title" title="${escapeHtml(titleTooltip)}">${escapeHtml(title)}</span>${agentHtml(options.agent)}</div>
-<div class="pb-actions">${versionMenuHtml(options, basePath)}${review ? reviewCountButtonHtml() : ""}${copyButtonHtml()}</div>
+<div class="pb-actions">${versionMenuHtml(options, basePath)}${review ? reviewCountButtonHtml() : ""}${pdfCitations ? pdfCitationsButtonHtml() : ""}${copyButtonHtml()}</div>
 </header>
-<main class="pb-viewer-stage">${review ? reviewStageHtml(contentHtml, review) : contentHtml}</main>
+<main class="pb-viewer-stage">${stageHtml}</main>
 ${options.isOwner ? '<div class="pb-viewer-toast" id="pagebin-viewer-toast" role="status"></div>' : ""}
 <script>
 (() => {
-${copyScript(copyPath)}${versionMenuScript(options, basePath)}${viewerRevisionPollScript(options)}
+${copyScript(copyPath, Boolean(pdfCitations))}${versionMenuScript(options, basePath)}${viewerRevisionPollScript(options)}
 })();
 </script>
 </body>

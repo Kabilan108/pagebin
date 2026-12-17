@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0 - 2026-12-17
+
+- Added PDF excerpt citations: agents can create saved citations with `pagebin cite <target>` (single or `--batch`), list them with `pagebin cite list`, delete them with `pagebin cite delete`, or build stateless `#page=...&quote=...` links with `--stateless`.
+- Added PDF.js excerpt highlighting and viewer navigation: saved `?cite=<id>` and stateless links jump straight to the cited page, highlight matched text across curly/straight quotes, kerning splits, line-break hyphens, embedded footnote markers, and page breaks, relocate printed-page citations automatically, and draw normalized bounding-box regions for scanned/image-only PDFs.
+- Added a floating bottom-left citation card with Jump, Copy link, Minimize, and Dismiss actions, a toggleable Citations side panel, and a floating "Copy citation link" pill when selecting text inside a PDF.
+- Included prior `main` additions since 0.14.1: shared multi-reviewer commenting and threaded replies (`--review shared`, `pagebin review reply`/`delete`), Google OIDC + WebAuthn passkeys + revocable API tokens + `pagebin auth login-link`, redesigned dashboard with R2 index and faster media gallery loading, Nix overlay packaging, local dev loop (`bun run dev`), and on-demand Cloudflare Worker Previews (`bun run stage:up`).
+
 ## 0.14.1 - 2026-10-06
 
 - Fixed a review panel race where a comment could appear twice, with a doubled count and a repeated entry in Copy response, until the page was reloaded. Stored reviews were not affected.

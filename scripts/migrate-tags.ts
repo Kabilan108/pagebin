@@ -10,7 +10,7 @@ import { parseArgs } from "node:util";
 import { getPlatformProxy } from "wrangler";
 
 import { DASHBOARD_INDEX_KEY, LEGACY_DASHBOARD_INDEX_KEYS } from "../shared/dashboard-index.ts";
-import { migrateLegacyArtifactType } from "../shared/tags.ts";
+import { isStoredTagList, migrateLegacyArtifactType } from "../shared/tags.ts";
 import { agentOpPrefix } from "./cloudflare.ts";
 import {
   isJsonObject,
@@ -90,6 +90,9 @@ export function migrateMetadataText(text: string): MetadataMigration {
 
   if (!isJsonObject(attributes))
     return { status: "malformed", reason: "attributes is not an object" };
+
+  if (attributes.tags !== undefined && !isStoredTagList(attributes.tags))
+    return { status: "malformed", reason: "attributes.tags is not an array of valid tag names" };
 
   if (!Object.hasOwn(attributes, "artifactType")) return { status: "unchanged" };
 

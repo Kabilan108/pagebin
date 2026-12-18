@@ -2457,18 +2457,16 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
       )
     : resolvedOptions.attributes;
 
+  const tagEdit = resolvedOptions.tagEdit;
+
   const attributes =
-    resolvedOptions.filePath && resolvedOptions.tagEdit
-      ? {
-          ...resolvedAttributes,
-          tags: await resolveTagEdit(
-            resolvedOptions.endpoint,
-            resolvedOptions.id,
-            token,
-            resolvedOptions.tagEdit,
-          ),
-        }
+    resolvedOptions.filePath && tagEdit && "set" in tagEdit
+      ? { ...resolvedAttributes, tags: tagEdit.set }
       : resolvedAttributes;
+
+  // The Worker applies add/remove edits to the stored tags in the same conditional write as the
+  // content, so a tag change made meanwhile is never overwritten by a stale list.
+  const tagDelta = tagEdit && "add" in tagEdit ? tagDeltaBody(tagEdit) : {};
 
   const existing = await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id);
   const assets = resolvedOptions.assets ?? existing?.assets ?? [];
@@ -2496,6 +2494,7 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
       ...(resolvedOptions.review !== undefined ? { review: resolvedOptions.review } : {}),
       ...(resolvedOptions.reviewMode ? { reviewMode: resolvedOptions.reviewMode } : {}),
       ...(resolvedOptions.reissue ? { reissue: true } : {}),
+      ...tagDelta,
       ttlSeconds: resolvedOptions.ttlSeconds,
     });
   } else if (resolvedOptions.filePath) {
@@ -2516,6 +2515,10 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
     }
 
     setArtifactAttributes(upload.form, attributes);
+
+    for (const [key, tags] of Object.entries(tagDelta)) {
+      upload.form.set(key, JSON.stringify(tags));
+    }
 
     if (resolvedOptions.ttlSeconds !== undefined) {
       upload.form.set(
@@ -2619,23 +2622,6 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
   return payload;
 }
 
-// Content uploads carry a full tag list, so an add/remove edit is applied to the stored tags first.
-async function resolveTagEdit(
-  endpoint: string,
-  id: string,
-  token: string,
-  edit: TagEdit,
-): Promise<string[]> {
-  const current =
-    "set" in edit ? [] : ((await fetchArtifactDetail(endpoint, id, token)).attributes.tags ?? []);
-
-  const result = applyTagEdit(current, edit);
-
-  if (!result.ok) throw new CliError(result.error);
-
-  return result.tags;
-}
-
 function tagEditBody(
   edit: TagEdit | undefined,
 ): { tags: string[] } | { addTags?: string[]; removeTags?: string[] } {
@@ -2643,6 +2629,15 @@ function tagEditBody(
 
   if ("set" in edit) return { tags: edit.set };
 
+  return tagDeltaBody(edit);
+}
+
+interface TagDeltaBody {
+  addTags?: string[];
+  removeTags?: string[];
+}
+
+function tagDeltaBody(edit: { add: string[]; remove: string[] }): TagDeltaBody {
   return {
     ...(edit.add.length > 0 ? { addTags: edit.add } : {}),
     ...(edit.remove.length > 0 ? { removeTags: edit.remove } : {}),
@@ -4629,9 +4624,9 @@ Options:
   --review off         Omits the review layer; --no-review is an alias.
   --verify             Fetches the uploaded raw content and verifies its SHA-256 hash.
   --force-new          Intentionally creates another artifact for a file with a local receipt.
-  --no-infer           Disables repository, host, title, type, and agent inference.
+  --no-infer           Disables repository, host, title, tag, and agent inference.
   --title/--project    Override inferred metadata. See README for every metadata option.
-  --type TYPE          Sets the type; common log, audit, and benchmark aliases are accepted.
+  --tag NAME           Sets tags, replacing inferred ones; repeat or pass a comma-separated list.
   --json               Prints id, url, expiresAt, sandbox, review, and reviewMode as JSON.
   --endpoint URL       Worker endpoint. Defaults to PAGEBIN_ENDPOINT.
   -h, --help           Show this help.
@@ -4951,7 +4946,6 @@ pagebin verify <viewer-url-or-id> /absolute/path/artifact.html --json
 \`\`\`
 
 PageBin infers repository, project, host, branch, commit, source path, title, tags, and agent. Override incorrect inference with metadata flags such as \`--title\`, \`--tag\`, or \`--agent\`; use \`--no-infer\` only when inference is unwanted. Change tags later with \`pagebin update <id> --add-tag NAME\`, \`--remove-tag NAME\`, \`--tag NAME\` (replace), or \`--clear-tags\`.
-\`--type\` accepts the aliases \`log\`, \`impl-log\`, \`implementation_log\`, \`implementation\`, \`audit\`, and \`benchmark\`.
 
 Set \`PAGEBIN_ENDPOINT\` and \`PAGEBIN_PUBLISH_TOKEN\` in the environment or in \`\${XDG_CONFIG_HOME:-~/.config}/pagebin/env\`. Override that path with \`PAGEBIN_CONFIG\`.
 

@@ -58,6 +58,7 @@ import {
   applyTagEdit,
   migrateLegacyArtifactType,
   normalizeTags,
+  sanitizeStoredTags,
   type TagEdit,
 } from "../shared/tags";
 import {
@@ -1443,7 +1444,12 @@ async function dashboardArtifacts(request: Request, env: Env, url: URL): Promise
   const loaded = stored ?? (await rebuildDashboardIndexFromStorage(env));
   const { index } = loaded;
 
+  // A snapshot written before tag validation can still hold malformed tags.
   const page = Object.values(index.entries)
+    .map((artifact) => ({
+      ...artifact,
+      attributes: normalizeStoredAttributes(artifact.attributes),
+    }))
     .filter((artifact) => {
       const haystack = [
         artifact.filename,
@@ -1773,7 +1779,7 @@ function toDashboardIndexEntry(
     size: metadata.size,
     revision: metadata.revision,
     contentSha256: metadata.contentSha256,
-    attributes: { ...metadata.attributes },
+    attributes: normalizeStoredAttributes(metadata.attributes),
     kind: contentKind(contentType),
     contentType,
     fileCount: entry.manifest?.files.length ?? 1,
@@ -2092,7 +2098,10 @@ async function dashboardReviewRequest(request: Request, env: Env, id: string): P
   return updateArtifactMetadata(internalRequest, env, id, true);
 }
 
-// The dashboard edits the full tag list; the publisher API also accepts addTags/removeTags.
+const DASHBOARD_TAG_ATTEMPTS = 3;
+
+// The dashboard sends the delta from the tags it showed when the editor opened, so edits to other
+// tags made meanwhile survive. Each attempt re-reads metadata; ETag races retry before a 409.
 async function dashboardTagsRequest(request: Request, env: Env, id: string): Promise<Response> {
   let body: unknown;
 
@@ -2102,22 +2111,35 @@ async function dashboardTagsRequest(request: Request, env: Env, id: string): Pro
     return json({ error: "Tags update body must be valid JSON." }, 400);
   }
 
-  if (!isPlainObject(body) || Object.keys(body).some((key) => key !== "tags") || !body.tags) {
-    return json({ error: 'Tags update body must be {"tags": [...]}.' }, 400);
+  const allowed = ["tags", "addTags", "removeTags"];
+
+  if (
+    !isPlainObject(body) ||
+    Object.keys(body).length === 0 ||
+    Object.keys(body).some((key) => !allowed.includes(key))
+  ) {
+    return json(
+      {
+        error:
+          'Tags update body must be {"addTags": [...], "removeTags": [...]} or {"tags": [...]}.',
+      },
+      400,
+    );
   }
 
-  const internalRequest = new Request(
-    `${new URL(request.url).origin}/api/artifacts/${encodeURIComponent(id)}`,
-    {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ tags: body.tags }),
-    },
-  );
+  const serialized = JSON.stringify(body);
+  let response = conflict();
 
-  return updateArtifactMetadata(internalRequest, env, id, true);
+  for (let attempt = 0; attempt < DASHBOARD_TAG_ATTEMPTS && response.status === 409; attempt += 1) {
+    const internalRequest = new Request(
+      `${new URL(request.url).origin}/api/artifacts/${encodeURIComponent(id)}`,
+      { method: "PATCH", headers: { "Content-Type": "application/json" }, body: serialized },
+    );
+
+    response = await updateArtifactMetadata(internalRequest, env, id, true);
+  }
+
+  return response;
 }
 
 async function readAllArtifactMetadata(env: Env): Promise<ArtifactMetadata[]> {
@@ -2439,9 +2461,11 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
   let review: boolean | undefined;
   let reviewMode: ReviewMode | undefined;
   let reissue: boolean;
+  let tagEdit: TagEdit | null;
 
   try {
     attributes = parseArtifactAttributes(upload.form, "ignore");
+    tagEdit = parseFormTagEdit(upload.form, attributes);
     const ttlValue = upload.form.get("ttlSeconds");
     ttlSeconds = ttlValue === null ? undefined : parseUpdateTtl(ttlValue);
     review = parseOptionalReviewFormValue(upload.form.get("review"));
@@ -2458,9 +2482,12 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
 
   if (reviewChangeResponse) return reviewChangeResponse;
 
-  const rotation = reissue ? await rotateViewerToken(env, id) : null;
+  const merged = mergeAttributesWithTagEdit(metadata.attributes, attributes, tagEdit);
 
-  const mergedAttributes = mergeArtifactAttributes(metadata.attributes, attributes);
+  if (!merged.ok) return json({ error: merged.error }, 400);
+
+  const mergedAttributes = merged.attributes;
+  const rotation = reissue ? await rotateViewerToken(env, id) : null;
 
   if (metadata.contentSha256 !== null && contentSha256 === metadata.contentSha256) {
     const isNoOp =
@@ -2643,13 +2670,12 @@ async function updateArtifactMetadata(
     return json({ error: MEDIA_REVIEW_ERROR }, 400);
   }
 
-  const reviewChangeResponse = reviewChangeError(
-    metadata,
-    review,
-    reviewMode,
-    reissue,
-    isDocumentEntry(entry),
-  );
+  // Unchanged review settings are not re-checked: a rollback can leave shared review on a head
+  // that no longer supports it, and that must not block tag or TTL edits.
+  const reviewChangeResponse =
+    review === undefined && reviewMode === undefined
+      ? null
+      : reviewChangeError(metadata, review, reviewMode, reissue, isDocumentEntry(entry));
 
   if (reviewChangeResponse) return reviewChangeResponse;
 
@@ -4011,6 +4037,59 @@ function parseTagEdit(body: Record<string, unknown>): TagEdit | null {
   };
 }
 
+// Content uploads send `tags` inside attributes; `addTags`/`removeTags` are JSON form fields.
+function parseFormTagEdit(form: FormData, attributes: ArtifactAttributes): TagEdit | null {
+  const body: Record<string, unknown> = Object.hasOwn(attributes, "tags")
+    ? { tags: attributes.tags }
+    : {};
+
+  for (const key of ["addTags", "removeTags"] as const) {
+    const value = form.get(key);
+
+    if (value === null) continue;
+
+    try {
+      body[key] = JSON.parse(String(value));
+    } catch {
+      throw new Error(`Invalid ${key}. Expected a JSON array of strings.`);
+    }
+  }
+
+  return parseTagEdit(body);
+}
+
+// The upload session API takes `addTags`/`removeTags` beside `attributes` in its JSON body.
+function parseUploadTagEdit(
+  body: Record<string, unknown>,
+  attributes: ArtifactAttributes,
+): { add: string[]; remove: string[] } | null {
+  const edit = parseTagEdit({
+    ...(Object.hasOwn(attributes, "tags") ? { tags: attributes.tags } : {}),
+    ...(Object.hasOwn(body, "addTags") ? { addTags: body.addTags } : {}),
+    ...(Object.hasOwn(body, "removeTags") ? { removeTags: body.removeTags } : {}),
+  });
+
+  return edit && "add" in edit ? edit : null;
+}
+
+// Applies an add/remove edit to the stored tags inside the caller's ETag-protected write, so a
+// concurrent tag change is either kept or turns the write into a conflict, never silently lost.
+function mergeAttributesWithTagEdit(
+  previous: ArtifactAttributes | undefined,
+  next: ArtifactAttributes,
+  edit: TagEdit | null,
+): { ok: true; attributes: ArtifactAttributes } | { ok: false; error: string } {
+  if (!edit || "set" in edit) {
+    return { ok: true, attributes: mergeArtifactAttributes(previous, next) };
+  }
+
+  const tags = applyTagEdit(previous?.tags ?? [], edit);
+
+  if (!tags.ok) return tags;
+
+  return { ok: true, attributes: mergeArtifactAttributes(previous, { ...next, tags: tags.tags }) };
+}
+
 // Later attributes win; an empty tag list removes the key instead of storing [].
 function mergeArtifactAttributes(
   previous: ArtifactAttributes | undefined,
@@ -4584,20 +4663,31 @@ function isValidId(id: string): boolean {
   return ID_PATTERN.test(id);
 }
 
+// Stored attributes predate validation (retired `status` and `artifactType`, hand-edited `tags`),
+// so readers rebuild them: a legacy type folds into tags and invalid tag values are dropped.
+function normalizeStoredAttributes(stored: ArtifactAttributes | undefined): ArtifactAttributes {
+  const attributes: ArtifactAttributes & { status?: unknown; artifactType?: unknown } = {
+    ...stored,
+  };
+
+  delete attributes.status;
+
+  const tags = sanitizeStoredTags(
+    Object.hasOwn(attributes, "artifactType")
+      ? migrateLegacyArtifactType({ ...attributes, tags: sanitizeStoredTags(attributes.tags) }).tags
+      : attributes.tags,
+  );
+
+  delete attributes.artifactType;
+
+  if (tags) attributes.tags = tags;
+  else delete attributes.tags;
+
+  return attributes;
+}
+
 function normalizeMetadata(metadata: ArtifactMetadata): ArtifactMetadata {
-  const attributes = { ...metadata.attributes };
-
-  if ("status" in attributes) delete attributes.status;
-
-  if ("artifactType" in attributes) {
-    const legacy = migrateLegacyArtifactType(attributes);
-
-    delete attributes.artifactType;
-
-    if (legacy.tags) attributes.tags = legacy.tags;
-    else delete attributes.tags;
-  }
-
+  const attributes = normalizeStoredAttributes(metadata.attributes);
   const updatedAt = metadata.updatedAt ?? metadata.createdAt;
   const contentKey = metadata.contentKey ?? htmlKey(metadata.id);
   const contentSha256 = metadata.contentSha256 ?? null;
@@ -4822,6 +4912,7 @@ interface UploadSession {
   reissue?: boolean | undefined;
   ttlSeconds?: number | null | undefined;
   attributes: ArtifactAttributes;
+  tagEdit?: { add: string[]; remove: string[] } | undefined;
 }
 
 function sessionKey(id: string, session: string): string {
@@ -5284,6 +5375,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     let review: boolean | undefined;
     let reviewMode: ReviewMode | undefined;
     let reissue: boolean;
+    let tagEdit: { add: string[]; remove: string[] } | null;
 
     try {
       ttlSeconds =
@@ -5291,6 +5383,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
           ? undefined
           : parseUpdateTtl(body.ttlSeconds === null ? "never" : String(body.ttlSeconds));
       attributes = parseArtifactAttributes(form, stored ? "ignore" : "fold");
+      tagEdit = parseUploadTagEdit(body, attributes);
       const parsed = parsePublishOptions(form);
 
       if ("error" in parsed) throw new Error(parsed.error);
@@ -5399,6 +5492,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       ...(reissue ? { reissue } : {}),
       ttlSeconds,
       attributes,
+      ...(tagEdit ? { tagEdit } : {}),
     };
 
     await env.ARTIFACTS.put(sessionKey(id, sessionId), JSON.stringify(session));
@@ -5479,6 +5573,14 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
   const previous = stored?.metadata;
   const current = previous ? artifactHead(previous) : null;
 
+  const merged = mergeAttributesWithTagEdit(
+    previous?.attributes,
+    session.attributes,
+    session.tagEdit ?? null,
+  );
+
+  if (!merged.ok) return json({ error: merged.error }, 400);
+
   const same =
     previous?.contentSha256 === session.manifest.sha256 &&
     current?.manifest?.sha256 === session.manifest.sha256;
@@ -5492,8 +5594,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     (session.review === undefined || (media && !previous.review)) &&
     session.reviewMode === undefined &&
     !reissue &&
-    JSON.stringify(mergeArtifactAttributes(previous.attributes, session.attributes)) ===
-      JSON.stringify(previous.attributes)
+    JSON.stringify(merged.attributes) === JSON.stringify(previous.attributes)
   ) {
     await env.ARTIFACTS.delete(sessionKey(id!, sessionId!));
 
@@ -5559,7 +5660,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       : same
         ? previous!.versions
         : appendArtifactVersion(previous?.versions ?? [], entry),
-    attributes: mergeArtifactAttributes(previous?.attributes, session.attributes),
+    attributes: merged.attributes,
   };
 
   if (!same) await env.ARTIFACTS.put(contentKey, JSON.stringify(session.manifest));

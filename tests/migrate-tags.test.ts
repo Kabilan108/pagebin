@@ -101,6 +101,17 @@ describe("migrateMetadataText", () => {
     expect(migrateMetadataText('{"attributes":"x"}')).toMatchObject({ status: "malformed" });
   });
 
+  test("reports malformed attributes.tags instead of rewriting it, with or without artifactType", () => {
+    for (const tags of [{}, "work", ["ok", 5], ["Bad Tag"]]) {
+      expect(
+        migrateMetadataText(JSON.stringify({ attributes: { artifactType: "plan", tags } })),
+      ).toMatchObject({ status: "malformed", reason: expect.stringContaining("attributes.tags") });
+      expect(migrateMetadataText(JSON.stringify({ attributes: { tags } }))).toMatchObject({
+        status: "malformed",
+      });
+    }
+  });
+
   test("selects only artifact metadata keys", () => {
     expect(isMetadataKey("artifacts/abc/metadata.json")).toBe(true);
     expect(isMetadataKey("artifacts/abc/review.json")).toBe(false);
@@ -185,6 +196,23 @@ describe("runMigration", () => {
       revision: 2,
       attributes: { tags: ["plan"] },
     });
+  });
+
+  test("skips and reports records with malformed tags without touching them", async () => {
+    const store = new MemoryStore();
+    const malformed = JSON.stringify({ id: "bad", attributes: { artifactType: "plan", tags: {} } });
+
+    store.set(metadataKey("bad"), malformed);
+    store.set(metadataKey("good"), { id: "good", attributes: { artifactType: "plan" } });
+
+    const lines: string[] = [];
+    const report = await runMigration(store, false, (line) => lines.push(line));
+
+    expect(report.malformed).toEqual([metadataKey("bad")]);
+    expect(report.migrated).toEqual([metadataKey("good")]);
+    expect(store.objects.get(metadataKey("bad"))?.text).toBe(malformed);
+    expect(store.puts).toEqual([metadataKey("good")]);
+    expect(lines.some((line) => line.startsWith(`skip ${metadataKey("bad")}`))).toBe(true);
   });
 
   test("gives up after repeated conflicts and reports the key", async () => {

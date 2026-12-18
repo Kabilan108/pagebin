@@ -158,3 +158,32 @@ export function countTags(artifacts: DashboardArtifact[]): TagCount[] {
     .map(([tag, count]) => ({ tag, count }))
     .sort((left, right) => right.count - left.count || left.tag.localeCompare(right.tag));
 }
+
+// Autocomplete for tag names. An exact match leads the list so it survives the limit and Enter
+// picks it, even when more popular tags merely contain the query.
+export function suggestTags(
+  counts: TagCount[],
+  query: string,
+  exclude: string[],
+  limit: number,
+): TagCount[] {
+  const needle = query.trim().toLowerCase();
+  const matches = counts.filter(({ tag }) => !exclude.includes(tag) && tag.includes(needle));
+  const exact = matches.filter(({ tag }) => tag === needle);
+
+  return [...exact, ...matches.filter(({ tag }) => tag !== needle)].slice(0, limit);
+}
+
+export interface TagEditDelta {
+  addTags: string[];
+  removeTags: string[];
+}
+
+// What the tag editor changed since it opened. Sending only this lets a concurrent edit to other
+// tags survive instead of being overwritten by the editor's stale snapshot.
+export function tagEditDelta(initial: string[], current: string[]): TagEditDelta {
+  return {
+    addTags: current.filter((tag) => !initial.includes(tag)),
+    removeTags: initial.filter((tag) => !current.includes(tag)),
+  };
+}

@@ -5,6 +5,8 @@ import {
   dashboardViews,
   matchesAllTags,
   resolveTypeFilter,
+  suggestTags,
+  tagEditDelta,
 } from "./dashboard-views";
 import { harnessBrand } from "./icons";
 import { embeddedFunctions } from "./review-frame";
@@ -25,6 +27,8 @@ const viewHelpers = embeddedFunctions([
   ["resolveTypeFilter", resolveTypeFilter],
   ["matchesAllTags", matchesAllTags],
   ["countTags", countTags],
+  ["suggestTags", suggestTags],
+  ["tagEditDelta", tagEditDelta],
 ]);
 
 const tagRules = {
@@ -1565,11 +1569,17 @@ export function dashboardHtml(): string {
 
   .tag-dialog { width: min(100%, 440px); }
 
+  /* The body scrolls between a fixed header and footer, so Save stays reachable on short screens. */
   .tag-body {
-    padding: 0 16px 16px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 16px 12px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
   }
 
   .tag-target {
@@ -1626,9 +1636,12 @@ export function dashboardHtml(): string {
   }
 
   .tag-actions {
+    flex-shrink: 0;
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    padding: 12px 16px 16px;
+    border-top: 1px solid var(--line);
   }
 
   .keys-dialog {
@@ -2386,10 +2399,10 @@ export function dashboardHtml(): string {
         <div class="tag-suggest-list" id="tagSuggestList"></div>
       </div>
       <div class="keys-error" id="tagModalError" hidden role="alert"></div>
-      <div class="tag-actions">
-        <button type="button" class="keys-btn" id="tagCancel">Cancel</button>
-        <button type="button" class="keys-btn primary" id="tagSave">Save</button>
-      </div>
+    </div>
+    <div class="tag-actions">
+      <button type="button" class="keys-btn" id="tagCancel">Cancel</button>
+      <button type="button" class="keys-btn primary" id="tagSave">Save</button>
     </div>
   </div>
 </div>
@@ -2844,7 +2857,11 @@ ${viewHelpers}
       throw error;
     }
     const data = await response.json().catch(() => null);
-    if (!response.ok || !data) throw new Error(data?.error || failureMessage);
+    if (!response.ok || !data) {
+      const error = new Error(data?.error || failureMessage);
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
 
@@ -3353,9 +3370,7 @@ ${viewHelpers}
 
     if (pKey === "tag") {
       const selected = new Set(state.tokens.filter((t) => t.key === "tag").map((t) => t.value.toLowerCase()));
-      const list = countTags(state.artifacts.filter(inCurrentView))
-        .filter(({ tag }) => !selected.has(tag) && (!lowVal || tag.includes(lowVal)))
-        .slice(0, 12);
+      const list = suggestTags(countTags(state.artifacts.filter(inCurrentView)), lowVal, [...selected], 12);
       return {
         header: "tag:",
         items: list.map(({ tag, count }) => ({
@@ -3722,7 +3737,7 @@ ${viewHelpers}
   window.addEventListener("resize", closeRowMenu);
 
   // Tag editor
-  const tagEditor = { open: false, artifact: null, tags: [], trigger: null, saving: false };
+  const tagEditor = { open: false, artifact: null, initialTags: [], tags: [], trigger: null, saving: false };
 
   function setTagModalError(message) {
     $tagModalError.textContent = message;
@@ -3793,9 +3808,7 @@ ${viewHelpers}
       )
     );
     const query = $tagInput.value.trim().toLowerCase();
-    const suggestions = countTags(state.artifacts)
-      .filter(({ tag }) => !tagEditor.tags.includes(tag) && (!query || tag.includes(query)))
-      .slice(0, 12);
+    const suggestions = suggestTags(countTags(state.artifacts), query, tagEditor.tags, 12);
     $tagSuggestList.replaceChildren(
       ...suggestions.map(({ tag, count }) =>
         el(
@@ -3824,6 +3837,7 @@ ${viewHelpers}
     if (state.sessionExpired) return;
     tagEditor.open = true;
     tagEditor.artifact = a;
+    tagEditor.initialTags = [...a.tags];
     tagEditor.tags = [...a.tags];
     tagEditor.trigger = trigger || document.activeElement;
     tagEditor.saving = false;
@@ -3850,17 +3864,28 @@ ${viewHelpers}
     const a = tagEditor.artifact;
     if (!a || tagEditor.saving || mutationPending) return;
     if ($tagInput.value.trim() && !commitTagInput()) return;
+    const delta = tagEditDelta(tagEditor.initialTags, tagEditor.tags);
+    if (delta.addTags.length === 0 && delta.removeTags.length === 0) {
+      closeTagModal();
+      return;
+    }
     tagEditor.saving = true;
     mutationPending = true;
     renderTagEditor();
     try {
-      const { url, ...updated } = await mutateArtifact(a, "/tags", "PATCH", "Unable to update tags", { tags: tagEditor.tags });
+      const { url, ...updated } = await mutateArtifact(a, "/tags", "PATCH", "Unable to update tags", delta);
       Object.assign(a, normalizeArtifact({ ...a, ...updated }));
       tagEditor.saving = false;
       closeTagModal();
       await refreshAfterMutation("Tags updated");
     } catch (error) {
-      if (tagEditor.open) setTagModalError(error.message || "Unable to update tags");
+      if (tagEditor.open) {
+        setTagModalError(
+          error.status === 409
+            ? "This artifact kept changing while saving. Your edits are still here; press Save to try again."
+            : error.message || "Unable to update tags"
+        );
+      }
     } finally {
       mutationPending = false;
       tagEditor.saving = false;

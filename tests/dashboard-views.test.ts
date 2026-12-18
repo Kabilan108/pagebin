@@ -9,6 +9,8 @@ import {
   dashboardViews,
   matchesAllTags,
   resolveTypeFilter,
+  suggestTags,
+  tagEditDelta,
 } from "../worker/dashboard-views";
 
 const artifact = (
@@ -120,6 +122,38 @@ describe("type: and tag: filters", () => {
   });
 });
 
+describe("tag autocomplete and editor deltas", () => {
+  const popular = [
+    ...Array.from({ length: 13 }, (_, i) => ({ tag: `work-${i}`, count: 20 - i })),
+    { tag: "work", count: 1 },
+  ];
+
+  test("puts an exact tag match first so the limit cannot drop it", () => {
+    const suggestions = suggestTags(popular, "Work", [], 12);
+
+    expect(suggestions).toHaveLength(12);
+    expect(suggestions[0]).toEqual({ tag: "work", count: 1 });
+    expect(suggestions[1]?.tag).toBe("work-0");
+  });
+
+  test("keeps popularity order without an exact match and skips excluded tags", () => {
+    expect(suggestTags(popular, "work-1", ["work-1"], 3).map(({ tag }) => tag)).toEqual([
+      "work-10",
+      "work-11",
+      "work-12",
+    ]);
+    expect(suggestTags(popular, "", ["work-0"], 2).map(({ tag }) => tag)).toEqual([
+      "work-1",
+      "work-2",
+    ]);
+  });
+
+  test("sends only what the editor changed since it opened", () => {
+    expect(tagEditDelta(["a", "b"], ["b", "c"])).toEqual({ addTags: ["c"], removeTags: ["a"] });
+    expect(tagEditDelta(["a"], ["a"])).toEqual({ addTags: [], removeTags: [] });
+  });
+});
+
 describe("dashboard script", () => {
   const markup = dashboardHtml();
   const script = /<script>([\s\S]*?)<\/script>/.exec(markup)?.[1] ?? "";
@@ -130,7 +164,26 @@ describe("dashboard script", () => {
     expect(markup).toContain('id="tagModal"');
     expect(markup).toContain("tag:");
     expect(script).not.toContain("artifactType");
-    expect(script).toContain('mutateArtifact(a, "/tags", "PATCH"');
+    expect(script).toContain('mutateArtifact(a, "/tags", "PATCH", "Unable to update tags", delta)');
+    expect(script).toContain("tagEditDelta(tagEditor.initialTags, tagEditor.tags)");
+    expect(script).not.toContain("{ tags: tagEditor.tags }");
+  });
+
+  test("keeps the tag editor's Save button outside the scrolling body", () => {
+    const dialog =
+      /<div class="keys-dialog tag-dialog">([\s\S]*?)<div class="toast"/.exec(markup)?.[1] ?? "";
+
+    const body =
+      /<div class="tag-body">([\s\S]*?)<div class="tag-actions">/.exec(dialog)?.[1] ?? "";
+
+    const bodyCss = /\.tag-body \{([^}]*)\}/.exec(markup)?.[1] ?? "";
+
+    expect(dialog).toContain('id="tagSave"');
+    expect(body).toContain('id="tagSuggestList"');
+    expect(body).not.toContain('id="tagSave"');
+    expect(bodyCss).toContain("min-height: 0;");
+    expect(bodyCss).toContain("overflow-y: auto;");
+    expect(/\.tag-actions \{([^}]*)\}/.exec(markup)?.[1]).toContain("flex-shrink: 0;");
   });
 
   test("embeds view helpers that behave like their TypeScript sources", () => {
@@ -141,8 +194,10 @@ describe("dashboard script", () => {
     expect(end).toBeGreaterThan(start);
 
     const embedded = new Function(
-      `${script.slice(start, end)}\nreturn { dashboardViews, dashboardTypeFilters, resolveTypeFilter, matchesAllTags, countTags };`,
+      `${script.slice(start, end)}\nreturn { dashboardViews, dashboardTypeFilters, resolveTypeFilter, matchesAllTags, countTags, suggestTags, tagEditDelta };`,
     )() as {
+      suggestTags: typeof suggestTags;
+      tagEditDelta: typeof tagEditDelta;
       dashboardViews: typeof dashboardViews;
       dashboardTypeFilters: typeof dashboardTypeFilters;
       resolveTypeFilter: typeof resolveTypeFilter;
@@ -164,6 +219,18 @@ describe("dashboard script", () => {
     expect(embedded.countTags([artifact("pdf", { tags: ["x"] })])).toEqual([
       { tag: "x", count: 1 },
     ]);
+    expect(
+      embedded.suggestTags(
+        [
+          { tag: "work-0", count: 2 },
+          { tag: "work", count: 1 },
+        ],
+        "work",
+        [],
+        1,
+      ),
+    ).toEqual([{ tag: "work", count: 1 }]);
+    expect(embedded.tagEditDelta(["a"], ["b"])).toEqual({ addTags: ["b"], removeTags: ["a"] });
   });
 
   test("scopes HTML-only behaviors to the document kind", () => {

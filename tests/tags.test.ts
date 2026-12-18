@@ -3,8 +3,10 @@ import { describe, expect, test } from "bun:test";
 import { contentKind } from "../shared/content";
 import {
   applyTagEdit,
+  isStoredTagList,
   migrateLegacyArtifactType,
   normalizeTags,
+  sanitizeStoredTags,
   splitTagList,
   TAG_LIMITS,
   tagError,
@@ -105,5 +107,28 @@ describe("migrateLegacyArtifactType", () => {
       changed: false,
     });
     expect(migrateLegacyArtifactType({})).toEqual({ tags: undefined, changed: false });
+  });
+});
+
+describe("stored tag values", () => {
+  test("accepts only arrays of valid tag names as well-formed", () => {
+    expect(isStoredTagList(["work", "q3"])).toBe(true);
+    expect(isStoredTagList([])).toBe(true);
+
+    for (const value of [{}, "work", null, ["ok", 5], ["Bad Tag"], ["Work"]]) {
+      expect(isStoredTagList(value)).toBe(false);
+    }
+
+    expect(isStoredTagList(Array.from({ length: 21 }, (_, i) => `t${i}`))).toBe(false);
+  });
+
+  test("sanitizes malformed values without throwing", () => {
+    expect(sanitizeStoredTags({})).toBeUndefined();
+    expect(sanitizeStoredTags("work")).toBeUndefined();
+    expect(sanitizeStoredTags([5, null, "Bad Tag"])).toBeUndefined();
+    expect(sanitizeStoredTags(["ok", 5, "OK", " q3 ", "Bad Tag"])).toEqual(["ok", "q3"]);
+    expect(sanitizeStoredTags(Array.from({ length: 25 }, (_, i) => `t${i}`))).toHaveLength(
+      TAG_LIMITS.maxTags,
+    );
   });
 });

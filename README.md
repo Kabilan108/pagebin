@@ -18,7 +18,7 @@ export PAGEBIN_ENDPOINT="https://api.page-bin.com"
 export PAGEBIN_PUBLISH_TOKEN="..."
 
 pagebin publish ./plan.html --verify --json
-pagebin publish ./report.md --type report
+pagebin publish ./report.md --tag report,q3
 pagebin publish ./scratch.html --ttl 7d
 pagebin publish ./clean.html --review off
 pagebin publish ./draft.html --review shared

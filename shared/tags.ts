@@ -94,6 +94,36 @@ function isStoredString(value: unknown): value is string {
   return typeof value === "string";
 }
 
+// True when a stored `tags` value is exactly what the Worker writes: an array of valid tag names.
+export function isStoredTagList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= TAG_LIMITS.maxTags &&
+    value.every((tag) => isStoredString(tag) && tagError(tag) === null)
+  );
+}
+
+// Reads a stored `tags` value without trusting it: keeps the valid names and drops the rest.
+// Returns undefined when nothing valid remains, so readers never see a non-array.
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- This is the parser for stored JSON.
+export function sanitizeStoredTags(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+
+  const tags: string[] = [];
+
+  for (const item of value) {
+    if (!isStoredString(item)) continue;
+
+    const tag = normalizeTag(item);
+
+    if (tagError(tag) === null && !tags.includes(tag)) tags.push(tag);
+  }
+
+  const kept = tags.slice(0, TAG_LIMITS.maxTags);
+
+  return kept.length > 0 ? kept : undefined;
+}
+
 // Stored metadata JSON, read before it is trusted.
 export interface LegacyTagAttributes {
   artifactType?: unknown;

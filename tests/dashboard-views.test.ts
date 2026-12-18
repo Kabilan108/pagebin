@@ -183,6 +183,8 @@ describe("dashboard script", () => {
     expect(body).not.toContain('id="tagSave"');
     expect(bodyCss).toContain("min-height: 0;");
     expect(bodyCss).toContain("overflow-y: auto;");
+    expect(/\.tag-body > \* \{([^}]*)\}/.exec(markup)?.[1]).toContain("flex-shrink: 0;");
+    expect(script).toContain('$tagModalError.scrollIntoView?.({ block: "nearest" })');
     expect(/\.tag-actions \{([^}]*)\}/.exec(markup)?.[1]).toContain("flex-shrink: 0;");
   });
 

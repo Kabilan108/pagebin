@@ -1582,6 +1582,8 @@ export function dashboardHtml(): string {
     scrollbar-color: var(--line-strong) transparent;
   }
 
+  .tag-body > * { flex-shrink: 0; }
+
   .tag-target {
     color: var(--text-2);
     font-size: 12.5px;
@@ -3742,6 +3744,7 @@ ${viewHelpers}
   function setTagModalError(message) {
     $tagModalError.textContent = message;
     $tagModalError.hidden = !message;
+    if (message) $tagModalError.scrollIntoView?.({ block: "nearest" });
   }
 
   // Mirrors shared/tags.ts so mistakes show before saving; the Worker stays authoritative.

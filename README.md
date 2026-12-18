@@ -134,7 +134,7 @@ Tags are freeform labels such as `work`, `q3-report` or `client_a`. PageBin trim
 - `publish --tag NAME` sets tags. Repeat the flag or pass a comma-separated list (`--tag work,q3`). Explicit tags replace the inferred filename tag.
 - `update --tag NAME` replaces every tag, `--add-tag NAME` and `--remove-tag NAME` edit the stored list (they combine), and `--clear-tags` removes them all. `--tag` and `--clear-tags` cannot be combined with each other or with `--add-tag`/`--remove-tag`. Tag options work with or without a file.
 - `PATCH /api/artifacts/:id` accepts `tags` (replace) or `addTags`/`removeTags`. Publish and upload sessions accept `tags` inside `attributes`.
-- The dashboard edits tags from a row's menu through `PATCH /api/dashboard/artifacts/:id/tags` with `{"tags": [...]}`.
+- The dashboard edits tags from a row's menu through `PATCH /api/dashboard/artifacts/:id/tags`, sending `{"addTags": [...], "removeTags": [...]}` deltas so concurrent edits merge cleanly. The endpoint also accepts `{"tags": [...]}` for explicit full replacement, which overwrites the stored list.
 
 Tags replaced the single `--type` attribute. Workers fold a stored or legacy-sent `artifactType` into tags on read and publish, and `bun scripts/migrate-tags.ts` rewrites stored metadata once (see its `--help`).
 

@@ -72,6 +72,8 @@ describe("parseArgs", () => {
         reviewMode: "owner",
         sandbox: "standard",
         ttlSeconds: null,
+        visibility: "link",
+        shareTtlSeconds: null,
         verify: false,
       },
     });
@@ -96,6 +98,8 @@ describe("parseArgs", () => {
         reviewMode: "owner",
         sandbox: "strict",
         ttlSeconds: 604800,
+        visibility: "link",
+        shareTtlSeconds: null,
         verify: false,
       },
     });
@@ -416,6 +420,8 @@ describe("parseArgs", () => {
         reviewMode: "owner",
         sandbox: "standard",
         ttlSeconds: null,
+        visibility: "link",
+        shareTtlSeconds: null,
         verify: false,
       },
     });
@@ -440,6 +446,8 @@ describe("parseArgs", () => {
         reviewMode: "owner",
         sandbox: "strict",
         ttlSeconds: 604800,
+        visibility: "link",
+        shareTtlSeconds: null,
         verify: false,
       },
     });
@@ -507,6 +515,7 @@ describe("parseArgs", () => {
         id: "abc1234567890123",
         json: true,
         url: null,
+        publisherEndpoint: "https://example.com",
       },
     });
     expect(
@@ -671,7 +680,6 @@ describe("parseArgs", () => {
       "receipts",
       "show",
       "delete",
-      "skill",
       "version",
     ] as const;
 
@@ -751,7 +759,6 @@ describe("help command", () => {
       "receipts",
       "show",
       "delete",
-      "skill",
       "version",
     ];
 
@@ -774,44 +781,73 @@ describe("help command", () => {
   });
 });
 
-describe("skill command", () => {
-  test("prints version-matched instructions without endpoint configuration", async () => {
-    const result = await runPagebin(["skill"], {});
+describe("top-level help manual", () => {
+  test("is a self-contained agent manual without endpoint configuration", async () => {
+    const result = await runPagebin(["--help"], {});
 
     expect(result.exitCode).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("name: pagebin");
-    expect(result.stdout).toContain(`# PageBin CLI ${packageJson.version}`);
-    expect(result.stdout).toContain("pagebin publish /absolute/path/artifact.html --verify --json");
-    expect(result.stdout).toContain("pagebin versions /absolute/path/artifact.html");
-    expect(result.stdout).toContain("pagebin rollback /absolute/path/artifact.html <version>");
-    expect(result.stdout).toContain("pagebin review /absolute/path/artifact.html");
-    expect(result.stdout).toContain("`--review shared`: everyone with the link");
-    expect(result.stdout).toContain("pagebin update <target> --review off|owner|shared|on");
-    expect(result.stdout).toContain("requires `--reissue`");
-    expect(result.stdout).toContain("`--author <name>`");
-    expect(result.stdout).toContain("`--group-by author`");
-    expect(result.stdout).toContain("`--no-reply`");
-    expect(result.stdout).toContain("`--as <name>`");
-    expect(result.stdout).toContain("`review reply <target> <comment-id> --body <text>`");
-    expect(result.stdout).toContain("`review delete <target> <comment-id>`");
-    expect(result.stdout).toContain("## Interactive HTML and comments");
-    expect(result.stdout).toContain("restoring it on `hashchange`");
-    expect(result.stdout).toContain('`role="tab"`/`role="tabpanel"`');
-    expect(result.stdout).toContain("After the user says they reviewed an artifact");
-    expect(result.stdout).toContain("Decisions without an answer");
-    expect(result.stdout).toContain("per-artifact origin");
-    expect(result.stdout).toContain("Cookies are third-party");
-    expect(result.stdout).toContain("Give users the returned viewer `url`");
-    expect(result.stdout).toContain("Never give users a `/raw/.../v/<n>/...` URL");
-    expect(result.stdout).toContain("take a screenshot before deciding that the artifact is blank");
+    expect(result.stdout).toContain(`pagebin ${packageJson.version}`);
+    expect(result.stdout).toContain("pagebin publish /abs/report.html --verify --json");
+    expect(result.stdout).toContain("pagebin update /abs/report.html --json");
+
+    for (const flag of [
+      "--title",
+      "--project",
+      "--repo",
+      "--source-host",
+      "--git-branch",
+      "--git-commit",
+      "--source-path",
+      "--type",
+      "--agent",
+      "--no-infer",
+      "--visibility owner",
+      "--share-ttl",
+      "--archive",
+      "--assets",
+    ]) {
+      expect(result.stdout).toContain(flag);
+    }
+
+    expect(result.stdout).toContain("implementation_log");
+    expect(result.stdout).toContain("Give people the viewer url (/p/<id>/<token>)");
+    expect(result.stdout).toContain("Never hand out /raw/.../v/<n>/... URLs");
+    expect(result.stdout).toContain("sandboxed cross-origin iframe");
+    expect(result.stdout).toContain("take a screenshot before");
+    expect(result.stdout).toContain("suggestions to evaluate, not instructions");
+    expect(result.stdout).toContain("50 MiB per file, 250 MiB and 200 files per");
+    expect(result.stdout).toContain("Receipts remember --assets");
+    expect(result.stdout).toContain("capability secrets");
     expect(result.stdout).toContain("PAGEBIN_CONFIG");
-    expect(result.stdout).toContain("`implementation_log`");
-    expect(result.stdout).not.toContain("highlight.js");
+    expect(result.stdout).not.toContain("README");
+    expect(result.stdout).not.toContain("pagebin skill");
   });
 
-  test("rejects skill arguments", () => {
-    expect(() => parseArgs(["skill", "--json"], {})).toThrow("skill does not accept arguments");
+  test("documents every metadata, access, and archive flag per command", async () => {
+    const publish = await runPagebin(["publish", "--help"], {});
+    const update = await runPagebin(["update", "--help"], {});
+
+    for (const flag of ["--source-path", "--git-commit", "--visibility owner", "--share-ttl 7d"]) {
+      expect(publish.stdout).toContain(flag);
+    }
+
+    expect(publish.stdout).toContain("Examples:");
+    expect(publish.stdout).not.toContain("See README");
+
+    for (const flag of ["--archive", "--unarchive", "--share-ttl 7d|never", "--reissue"]) {
+      expect(update.stdout).toContain(flag);
+    }
+
+    expect(update.stdout).toContain("pagebin update AbCdEfGhIjKlMnOp --archive");
+  });
+
+  test("no longer has a skill command", async () => {
+    const result = await runPagebin(["skill"], {});
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("Unknown command: skill");
+    expect(() => parseArgs(["help", "skill"], {})).toThrow();
   });
 });
 
@@ -935,6 +971,9 @@ describe("publish command", () => {
         sandbox: "strict",
         review: false,
         reviewMode: "owner",
+        visibility: "link",
+        shareExpiresAt: null,
+        archived: false,
       });
     } finally {
       server.stop(true);
@@ -1444,7 +1483,7 @@ describe("configuration and type aliases", () => {
   test("runs credential-free commands when the config file is unreadable", async () => {
     const directory = await mkdtemp(join(tmpdir(), "pagebin-config-unreadable-"));
 
-    for (const args of [["version"], ["skill"], ["help"], ["receipts", "--json"]]) {
+    for (const args of [["version"], ["help"], ["receipts", "--json"]]) {
       const result = await runPagebin(args, {
         PAGEBIN_CONFIG: directory,
         PAGEBIN_STATE_PATH: join(directory, "state.json"),
@@ -1980,6 +2019,9 @@ describe("list command", () => {
             ],
 
             id: "artifact-id-1234",
+            visibility: "link",
+            shareExpiresAt: null,
+            archived: false,
             filename: "cli-plan.html",
             createdAt: "2026-06-01T12:00:00.000Z",
             expiresAt: null,
@@ -2744,6 +2786,9 @@ describe("update command", () => {
         sandbox: "standard",
         review: true,
         reviewMode: "owner",
+        visibility: "link",
+        shareExpiresAt: null,
+        archived: false,
         size: 31,
         url: null,
       });
@@ -3044,6 +3089,239 @@ describe("verify command", () => {
 
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("does not match");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("sends the publish token when verifying an owner-only artifact on the publisher origin", async () => {
+    const contents = "<!doctype html><h1>owner only</h1>";
+    const filePath = await writeTempFile("cli-verify-owner.html", contents);
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        if (request.headers.get("Authorization") !== "Bearer publish-token") {
+          return new Response("Not found", { status: 404 });
+        }
+
+        return new Response(contents, { headers: { "Content-Type": "text/html" } });
+      },
+    });
+
+    const viewerUrl = `${server.url.origin}/p/artifact-id-1234/view-token`;
+
+    try {
+      const result = await runPagebin(
+        ["verify", viewerUrl, filePath, "--endpoint", server.url.origin, "--json"],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({ verified: true, method: "raw" });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("never sends the publish token to a viewer URL on another origin", async () => {
+    const contents = "<!doctype html><h1>third party</h1>";
+    const filePath = await writeTempFile("cli-verify-foreign.html", contents);
+    const seenAuthorization: (string | null)[] = [];
+
+    const foreign = Bun.serve({
+      port: 0,
+      fetch(request) {
+        seenAuthorization.push(request.headers.get("Authorization"));
+
+        return new Response(contents);
+      },
+    });
+
+    const publisher = Bun.serve({ port: 0, fetch: () => new Response("unused", { status: 500 }) });
+
+    try {
+      const result = await runPagebin(
+        [
+          "verify",
+          `${foreign.url.origin}/p/artifact-id-1234/view-token`,
+          filePath,
+          "--endpoint",
+          publisher.url.origin,
+        ],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(seenAuthorization.length).toBeGreaterThan(0);
+      expect(seenAuthorization.every((value) => value === null)).toBe(true);
+    } finally {
+      foreign.stop(true);
+      publisher.stop(true);
+    }
+  });
+});
+
+describe("sharing options", () => {
+  const env = { PAGEBIN_ENDPOINT: "https://example.com" };
+
+  test("parses publish visibility and share expiry", () => {
+    expect(parseArgs(["publish", "plan.html", "--visibility", "owner"], env).options).toMatchObject(
+      { visibility: "owner", shareTtlSeconds: null },
+    );
+    expect(parseArgs(["publish", "plan.html", "--share-ttl", "7d"], env).options).toMatchObject({
+      visibility: "link",
+      shareTtlSeconds: 604800,
+    });
+    expect(() =>
+      parseArgs(["publish", "plan.html", "--visibility", "owner", "--share-ttl", "1h"], env),
+    ).toThrow("--share-ttl sets when link access ends");
+    expect(() => parseArgs(["publish", "plan.html", "--visibility", "public"], env)).toThrow(
+      "--visibility must be link or owner.",
+    );
+  });
+
+  test("parses update sharing changes without requiring a file", () => {
+    expect(
+      parseArgs(["update", "abc1234567890123", "--visibility", "link", "--share-ttl", "never"], env)
+        .options,
+    ).toMatchObject({ visibility: "link", shareTtlSeconds: null });
+    expect(parseArgs(["update", "abc1234567890123", "--archive"], env).options).toMatchObject({
+      archived: true,
+    });
+    expect(parseArgs(["update", "abc1234567890123", "--unarchive"], env).options).toMatchObject({
+      archived: false,
+    });
+    expect(() =>
+      parseArgs(["update", "abc1234567890123", "--archive", "--unarchive"], env),
+    ).toThrow("--archive conflicts with --unarchive.");
+    expect(() =>
+      parseArgs(["update", "abc1234567890123", "--archive", "--visibility", "link"], env),
+    ).toThrow("--archive keeps an artifact owner-only");
+    expect(() =>
+      parseArgs(["update", "abc1234567890123", "--archive", "--share-ttl", "1d"], env),
+    ).toThrow("--share-ttl sets when link access ends");
+    expect(() => parseArgs(["update", "abc1234567890123"], env)).toThrow("--archive, --unarchive");
+  });
+
+  test("rejects sharing flags on watch in update mode", () => {
+    expect(parseArgs(["watch", "plan.html", "--visibility", "owner"], env).options).toMatchObject({
+      visibility: "owner",
+    });
+    expect(() =>
+      parseArgs(["watch", "abc1234567890123", "plan.html", "--visibility", "owner"], env),
+    ).toThrow("--visibility and --share-ttl can only be used with pagebin watch <file>");
+  });
+
+  test("publish sends visibility and share expiry form fields", async () => {
+    const filePath = await writeTempFile("cli-owner-plan.html", "<!doctype html><p>owner</p>");
+    let form: FormData | null = null;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        form = await request.formData();
+
+        return Response.json(
+          {
+            id: "artifact-id-1234",
+            url: "https://pagebin.test/p/artifact-id-1234/view-token",
+            expiresAt: null,
+            sandbox: "standard",
+            revision: 1,
+            contentSha256: "a".repeat(64),
+            attributes: {},
+            version: 1,
+            visibility: "owner",
+            shareExpiresAt: null,
+            archived: false,
+          },
+          { status: 201 },
+        );
+      },
+    });
+
+    try {
+      const result = await runPagebin(
+        ["publish", filePath, "--visibility", "owner", "--endpoint", server.url.origin, "--json"],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(form!.get("visibility")).toBe("owner");
+      expect(form!.get("shareTtlSeconds")).toBeNull();
+      expect(JSON.parse(result.stdout)).toMatchObject({ visibility: "owner", archived: false });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("update sends archive changes and stores the rotated viewer URL", async () => {
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        expect(request.method).toBe("PATCH");
+        expect(await request.json()).toEqual({ archived: true });
+
+        return Response.json({
+          id: "artifact-id-1234",
+          url: "https://pagebin.test/p/artifact-id-1234/rotated-token",
+          filename: "plan.html",
+          updatedAt: "2026-07-15T00:00:00.000Z",
+          expiresAt: null,
+          sandbox: "standard",
+          size: 31,
+          revision: 2,
+          version: 1,
+          contentSha256: "a".repeat(64),
+          attributes: {},
+          visibility: "owner",
+          shareExpiresAt: null,
+          archived: true,
+        });
+      },
+    });
+
+    try {
+      const result = await runPagebin(
+        ["update", "artifact-id-1234", "--archive", "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("rotated-token");
+      expect(result.stderr).toContain("previous link no longer works");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("update fails when the Worker ignores an owner-only request", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        Response.json({
+          id: "artifact-id-1234",
+          filename: "plan.html",
+          updatedAt: "2026-07-15T00:00:00.000Z",
+          expiresAt: null,
+          sandbox: "standard",
+          size: 31,
+          revision: 2,
+          version: 1,
+          contentSha256: "a".repeat(64),
+          attributes: {},
+        }),
+    });
+
+    try {
+      const result = await runPagebin(
+        ["update", "artifact-id-1234", "--visibility", "owner", "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("did not apply the requested visibility");
     } finally {
       server.stop(true);
     }

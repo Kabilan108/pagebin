@@ -1,4 +1,8 @@
-import { type ArtifactAttributes, parseUploadSessionResponse } from "./contracts";
+import {
+  type ArtifactAttributes,
+  type ArtifactVisibility,
+  parseUploadSessionResponse,
+} from "./contracts";
 import { createHash } from "node:crypto";
 import { lstat, readdir } from "node:fs/promises";
 import { basename, resolve, join } from "node:path";
@@ -111,6 +115,9 @@ interface BundleUploadOptions {
   reviewMode?: ReviewMode;
   reissue?: boolean;
   ttlSeconds?: number | null | undefined;
+  visibility?: ArtifactVisibility | undefined;
+  shareTtlSeconds?: number | null | undefined;
+  archived?: boolean | undefined;
   attributes: ArtifactAttributes;
 }
 
@@ -173,6 +180,7 @@ export async function verifyBundle(
   baseRawUrl: string,
   bundle: LocalBundle,
   version: number,
+  authorization: string | null = null,
 ): Promise<void> {
   const base = new URL(baseRawUrl);
   base.pathname = base.pathname.replace(/\/v\/.*$/, "") + `/v/${version}/`;
@@ -181,7 +189,13 @@ export async function verifyBundle(
   for (const file of bundle.files) {
     const url = new URL(base);
     url.pathname += file.path.split("/").map(encodeURIComponent).join("/");
-    const response = await fetch(url, { headers: { "Accept-Encoding": "identity" } });
+
+    const response = await fetch(url, {
+      headers: {
+        ...(authorization ? { Authorization: authorization } : {}),
+        "Accept-Encoding": "identity",
+      },
+    });
 
     if (!response.ok || !response.body)
       throw new Error(`Verification failed for ${file.path}: HTTP ${response.status}`);

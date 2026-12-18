@@ -22,12 +22,17 @@ pagebin publish ./report.md --type report
 pagebin publish ./scratch.html --ttl 7d
 pagebin publish ./clean.html --review off
 pagebin publish ./draft.html --review shared
+pagebin publish ./notes.md --visibility owner
+pagebin publish ./preview.html --share-ttl 3d
 pagebin update ./plan.html --json
 pagebin update <artifact_id_or_viewer_url> ./plan.html
 pagebin update ./plan.html <artifact_id_or_viewer_url>
 pagebin update <artifact_id_or_viewer_url> --ttl never
 pagebin update <artifact_id_or_viewer_url> --review off
 pagebin update <artifact_id_or_viewer_url> --review owner --reissue
+pagebin update <artifact_id_or_viewer_url> --visibility owner
+pagebin update <artifact_id_or_viewer_url> --visibility link --share-ttl 7d
+pagebin update <artifact_id_or_viewer_url> --archive
 pagebin update <artifact_id_or_viewer_url> ./plan.html --ttl 7d
 pagebin verify <artifact_id_or_viewer_url> ./plan.html --json
 pagebin verify ./plan.html <artifact_id_or_viewer_url> --json
@@ -43,12 +48,11 @@ pagebin receipts
 pagebin show <artifact_id_or_file>
 pagebin reissue <artifact_id>
 pagebin delete <artifact_id>
-pagebin skill
 ```
 
 Artifacts do not expire unless `--ttl` is provided. Markdown is rendered to static HTML in the CLI before upload, including GFM tables, highlighted code, frontmatter properties, and document outlines. Only documents containing Mermaid diagrams load the pinned Mermaid browser runtime.
 
-`pagebin skill` prints concise, version-matched instructions for agents and does not require endpoint credentials.
+`pagebin --help` is the complete manual for agents and people: every flag, the operational warnings, and examples. `pagebin <command> --help` covers one command. Neither needs endpoint credentials.
 
 The CLI also reads credentials from `${XDG_CONFIG_HOME:-~/.config}/pagebin/env`, or the path set by `PAGEBIN_CONFIG`. The file accepts `KEY=VALUE` lines, optional `export` prefixes, quotes, blank lines, and comments. Only `PAGEBIN_ENDPOINT` and `PAGEBIN_PUBLISH_TOKEN` are read. Environment values override the file, and `--endpoint` overrides both. Keep the file mode at `0600`; the CLI warns when group or other permissions are present.
 
@@ -75,6 +79,14 @@ Each bundle version has a manifest of paths, types, sizes, and SHA-256 checksums
 Limits are 50 MiB per file, 250 MiB per bundle, and 200 files including the entrypoint. Small standalone HTML/Markdown remains compatible with the existing document upload API; larger documents use streamed uploads. The Worker can lower the file limit with `PAGEBIN_MAX_FILE_BYTES`. Upload sessions expire after 30 minutes; abandoned objects are collected after the existing one-hour grace period. Larger resumable uploads are not implemented.
 
 Active documents remain sandboxed, including direct SVG navigation. Every viewer, file, manifest, and download request checks the artifact capability and expiry; reissue revokes all previous routes. Unknown file formats download as `application/octet-stream` with `nosniff`.
+
+### Visibility, share expiry, and archiving
+
+`--visibility link` (the default) lets anyone holding the viewer URL open the artifact. `--visibility owner` keeps the URL but requires a PageBin sign-in: the viewer redirects to the admin sign-in page and returns to the artifact afterwards, and raw, download, manifest, version, review, and citation routes answer only to the owner's session, an `admin` API key, or the publish token. A wrong capability token still returns 404 before any sign-in check, so the redirect never confirms that an artifact exists.
+
+`--share-ttl 7d` ends link access after that time without deleting anything; the artifact then behaves as owner only. It is separate from `--ttl`, which deletes the artifact. `--share-ttl never` on update removes the share expiry.
+
+`pagebin update --archive` moves an artifact to the dashboard's Archived view and makes it owner only. `--unarchive` returns it to its normal view and keeps it owner only; add `--visibility link` to share it again. Switching a link artifact to owner, or archiving it, rotates the capability token so earlier link holders lose access; the CLI saves the new URL in the local receipt. Every visibility, share-expiry, or archive change bumps the revision, so open viewers reload and re-check access.
 
 ### Version history
 
@@ -148,14 +160,16 @@ The dashboard supports:
 - title, filename, project, and host search;
 - project and host filters;
 - expiration, revision, and provenance display;
-- Open and Copy link through encrypted capability recovery;
-- reissue and delete actions.
+- Open and Copy link through encrypted capability recovery, including owner-only and archived artifacts;
+- visibility (anyone with link, anyone with link for 7 days, owner only), archive and unarchive, reissue, and delete actions;
+- an Archived view; archived artifacts are left out of Documents, Needs review, Media gallery, and Files.
 
 Legacy artifacts remain viewable but cannot be opened from the dashboard until reissued. Reissue revokes the previous URL.
 
 ## Security model
 
-- Public URLs are unlisted bearer capabilities, not identity-based access control.
+- Link URLs are unlisted bearer capabilities, not identity-based access control. Owner-only artifacts add a session check after the capability check.
+- Owner-only documents load their frame with a 10-minute grant signed by `PAGEBIN_SESSION_SECRET` and bound to the artifact, version, and current token hash, because the usercontent origin never sees the session cookie. `/frame/` rejects the plain capability token for owner-only artifacts. Without a session secret, only local dev hosts mint grants, with a per-isolate key.
 - Viewer tokens use 256 bits of randomness. Only their SHA-256 hashes are used for public request authentication.
 - A review write already in flight when a viewer link is reissued may still finish, but the revoked link cannot read the review or start another write.
 - A second AES-256-GCM encrypted token copy enables single-artifact dashboard recovery. The key is a Worker secret and is never stored in R2.

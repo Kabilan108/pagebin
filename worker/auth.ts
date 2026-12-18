@@ -9,6 +9,7 @@ export interface AuthEnv {
   PAGEBIN_ADMIN_GOOGLE_EMAILS?: string;
   PAGEBIN_ADMIN_GOOGLE_SUBS?: string;
   PAGEBIN_ADMIN_ORIGIN?: string;
+  PAGEBIN_PUBLIC_ORIGIN?: string;
 }
 
 export interface SessionPayload {
@@ -59,6 +60,10 @@ const OAUTH_STATE_COOKIE_NAME = "pb_oauth_state";
 const SESSION_SIGNING_CONTEXT = "pb_session.v1.";
 
 const OAUTH_STATE_SIGNING_CONTEXT = "pb_oauth_state.v1.";
+
+const FRAME_GRANT_SIGNING_CONTEXT = "pb_frame.v1.";
+
+export const FRAME_GRANT_TTL_SECONDS = 600;
 
 const SESSION_TTL_SECONDS = 30 * 86400;
 
@@ -434,7 +439,7 @@ async function handleAuthLogin(
   url: URL,
   options?: RouteAuthOptions,
 ): Promise<Response> {
-  const next = sanitizeNextPath(url.searchParams.get("next"));
+  const next = sanitizeNextPath(url.searchParams.get("next"), env);
   const existing = await readSessionCookie(request, env);
 
   if (existing) {
@@ -454,6 +459,7 @@ async function handleAuthLogin(
   return renderLoginPageResponse(errorCode, next, 200, {
     google: isGoogleLoginConfigured(env),
     passkeys: hasPasskeys,
+    publicOrigin: configuredPublicOrigin(env),
   });
 }
 
@@ -470,7 +476,7 @@ async function handleAuthGoogle(request: Request, env: AuthEnv, url: URL): Promi
   const nonce = randomBase64Url(32);
   const codeVerifier = randomBase64Url(32);
   const codeChallenge = await sha256Base64Url(codeVerifier);
-  const next = sanitizeNextPath(url.searchParams.get("next"));
+  const next = sanitizeNextPath(url.searchParams.get("next"), env);
   const now = Math.floor(Date.now() / 1000);
 
   const statePayload: OAuthStatePayload = {
@@ -591,6 +597,7 @@ async function handleAuthCallback(request: Request, env: AuthEnv, url: URL): Pro
     const response = renderLoginPageResponse("unauthorized", "/", 403, {
       google: true,
       passkeys: false,
+      publicOrigin: null,
     });
 
     const headers = new Headers(response.headers);
@@ -604,7 +611,7 @@ async function handleAuthCallback(request: Request, env: AuthEnv, url: URL): Pro
     ...(claims.email ? { email: claims.email } : {}),
   });
 
-  const next = sanitizeNextPath(statePayload.next);
+  const next = sanitizeNextPath(statePayload.next, env);
   const headers = authSecureHeaders({ Location: next });
   headers.append("Set-Cookie", clearState);
   headers.append("Set-Cookie", sessionCookie);
@@ -710,6 +717,7 @@ function loginErrorMessage(code: string | null): string | undefined {
 interface LoginMethods {
   google: boolean;
   passkeys: boolean;
+  publicOrigin: string | null;
 }
 
 function loginSubtitle({ google, passkeys }: LoginMethods): string {
@@ -750,7 +758,7 @@ function renderLoginPageResponse(
 
   const actionsBlock = hasPasskeys
     ? `<div class="actions">
-<button type="button" class="btn btn-primary" id="passkeyBtn" data-next="${escapeHtml(next)}">Sign in with Passkey</button>
+<button type="button" class="btn btn-primary" id="passkeyBtn" data-next="${escapeHtml(next)}" data-public-origin="${escapeHtml(methods.publicOrigin ?? "")}">Sign in with Passkey</button>
 ${googleButton}
 </div>`
     : googleButton;
@@ -833,7 +841,10 @@ ${googleButton}
         throw new Error((verifyData && verifyData.error) || "Passkey verification failed.");
       }
       const nextPath = btn.dataset.next || "/";
-      location.assign(nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/");
+      const publicOrigin = btn.dataset.publicOrigin || "";
+      const isLocalPath = nextPath.startsWith("/") && !nextPath.startsWith("//");
+      const isViewerUrl = publicOrigin !== "" && nextPath.startsWith(publicOrigin + "/");
+      location.assign(isLocalPath || isViewerUrl ? nextPath : "/");
     } catch (error) {
       if (error && error.name === "NotAllowedError") {
         setError("Passkey sign-in was cancelled or timed out.");
@@ -923,37 +934,74 @@ function authSecureHeaders(headers: HeadersInit = {}): Headers {
   return next;
 }
 
-function sanitizeNextPath(raw: string | null | undefined): string {
-  if (!raw) {
+// next is a same-origin path, or an absolute URL on the public viewer origin so that signing in
+// from an owner-only artifact on page-bin.com lands back on that artifact.
+export function sanitizeNextPath(raw: string | null | undefined, env: AuthEnv): string {
+  if (!raw || raw.includes("\\") || hasControlCharacter(raw)) {
     return "/";
   }
 
-  if (!raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) {
-    return "/";
+  const viewerOrigin = configuredPublicOrigin(env);
+
+  if (!raw.startsWith("/")) {
+    return viewerOrigin ? sanitizeViewerUrl(raw, viewerOrigin) : "/";
   }
 
-  if (hasControlCharacter(raw)) {
+  if (raw.startsWith("//")) {
     return "/";
   }
 
   try {
     const parsed = new URL(raw, "https://pagebin.invalid");
 
-    if (parsed.origin !== "https://pagebin.invalid") {
-      return "/";
-    }
-
-    if (parsed.pathname.startsWith("//")) {
-      return "/";
-    }
-
-    if (parsed.pathname === "/auth" || parsed.pathname.startsWith("/auth/")) {
+    if (parsed.origin !== "https://pagebin.invalid" || !isAllowedNextPathname(parsed.pathname)) {
       return "/";
     }
 
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return "/";
+  }
+}
+
+function sanitizeViewerUrl(raw: string, viewerOrigin: string): string {
+  if (!raw.toLowerCase().startsWith(`${viewerOrigin.toLowerCase()}/`)) {
+    return "/";
+  }
+
+  try {
+    const parsed = new URL(raw);
+
+    if (
+      parsed.origin !== viewerOrigin ||
+      parsed.username ||
+      parsed.password ||
+      !isAllowedNextPathname(parsed.pathname)
+    ) {
+      return "/";
+    }
+
+    return parsed.toString();
+  } catch {
+    return "/";
+  }
+}
+
+function isAllowedNextPathname(pathname: string): boolean {
+  return !pathname.startsWith("//") && pathname !== "/auth" && !pathname.startsWith("/auth/");
+}
+
+function configuredPublicOrigin(env: AuthEnv): string | null {
+  const configured = env.PAGEBIN_PUBLIC_ORIGIN?.trim();
+
+  if (!configured) return null;
+
+  try {
+    const url = new URL(configured);
+
+    return url.protocol === "https:" || url.protocol === "http:" ? url.origin : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1085,6 +1133,96 @@ async function importSessionHmacKey(
     { name: "HMAC", hash: "SHA-256" },
     false,
     usages,
+  );
+}
+
+export interface FrameGrantBinding {
+  id: string;
+  version: number;
+  tokenHash: string;
+}
+
+interface FrameGrantPayload {
+  id: string;
+  v: number;
+  exp: number;
+}
+
+let ephemeralFrameKey: Promise<CryptoKey> | null = null;
+
+// Owner-only documents load their frame on another origin that never sees the session cookie, so
+// the viewer hands the frame a short-lived grant instead of the capability token. Grants are signed
+// with the session secret and bound to the token hash, so a reissue revokes them. Without a session
+// secret only local dev hosts, which skip sign-in anyway, may use a per-isolate key.
+async function frameGrantKey(env: AuthEnv, allowEphemeralKey: boolean): Promise<CryptoKey | null> {
+  if (hasValidSessionSecret(env) && env.PAGEBIN_SESSION_SECRET) {
+    return crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(env.PAGEBIN_SESSION_SECRET),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"],
+    );
+  }
+
+  if (!allowEphemeralKey) return null;
+
+  ephemeralFrameKey ??= crypto.subtle.importKey(
+    "raw",
+    crypto.getRandomValues(new Uint8Array(32)),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+
+  return ephemeralFrameKey;
+}
+
+function frameGrantContext(tokenHash: string): string {
+  return `${FRAME_GRANT_SIGNING_CONTEXT}${tokenHash}.`;
+}
+
+export function isFrameGrant(credential: string): boolean {
+  return credential.includes(".");
+}
+
+export async function mintFrameGrant(
+  env: AuthEnv,
+  binding: FrameGrantBinding,
+  allowEphemeralKey: boolean,
+): Promise<string | null> {
+  const key = await frameGrantKey(env, allowEphemeralKey);
+
+  if (!key) return null;
+
+  const payload: FrameGrantPayload = {
+    id: binding.id,
+    v: binding.version,
+    exp: Math.floor(Date.now() / 1000) + FRAME_GRANT_TTL_SECONDS,
+  };
+
+  return signHmacToken(key, frameGrantContext(binding.tokenHash), payload);
+}
+
+export async function verifyFrameGrant(
+  env: AuthEnv,
+  grant: string,
+  binding: FrameGrantBinding,
+  allowEphemeralKey: boolean,
+): Promise<boolean> {
+  const key = await frameGrantKey(env, allowEphemeralKey);
+
+  if (!key) return false;
+
+  const payload = parseFrameGrantPayload(
+    await verifyHmacToken(key, frameGrantContext(binding.tokenHash), grant),
+  );
+
+  return (
+    payload !== null &&
+    payload.id === binding.id &&
+    payload.v === binding.version &&
+    Math.floor(Date.now() / 1000) < payload.exp
   );
 }
 
@@ -1322,6 +1460,21 @@ function parseSessionPayload(value: unknown): SessionPayload | null {
     exp: value.exp,
     v: value.v,
   };
+}
+
+function parseFrameGrantPayload(value: unknown): FrameGrantPayload | null {
+  if (
+    !isPlainObject(value) ||
+    typeof value.id !== "string" ||
+    typeof value.v !== "number" ||
+    !Number.isSafeInteger(value.v) ||
+    typeof value.exp !== "number" ||
+    !Number.isSafeInteger(value.exp)
+  ) {
+    return null;
+  }
+
+  return { id: value.id, v: value.v, exp: value.exp };
 }
 
 function parseOAuthStatePayload(value: unknown): OAuthStatePayload | null {

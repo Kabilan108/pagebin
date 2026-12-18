@@ -1089,6 +1089,16 @@ export function dashboardHtml(): string {
   .row-menu .danger:hover:not(:disabled),
   .row-menu .danger.confirming { background: var(--danger-soft); }
 
+  .access-stat {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    color: var(--text-2);
+    border-radius: 5px;
+  }
+  .access-stat.timed { color: var(--accent); }
   .shared-stat {
     display: inline-flex;
     align-items: center;
@@ -1100,7 +1110,8 @@ export function dashboardHtml(): string {
     transition: color 120ms ease, background 120ms ease;
   }
   .shared-stat:hover { color: var(--accent); background: var(--accent-soft); }
-  .shared-stat svg {
+  .shared-stat svg,
+  .access-stat svg {
     width: 13.5px;
     height: 13.5px;
     stroke: currentColor;
@@ -2138,7 +2149,24 @@ export function dashboardHtml(): string {
     </button>
     <div class="row-menu-sep" id="rowMenuSep"></div>
   </div>
+  <div id="rowMenuVisibilityGroup">
+    <div class="row-menu-label">Visibility</div>
+    <button type="button" id="rowMenuLink" data-visibility="link">
+      <span class="menu-label">Anyone with link</span>
+      <svg class="menu-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </button>
+    <button type="button" id="rowMenuLinkTimed" data-visibility="timed">
+      <span class="menu-label">Anyone with link for 7 days</span>
+      <svg class="menu-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </button>
+    <button type="button" id="rowMenuOwnerOnly" data-visibility="owner">
+      <span class="menu-label">Owner only</span>
+      <svg class="menu-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </button>
+    <div class="row-menu-sep"></div>
+  </div>
   <button type="button" id="rowMenuReissue" autofocus>Reissue link</button>
+  <button type="button" id="rowMenuArchive">Archive</button>
   <button type="button" class="danger" id="rowMenuDelete">Delete</button>
 </div>
 
@@ -2297,6 +2325,18 @@ export function dashboardHtml(): string {
       { tag: "circle", cx: "19", cy: "12", r: "1" }
     ]),
     terminal: () => iconSvg([{ d: "m4 6 6 6-6 6M13 18h7" }]),
+    lock: () => iconSvg([
+      { tag: "rect", x: "4", y: "11", width: "16", height: "10", rx: "2" },
+      { d: "M8 11V7a4 4 0 0 1 8 0v4" }
+    ]),
+    clock: () => iconSvg([
+      { tag: "circle", cx: "12", cy: "12", r: "9" },
+      { d: "M12 7v5l3 2" }
+    ]),
+    archive: () => iconSvg([
+      { tag: "rect", x: "3", y: "4", width: "18", height: "4", rx: "1" },
+      { d: "M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" }
+    ]),
     x: () => iconSvg([{ d: "M18 6 6 18M6 6l12 12" }]),
     play: () => iconSvg([{ tag: "polygon", points: "6,4 20,12 6,20" }]),
     audio: () => iconSvg([{ d: "M2 10v4m4-7v10m4-14v18m4-15v12m4-10v8m4-6v4" }])
@@ -2512,7 +2552,16 @@ export function dashboardHtml(): string {
   const $rowMenuOff = document.getElementById("rowMenuOff");
   const $rowMenuReissue = document.getElementById("rowMenuReissue");
   const $rowMenuDelete = document.getElementById("rowMenuDelete");
-  const $rowMenuButtons = [$rowMenuOwner, $rowMenuShared, $rowMenuOff, $rowMenuReissue, $rowMenuDelete];
+  const $rowMenuLink = document.getElementById("rowMenuLink");
+  const $rowMenuLinkTimed = document.getElementById("rowMenuLinkTimed");
+  const $rowMenuOwnerOnly = document.getElementById("rowMenuOwnerOnly");
+  const $rowMenuArchive = document.getElementById("rowMenuArchive");
+  const $rowMenuButtons = [
+    $rowMenuOwner, $rowMenuShared, $rowMenuOff,
+    $rowMenuLink, $rowMenuLinkTimed, $rowMenuOwnerOnly,
+    $rowMenuReissue, $rowMenuArchive, $rowMenuDelete
+  ];
+  const SHARE_TTL_SECONDS = 7 * 24 * 60 * 60;
   let activeRowMenu = null;
   const $lightbox = document.getElementById("lightbox");
   const $lbTitle = document.getElementById("lbTitle");
@@ -2626,8 +2675,33 @@ export function dashboardHtml(): string {
       title: attributes.title || a.filename,
       commentCount: a.commentCount ?? 0,
       openCommentCount: a.openCommentCount ?? 0,
-      addressedCommentCount: a.addressedCommentCount ?? 0
+      addressedCommentCount: a.addressedCommentCount ?? 0,
+      visibility: a.visibility === "owner" ? "owner" : "link",
+      shareExpiresAt: a.shareExpiresAt ?? null,
+      archived: a.archived === true
     };
+  }
+
+  function isShareExpired(a) {
+    return Boolean(a.shareExpiresAt && Date.parse(a.shareExpiresAt) <= Date.now());
+  }
+
+  function isOwnerOnly(a) {
+    return a.visibility === "owner" || isShareExpired(a);
+  }
+
+  function accessIndicator(a) {
+    if (isOwnerOnly(a)) {
+      const label = a.visibility === "owner"
+        ? (a.archived ? "Archived · owner only" : "Owner only · the link needs your sign-in")
+        : "Link access expired · owner only";
+      return el("span", { class: "access-stat", title: label, "aria-label": label, role: "img" }, ICONS.lock());
+    }
+    if (a.shareExpiresAt) {
+      const label = "Link access ends " + new Date(a.shareExpiresAt).toLocaleString();
+      return el("span", { class: "access-stat timed", title: label, "aria-label": label, role: "img" }, ICONS.clock());
+    }
+    return null;
   }
 
   function loginHref() {
@@ -2795,6 +2869,8 @@ export function dashboardHtml(): string {
   }
 
   function inCurrentView(a) {
+    if (state.view === "archived") return a.archived;
+    if (a.archived) return false;
     if (state.view === "documents") return a.category === "document";
     if (state.view === "review") return a.category === "document" && a.review && a.openCommentCount > 0;
     if (state.view === "media") return a.category === "media";
@@ -2955,16 +3031,19 @@ export function dashboardHtml(): string {
 
   // Sidebar rendering
   function renderSidebar() {
-    const docsCount = state.artifacts.filter((a) => a.category === "document").length;
-    const reviewCount = state.artifacts.filter((a) => a.category === "document" && a.review && a.openCommentCount > 0).length;
-    const mediaCount = state.artifacts.filter((a) => a.category === "media").length;
-    const filesCount = state.artifacts.filter((a) => a.category === "file").length;
+    const active = state.artifacts.filter((a) => !a.archived);
+    const docsCount = active.filter((a) => a.category === "document").length;
+    const reviewCount = active.filter((a) => a.category === "document" && a.review && a.openCommentCount > 0).length;
+    const mediaCount = active.filter((a) => a.category === "media").length;
+    const filesCount = active.filter((a) => a.category === "file").length;
+    const archivedCount = state.artifacts.length - active.length;
 
     const views = [
       { id: "documents", label: "Documents", count: docsCount, icon: ICONS.doc },
       { id: "review", label: "Needs review", count: reviewCount, icon: ICONS.review },
       { id: "media", label: "Media gallery", count: mediaCount, icon: ICONS.media },
-      { id: "files", label: "Files", count: filesCount, icon: ICONS.file }
+      { id: "files", label: "Files", count: filesCount, icon: ICONS.file },
+      { id: "archived", label: "Archived", count: archivedCount, icon: ICONS.archive }
     ];
 
     $viewsList.replaceChildren(
@@ -3404,6 +3483,36 @@ export function dashboardHtml(): string {
     await refreshAfterMutation(message);
   }
 
+  async function handleVisibility(a, target) {
+    const payload = target === "owner"
+      ? { visibility: "owner" }
+      : target === "timed"
+        ? { visibility: "link", shareTtlSeconds: SHARE_TTL_SECONDS }
+        : { visibility: "link" };
+    const { url, ...updated } = await mutateArtifact(a, "/visibility", "PATCH", "Unable to update visibility", payload);
+    Object.assign(a, normalizeArtifact({ ...a, ...updated, linkRecoverable: Boolean(url) || a.linkRecoverable }));
+    const message = {
+      owner: url ? "Owner only. The previous link no longer works" : "Owner only",
+      timed: "Anyone with the link for 7 days",
+      link: "Anyone with the link"
+    }[target];
+    await refreshAfterMutation(message);
+  }
+
+  async function handleArchive(a, archived) {
+    const { url, ...updated } = await mutateArtifact(a, "/archive", "PATCH", archived ? "Unable to archive artifact" : "Unable to unarchive artifact", { archived });
+    Object.assign(a, normalizeArtifact({ ...a, ...updated, linkRecoverable: Boolean(url) || a.linkRecoverable }));
+    const message = archived
+      ? (url ? "Archived. The previous link no longer works" : "Archived")
+      : "Unarchived. It stays owner only";
+    await refreshAfterMutation(message);
+  }
+
+  function currentVisibilityChoice(a) {
+    if (a.visibility === "owner") return "owner";
+    return a.shareExpiresAt ? "timed" : "link";
+  }
+
   function closeRowMenu() {
     if (activeRowMenu) $rowMenu.hidePopover();
   }
@@ -3447,6 +3556,31 @@ export function dashboardHtml(): string {
     $rowMenuOff.disabled = false;
     $rowMenuOff.title = "Disable comments on this document";
 
+    const visibility = currentVisibilityChoice(a);
+    for (const [btn, choice] of [[$rowMenuLink, "link"], [$rowMenuLinkTimed, "timed"], [$rowMenuOwnerOnly, "owner"]]) {
+      btn.classList.toggle("active", visibility === choice);
+      btn.setAttribute("aria-checked", String(visibility === choice));
+      btn.disabled = a.archived && choice !== "owner";
+    }
+    $rowMenuOwnerOnly.querySelector(".menu-label").textContent = "Owner only";
+    $rowMenuOwnerOnly.classList.remove("confirming-mode");
+    $rowMenuLink.title = a.archived ? "Unarchive to share by link" : "Anyone with the link can open it";
+    $rowMenuLinkTimed.title = a.archived
+      ? "Unarchive to share by link"
+      : "Anyone with the link can open it for 7 days, then only you";
+    $rowMenuOwnerOnly.title = a.visibility === "link"
+      ? "Reissues the link so current link holders lose access"
+      : "Only you can open it, after signing in";
+
+    $rowMenuArchive.textContent = a.archived ? "Unarchive" : "Archive";
+    $rowMenuArchive.classList.remove("confirming-mode");
+    $rowMenuArchive.title = a.archived
+      ? "Return it to its view; it stays owner only"
+      : a.visibility === "link"
+        ? "Hide it from the main views and revoke the link"
+        : "Hide it from the main views";
+    $rowMenuArchive.disabled = false;
+
     $rowMenuDelete.textContent = "Delete";
     $rowMenuDelete.classList.remove("confirming");
     $rowMenuReissue.disabled = false;
@@ -3477,7 +3611,14 @@ export function dashboardHtml(): string {
     closeRowMenu();
     if (alreadyOpen) return;
 
-    activeRowMenu = { artifact: a, trigger, confirmDelete: false, confirmOwnerReissue: false };
+    activeRowMenu = {
+      artifact: a,
+      trigger,
+      confirmDelete: false,
+      confirmOwnerReissue: false,
+      confirmOwnerOnly: false,
+      confirmArchive: false
+    };
     syncRowMenuState(a);
     trigger.setAttribute("aria-expanded", "true");
     $rowMenu.showPopover({ source: trigger });
@@ -3519,6 +3660,41 @@ export function dashboardHtml(): string {
     runRowAction((art) => handleReviewMode(art, target, false));
   }
 
+  function selectVisibility(target) {
+    if (!activeRowMenu) return;
+    const a = activeRowMenu.artifact;
+    if (currentVisibilityChoice(a) === target && target !== "timed") {
+      closeRowMenu();
+      return;
+    }
+    if (target === "owner" && a.visibility === "link" && !activeRowMenu.confirmOwnerOnly) {
+      activeRowMenu.confirmOwnerOnly = true;
+      $rowMenuOwnerOnly.querySelector(".menu-label").textContent = "Switch & revoke link";
+      $rowMenuOwnerOnly.classList.add("confirming-mode");
+      positionRowMenu(activeRowMenu.trigger);
+      return;
+    }
+    runRowAction((art) => handleVisibility(art, target));
+  }
+
+  $rowMenuLink.addEventListener("click", () => selectVisibility("link"));
+  $rowMenuLinkTimed.addEventListener("click", () => selectVisibility("timed"));
+  $rowMenuOwnerOnly.addEventListener("click", () => selectVisibility("owner"));
+  $rowMenuArchive.addEventListener("click", () => {
+    if (!activeRowMenu) return;
+    const a = activeRowMenu.artifact;
+    if (a.archived) {
+      runRowAction((art) => handleArchive(art, false));
+      return;
+    }
+    if (a.visibility === "link" && !activeRowMenu.confirmArchive) {
+      activeRowMenu.confirmArchive = true;
+      $rowMenuArchive.textContent = "Archive & revoke link";
+      $rowMenuArchive.classList.add("confirming-mode");
+      return;
+    }
+    runRowAction((art) => handleArchive(art, true));
+  });
   $rowMenuOwner.addEventListener("click", () => selectReviewMode("owner"));
   $rowMenuShared.addEventListener("click", () => selectReviewMode("shared"));
   $rowMenuOff.addEventListener("click", () => selectReviewMode("off"));
@@ -3673,6 +3849,7 @@ export function dashboardHtml(): string {
         version.setAttribute("aria-expanded", String(Boolean(drawer)));
       }
     }) : null;
+    const access = accessIndicator(a);
     const isSharedReview = a.review === true && a.reviewMode === "shared";
     const sharedMark = isSharedReview ? viewerLink(
       a,
@@ -3749,7 +3926,7 @@ export function dashboardHtml(): string {
         el(
           "div",
           { class: "row-tools" },
-          sharedMark || comments || version ? el("div", { class: "row-status" }, sharedMark, comments, version) : null,
+          access || sharedMark || comments || version ? el("div", { class: "row-status" }, access, sharedMark, comments, version) : null,
           rowControls(a)
         )
       ),
@@ -3797,7 +3974,7 @@ export function dashboardHtml(): string {
           rowTime(a, "mobile"),
           harnessBadgeEl(harnessInfo(agent))
         ),
-        el("div", { class: "row-tools" }, rowControls(a))
+        el("div", { class: "row-tools" }, accessIndicator(a), rowControls(a))
       )
     );
   }
@@ -4326,7 +4503,8 @@ export function dashboardHtml(): string {
       documents: "Documents",
       review: "Needs review",
       media: "Media gallery",
-      files: "Files"
+      files: "Files",
+      archived: "Archived"
     };
     $viewTitle.textContent = titles[state.view];
     $viewCount.textContent = String(items.length);
@@ -4373,6 +4551,13 @@ export function dashboardHtml(): string {
     if (state.view === "files") {
       const fragment = document.createDocumentFragment();
       for (const a of items) fragment.append(buildFileRow(a));
+      $listRoot.replaceChildren(fragment);
+      return;
+    }
+
+    if (state.view === "archived") {
+      const fragment = document.createDocumentFragment();
+      for (const a of items) fragment.append(a.category === "document" ? buildDocRow(a) : buildFileRow(a));
       $listRoot.replaceChildren(fragment);
       return;
     }
@@ -5124,7 +5309,7 @@ export function dashboardHtml(): string {
   async function init() {
     const params = new URLSearchParams(location.search);
     const viewParam = params.get("view");
-    if (viewParam && ["documents", "review", "media", "files"].includes(viewParam)) {
+    if (viewParam && ["documents", "review", "media", "files", "archived"].includes(viewParam)) {
       state.view = viewParam;
     }
     await loadArtifacts();

@@ -352,6 +352,10 @@ async function pagebinPoll() {
   pagebinPolling = true;
   try {
     const response = await fetch(${escapeScriptText(JSON.stringify(versionPath))}, { cache: "no-store" });
+    if (response.status === 401 || response.status === 404) {
+      location.reload();
+      return;
+    }
     if (response.ok) {
       const payload = await response.json();
       if (Number.isFinite(payload.revision) && payload.revision !== pagebinVersion) {

@@ -827,16 +827,15 @@ describe("CLI pagebin cite commands", () => {
       expect(deleted.exitCode).toBe(0);
       expect(JSON.parse(deleted.stdout)).toMatchObject({ deleted: true, id: citeId });
 
-      // Help and skill include cite
       const help = await spawnCli(["cite", "--help"], {});
 
       expect(help.exitCode).toBe(0);
       expect(help.stdout).toContain("pagebin cite");
 
-      const skill = await spawnCli(["skill"], {});
+      const manual = await spawnCli(["--help"], {});
 
-      expect(skill.exitCode).toBe(0);
-      expect(skill.stdout).toContain("## PDF citations");
+      expect(manual.exitCode).toBe(0);
+      expect(manual.stdout).toContain("pagebin cite [list|delete] <target>");
     } finally {
       server.stop(true);
     }

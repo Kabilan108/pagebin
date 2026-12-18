@@ -12,6 +12,9 @@
     "tests/seed-fixtures.test.ts",
     "tests/stage-config.test.ts",
     "tests/stage-name.test.ts",
+    "tests/tags.test.ts",
+    "tests/migrate-tags.test.ts",
+    "tests/dashboard-views.test.ts",
     "package.json"
   ]
 }

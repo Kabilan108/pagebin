@@ -1,8 +1,12 @@
+import type { ArtifactAttributes } from "../shared/attributes.ts";
+import type { ContentKind } from "../shared/content.ts";
 import type { DecisionValue, ReviewMode, ReviewRecord } from "../shared/review.ts";
 
-export const DASHBOARD_INDEX_KEY = "_index/dashboard-v1.json";
+import { DASHBOARD_INDEX_KEY } from "../shared/dashboard-index.ts";
 
-export const DASHBOARD_INDEX_SCHEMA_VERSION = 1;
+export { DASHBOARD_INDEX_KEY };
+
+export const DASHBOARD_INDEX_SCHEMA_VERSION = 2;
 
 const REVIEW_READ_CONCURRENCY = 6;
 
@@ -38,8 +42,8 @@ export interface DashboardIndexEntry extends ReviewCountsSummary {
   size: number;
   revision: number;
   contentSha256: string | null;
-  attributes: Record<string, string | undefined>;
-  kind: "document" | "image" | "video" | "audio" | "file";
+  attributes: ArtifactAttributes;
+  kind: ContentKind;
   contentType: string;
   fileCount: number;
   linkRecoverable: boolean;
@@ -53,7 +57,7 @@ export interface DashboardIndexEntry extends ReviewCountsSummary {
 }
 
 export interface DashboardIndex {
-  schemaVersion: 1;
+  schemaVersion: typeof DASHBOARD_INDEX_SCHEMA_VERSION;
   updatedAt: string;
   entries: Record<string, DashboardIndexEntry>;
 }

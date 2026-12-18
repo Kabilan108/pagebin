@@ -16,7 +16,6 @@ import {
   type PublishClaim,
   type ReceiptStore,
   type SandboxMode,
-  type ArtifactType,
   type ClientManifest,
   type ListedArtifact,
   parsePublishResponse,
@@ -53,6 +52,7 @@ import {
 } from "../shared/citations";
 import { prepareBundle, sendBundle, verifyBundle, type LocalBundle } from "./file-upload";
 import { FILE_LIMIT, filePathUrl } from "../shared/content";
+import { type TagEdit, applyTagEdit, normalizeTags, splitTagList } from "../shared/tags";
 import {
   REVIEW_LIMITS,
   formatReviewMarkdown,
@@ -91,24 +91,6 @@ const WATCH_LEASE_TTL_SECONDS = 90;
 const WATCH_LEASE_REFRESH_MS = 45_000;
 
 const WATCH_LEASE_REQUEST_TIMEOUT_MS = 2_000;
-
-const ARTIFACT_TYPES = [
-  "plan",
-  "report",
-  "review",
-  "explainer",
-  "implementation-log",
-  "other",
-] as const satisfies readonly ArtifactType[];
-
-const ARTIFACT_TYPE_ALIASES = new Map<string, ArtifactType>([
-  ["log", "implementation-log"],
-  ["impl-log", "implementation-log"],
-  ["implementation_log", "implementation-log"],
-  ["implementation", "implementation-log"],
-  ["audit", "report"],
-  ["benchmark", "report"],
-]);
 
 const CONFIG_KEYS = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN"] as const;
 
@@ -159,6 +141,7 @@ interface UpdateOptions {
   reviewMode?: ReviewMode | undefined;
   reissue?: boolean;
   ttlSeconds?: number | null | undefined;
+  tagEdit?: TagEdit | undefined;
 }
 
 interface WatchPublishOptions extends PublishOptions {
@@ -314,11 +297,10 @@ const ATTRIBUTE_FLAGS = {
   "--git-branch": "gitBranch",
   "--git-commit": "gitCommit",
   "--source-path": "sourcePath",
-  "--type": "artifactType",
   "--agent": "agent",
-} as const satisfies Record<string, keyof ArtifactAttributes>;
+} as const satisfies Record<string, Exclude<keyof ArtifactAttributes, "tags">>;
 
-const ATTRIBUTE_FLAG_KEYS = new Map<string, keyof ArtifactAttributes>(
+const ATTRIBUTE_FLAG_KEYS = new Map<string, Exclude<keyof ArtifactAttributes, "tags">>(
   Object.entries(ATTRIBUTE_FLAGS),
 );
 
@@ -833,6 +815,10 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
   let reviewSetting: ReviewSetting | null = null;
   let reissue = false;
   const attributes: ArtifactAttributes = {};
+  let setTags: string[] | null = null;
+  const addTags: string[] = [];
+  const removeTags: string[] = [];
+  let clearTags = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -849,6 +835,26 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
 
     if (arg === "--no-infer") {
       inferMetadata = false;
+      continue;
+    }
+
+    if (arg === "--tag") {
+      setTags = [...(setTags ?? []), ...readTagFlag(args[++index], arg)];
+      continue;
+    }
+
+    if (arg === "--add-tag") {
+      addTags.push(...readTagFlag(args[++index], arg));
+      continue;
+    }
+
+    if (arg === "--remove-tag") {
+      removeTags.push(...readTagFlag(args[++index], arg));
+      continue;
+    }
+
+    if (arg === "--clear-tags") {
+      clearTags = true;
       continue;
     }
 
@@ -900,11 +906,13 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
 
   let targetValue = values[0];
   let filePath = values[1] ?? null;
+  const tagEdit = parseUpdateTagEdit(setTags, addTags, removeTags, clearTags);
 
   const reviewOptions = {
     ...(reviewSetting ? { review: reviewSetting.review } : {}),
     ...(reviewSetting?.reviewMode ? { reviewMode: reviewSetting.reviewMode } : {}),
     ...(reissue ? { reissue } : {}),
+    ...(tagEdit ? { tagEdit } : {}),
   };
 
   if (filePath) {
@@ -927,9 +935,9 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
     };
   }
 
-  if (!filePath && ttlSeconds === undefined && !reviewSetting && !reissue) {
+  if (!filePath && ttlSeconds === undefined && !reviewSetting && !reissue && !tagEdit) {
     throw new CliError(
-      "update requires a file path, --ttl, --review, --reissue, or a combination.",
+      "update requires a file path, --ttl, --review, --reissue, a tag option, or a combination.",
     );
   }
 
@@ -961,6 +969,44 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
     ...reviewOptions,
     ttlSeconds,
   };
+}
+
+// --tag and --clear-tags replace the whole list; --add-tag and --remove-tag edit the stored one.
+function parseUpdateTagEdit(
+  set: string[] | null,
+  add: string[],
+  remove: string[],
+  clear: boolean,
+): TagEdit | undefined {
+  const editing = add.length > 0 || remove.length > 0;
+
+  if (set && clear) {
+    throw new CliError("--tag and --clear-tags cannot be combined.");
+  }
+
+  if ((set || clear) && editing) {
+    throw new CliError(
+      `${set ? "--tag" : "--clear-tags"} replaces every tag; it cannot be combined with --add-tag or --remove-tag.`,
+    );
+  }
+
+  const edit: TagEdit | undefined = set
+    ? { set }
+    : clear
+      ? { set: [] }
+      : editing
+        ? { add, remove }
+        : undefined;
+
+  if (!edit) return undefined;
+
+  const checked = applyTagEdit([], edit);
+
+  if (!checked.ok) throw new CliError(checked.error);
+
+  return "set" in edit
+    ? { set: checked.tags }
+    : { add: checkedTags(add), remove: checkedTags(remove) };
 }
 
 function parseWatchOptions(args: string[], env: NodeJS.ProcessEnv): WatchOptions {
@@ -1996,45 +2042,43 @@ function parseArtifactAttributeOption(
 ): number | null {
   const arg = args[index];
 
+  if (arg === "--tag") {
+    attributes.tags = checkedTags([
+      ...(attributes.tags ?? []),
+      ...readTagFlag(args[index + 1], arg),
+    ]);
+
+    return index + 1;
+  }
+
   const key = arg ? ATTRIBUTE_FLAG_KEYS.get(arg) : undefined;
 
   if (!key || !arg) {
     return null;
   }
 
-  const value = requireValue(args[index + 1], arg);
-
-  if (key === "artifactType") {
-    attributes.artifactType = normalizeArtifactType(value);
-  } else {
-    attributes[key] = value;
-  }
+  attributes[key] = requireValue(args[index + 1], arg);
 
   return index + 1;
 }
 
-function isArtifactType(value: string): value is ArtifactType {
-  return ARTIFACT_TYPES.some((type) => type === value);
+// Tag flags take one name or a comma-separated list: --tag work --tag q3 equals --tag work,q3.
+function readTagFlag(value: string | undefined, flag: string): string[] {
+  const tags = splitTagList(requireValue(value, flag));
+
+  if (tags.length === 0) {
+    throw new CliError(`${flag} requires at least one tag name.`);
+  }
+
+  return tags;
 }
 
-function normalizeArtifactType(value: string): ArtifactType {
-  const normalized = value.toLowerCase();
+function checkedTags(values: string[]): string[] {
+  const result = normalizeTags(values);
 
-  if (isArtifactType(normalized)) {
-    return normalized;
-  }
+  if (!result.ok) throw new CliError(result.error);
 
-  const alias = ARTIFACT_TYPE_ALIASES.get(normalized);
-
-  if (alias) {
-    return alias;
-  }
-
-  console.error(
-    `Unknown --type value "${value}"; accepted types are ${ARTIFACT_TYPES.join(", ")}. Using other.`,
-  );
-
-  return "other";
+  return result.tags;
 }
 
 function parseSandbox(value: string): SandboxMode {
@@ -2090,6 +2134,7 @@ async function publishArtifact(options: PublishOptions, output = true): Promise<
     options.filePath,
     options.attributes,
     options.inferMetadata,
+    true,
   );
 
   const absoluteFilePath = resolve(options.filePath);
@@ -2403,13 +2448,27 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
       ? await ownerCommentCount(resolvedOptions.endpoint, resolvedOptions.id, token)
       : 0;
 
-  const attributes = resolvedOptions.filePath
+  const resolvedAttributes = resolvedOptions.filePath
     ? await resolveArtifactAttributes(
         resolvedOptions.filePath,
         resolvedOptions.attributes,
         resolvedOptions.inferMetadata,
+        false,
       )
     : resolvedOptions.attributes;
+
+  const attributes =
+    resolvedOptions.filePath && resolvedOptions.tagEdit
+      ? {
+          ...resolvedAttributes,
+          tags: await resolveTagEdit(
+            resolvedOptions.endpoint,
+            resolvedOptions.id,
+            token,
+            resolvedOptions.tagEdit,
+          ),
+        }
+      : resolvedAttributes;
 
   const existing = await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id);
   const assets = resolvedOptions.assets ?? existing?.assets ?? [];
@@ -2502,6 +2561,7 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
           ...(resolvedOptions.review !== undefined ? { review: resolvedOptions.review } : {}),
           ...(resolvedOptions.reviewMode ? { reviewMode: resolvedOptions.reviewMode } : {}),
           ...(resolvedOptions.reissue ? { reissue: true } : {}),
+          ...tagEditBody(resolvedOptions.tagEdit),
         }),
       },
     );
@@ -2557,6 +2617,36 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
   console.log(resolvedOptions.url ?? payload.id);
 
   return payload;
+}
+
+// Content uploads carry a full tag list, so an add/remove edit is applied to the stored tags first.
+async function resolveTagEdit(
+  endpoint: string,
+  id: string,
+  token: string,
+  edit: TagEdit,
+): Promise<string[]> {
+  const current =
+    "set" in edit ? [] : ((await fetchArtifactDetail(endpoint, id, token)).attributes.tags ?? []);
+
+  const result = applyTagEdit(current, edit);
+
+  if (!result.ok) throw new CliError(result.error);
+
+  return result.tags;
+}
+
+function tagEditBody(
+  edit: TagEdit | undefined,
+): { tags: string[] } | { addTags?: string[]; removeTags?: string[] } {
+  if (!edit) return {};
+
+  if ("set" in edit) return { tags: edit.set };
+
+  return {
+    ...(edit.add.length > 0 ? { addTags: edit.add } : {}),
+    ...(edit.remove.length > 0 ? { removeTags: edit.remove } : {}),
+  };
 }
 
 const SHARED_REVIEW_NOTICE =
@@ -2909,10 +2999,12 @@ function setArtifactAttributes(form: FormData, attributes: ArtifactAttributes): 
   }
 }
 
+// Tags are inferred only on publish: an update must not overwrite tags the owner has since edited.
 async function resolveArtifactAttributes(
   filePath: string,
   overrides: ArtifactAttributes,
   inferMetadata: boolean,
+  inferTags: boolean,
 ): Promise<ArtifactAttributes> {
   if (!inferMetadata) {
     return overrides;
@@ -2920,10 +3012,11 @@ async function resolveArtifactAttributes(
 
   const absolutePath = resolve(filePath);
   const repositoryRoot = runGit(dirname(absolutePath), ["rev-parse", "--show-toplevel"]);
+  const inferredTags = inferTags ? inferArtifactTags(absolutePath) : [];
 
   const inferred: ArtifactAttributes = {
     sourceHost: hostname(),
-    artifactType: inferArtifactType(absolutePath),
+    ...(inferredTags.length > 0 ? { tags: inferredTags } : {}),
   };
 
   const title = await inferArtifactTitle(absolutePath);
@@ -3008,30 +3101,31 @@ async function inferArtifactTitle(filePath: string): Promise<string | undefined>
     : undefined;
 }
 
-function inferArtifactType(filePath: string): ArtifactType {
+// Explicit --tag values replace these, the same way --title replaces an inferred title.
+function inferArtifactTags(filePath: string): string[] {
   const value = filePath.toLowerCase();
 
   if (value.includes("implementation-log") || value.includes("implementation_log")) {
-    return "implementation-log";
+    return ["implementation-log"];
   }
 
   if (value.includes("review")) {
-    return "review";
+    return ["review"];
   }
 
   if (value.includes("explainer") || value.includes("explanation")) {
-    return "explainer";
+    return ["explainer"];
   }
 
   if (value.includes("report") || value.includes("audit")) {
-    return "report";
+    return ["report"];
   }
 
   if (value.includes("plan")) {
-    return "plan";
+    return ["plan"];
   }
 
-  return "other";
+  return [];
 }
 
 export function sanitizeRepositoryRemote(value: string): string {
@@ -4574,7 +4668,7 @@ Options:
 Replaces content or changes expiration and review settings. Viewer URLs stay the same unless --reissue is passed.
 
 Usage:
-  pagebin update <artifact_id|viewer_url> [file] [--ttl 7d|never] [--review off|owner|shared|on] [--reissue] [--assets DIR] [--json] [--endpoint URL]
+  pagebin update <artifact_id|viewer_url> [file] [--ttl 7d|never] [--review off|owner|shared|on] [--reissue] [tag options] [--assets DIR] [--json] [--endpoint URL]
   pagebin update <file> <artifact_id|viewer_url> [--assets DIR] [--json] [--endpoint URL]
   pagebin update <file> [--assets DIR] [--json] [--endpoint URL]
 
@@ -4585,6 +4679,10 @@ Options:
                        stored mode; owner and shared also set the mode. Moving to shared exposes
                        existing comments to everyone with the link.
   --reissue            Mints a new viewer URL and revokes the old one; required to switch shared to owner.
+  --tag NAME           Replaces every tag with the given ones; repeat or pass a comma-separated list.
+  --add-tag NAME       Adds tags and keeps the rest.
+  --remove-tag NAME    Removes tags and keeps the rest; combines with --add-tag.
+  --clear-tags         Removes every tag.
   --json               Prints id, filename, dates, sandbox, review, reviewMode, size, and url as JSON.
   --endpoint URL       Worker endpoint. Inferred from viewer_url when omitted.
   -h, --help           Show this help.
@@ -4774,7 +4872,7 @@ Usage:
   pagebin publish <file> [metadata options] [--ttl 7d] [--sandbox standard|strict] [--review off|owner|shared] [--verify] [--assets DIR] [--json] [--endpoint URL]
   pagebin list [--json] [--endpoint URL]
   pagebin reissue <artifact_id> [--json] [--endpoint URL]
-  pagebin update <artifact_id|viewer_url> [file] [--ttl 7d|never] [--review off|owner|shared|on] [--reissue] [--assets DIR] [--json] [--endpoint URL]
+  pagebin update <artifact_id|viewer_url> [file] [--ttl 7d|never] [--review off|owner|shared|on] [--reissue] [tag options] [--assets DIR] [--json] [--endpoint URL]
   pagebin update <file> <artifact_id|viewer_url> [--assets DIR] [--json] [--endpoint URL]
   pagebin watch <file> [--ttl 7d] [--sandbox standard|strict] [--no-review] [--endpoint URL]
   pagebin watch <artifact_id|viewer_url> <file> [--endpoint URL]
@@ -4852,7 +4950,7 @@ pagebin review /absolute/path/artifact.html
 pagebin verify <viewer-url-or-id> /absolute/path/artifact.html --json
 \`\`\`
 
-PageBin infers repository, project, host, branch, commit, source path, title, type, and agent. Override incorrect inference with metadata flags such as \`--title\`, \`--type\`, or \`--agent\`; use \`--no-infer\` only when inference is unwanted.
+PageBin infers repository, project, host, branch, commit, source path, title, tags, and agent. Override incorrect inference with metadata flags such as \`--title\`, \`--tag\`, or \`--agent\`; use \`--no-infer\` only when inference is unwanted. Change tags later with \`pagebin update <id> --add-tag NAME\`, \`--remove-tag NAME\`, \`--tag NAME\` (replace), or \`--clear-tags\`.
 \`--type\` accepts the aliases \`log\`, \`impl-log\`, \`implementation_log\`, \`implementation\`, \`audit\`, and \`benchmark\`.
 
 Set \`PAGEBIN_ENDPOINT\` and \`PAGEBIN_PUBLISH_TOKEN\` in the environment or in \`\${XDG_CONFIG_HOME:-~/.config}/pagebin/env\`. Override that path with \`PAGEBIN_CONFIG\`.

@@ -1339,26 +1339,56 @@ describe("worker", () => {
       attributes: Record<string, string>;
     };
 
-    expect(published.attributes).toMatchObject({
+    expect(published.attributes).toEqual({
       title: "Dashboard plan",
       project: "pagebin",
       sourceHost: "sietch",
+      tags: ["plan"],
     });
 
     const updateResponse = await updateFixtureResponse(
       env,
       published.id,
       { contents: "<!doctype html><h1>done</h1>", filename: "plan.html" },
-      { attributes: JSON.stringify({ gitCommit: "abc123" }) },
+      { attributes: JSON.stringify({ gitCommit: "abc123", artifactType: "report" }) },
     );
 
     const updated = (await updateResponse.json()) as { attributes: Record<string, string> };
 
-    expect(updated.attributes).toMatchObject({
+    expect(updated.attributes).toEqual({
       title: "Dashboard plan",
       project: "pagebin",
+      sourceHost: "sietch",
       gitCommit: "abc123",
+      tags: ["plan"],
     });
+  });
+
+  test("rejects invalid artifact tags on publish", async () => {
+    const env = createEnv();
+
+    for (const tags of [["Has Space"], "work", Array.from({ length: 21 }, (_, i) => `t${i}`)]) {
+      const multipart = createMultipartBody({
+        fields: { attributes: JSON.stringify({ tags }) },
+        file: { contents: "<!doctype html><h1>plan</h1>", filename: "plan.html" },
+      });
+
+      const response = await worker.fetch(
+        new Request("https://pagebin.test/api/publish", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer publish-secret",
+            "Content-Length": String(multipart.byteLength),
+            "Content-Type": `multipart/form-data; boundary=${multipart.boundary}`,
+          },
+          body: multipart.body,
+        }),
+        env as never,
+      );
+
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as { error: string }).error).toContain("tags");
+    }
   });
 
   test("rejects invalid artifact attributes on update with a client error", async () => {
@@ -1369,7 +1399,7 @@ describe("worker", () => {
       env,
       published.id,
       { contents: "<!doctype html><h1>updated</h1>", filename: "plan.html" },
-      { attributes: JSON.stringify({ artifactType: "not-a-real-type" }) },
+      { attributes: JSON.stringify({ tags: ["not a tag"] }) },
     );
 
     expect(response.status).toBe(400);
@@ -2823,7 +2853,7 @@ interface PublishFixtureOptions {
   review?: boolean;
   reviewMode?: "owner" | "shared";
   ttlSeconds?: string;
-  attributes?: Record<string, string>;
+  attributes?: Record<string, string | string[]>;
 }
 
 interface PublishedArtifact {
@@ -6539,3 +6569,149 @@ async function publisherReview(
 
   return response.json();
 }
+
+describe("tags and the pdf kind", () => {
+  const dashboardTagsPatch = (
+    env: TestEnv,
+    id: string,
+    body: Record<string, string | string[] | null>,
+    headers: Record<string, string> = { "X-PageBin-Dashboard": "1" },
+  ) =>
+    worker.fetch(
+      new Request(`http://localhost/api/dashboard/artifacts/${id}/tags`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      }),
+      env as never,
+    );
+
+  test("edits tags through PATCH /api/artifacts/:id with replace, add, and remove", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { attributes: { tags: ["Plan", "draft"] } });
+
+    expect((await readMetadataFixture(env, published.id)).attributes.tags).toEqual([
+      "plan",
+      "draft",
+    ]);
+
+    const edited = await patchArtifact(env, published.id, {
+      addTags: ["Shipped", "plan"],
+      removeTags: ["draft"],
+    });
+
+    expect(edited.status).toBe(200);
+    expect(((await edited.json()) as { attributes: { tags: string[] } }).attributes.tags).toEqual([
+      "plan",
+      "shipped",
+    ]);
+
+    const before = await readMetadataFixture(env, published.id);
+    const noOp = await patchArtifact(env, published.id, { addTags: ["plan"] });
+
+    expect(noOp.status).toBe(200);
+    expect((await readMetadataFixture(env, published.id)).revision).toBe(before.revision);
+
+    for (const body of [
+      { tags: ["a"], addTags: ["b"] },
+      { addTags: ["x"], removeTags: ["x"] },
+      { tags: ["Not valid"] },
+      { tags: "plan" },
+      { removeTags: [42] },
+    ]) {
+      expect((await patchArtifact(env, published.id, body)).status).toBe(400);
+    }
+
+    const cleared = await patchArtifact(env, published.id, { tags: [] });
+
+    expect(cleared.status).toBe(200);
+    expect((await readMetadataFixture(env, published.id)).attributes).not.toHaveProperty("tags");
+  });
+
+  test("updates tags from the dashboard and keeps the warm index in sync", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { attributes: { title: "Roadmap" } });
+
+    expect((await readDashboardEntries(env))[0]?.attributes.tags).toBeUndefined();
+    expect(env.ARTIFACTS.objects.has(DASHBOARD_INDEX_KEY)).toBe(true);
+
+    expect((await dashboardTagsPatch(env, published.id, { tags: ["work"] }, {})).status).toBe(403);
+    expect((await dashboardTagsPatch(env, published.id, { review: "false" })).status).toBe(400);
+    expect((await dashboardTagsPatch(env, published.id, { tags: null })).status).toBe(400);
+    expect((await dashboardTagsPatch(env, published.id, { tags: ["Bad Tag"] })).status).toBe(400);
+    expect((await dashboardTagsPatch(env, "missing-artifact-0001", { tags: ["a"] })).status).toBe(
+      404,
+    );
+
+    const response = await dashboardTagsPatch(env, published.id, { tags: ["Work", "q3", "work"] });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ attributes: { tags: ["work", "q3"] } });
+
+    const stored = await env.ARTIFACTS.get(DASHBOARD_INDEX_KEY);
+
+    const index = JSON.parse(await stored!.text()) as {
+      entries: Record<string, DashboardIndexEntry>;
+    };
+
+    expect(index.entries[published.id]?.attributes).toMatchObject({
+      title: "Roadmap",
+      tags: ["work", "q3"],
+    });
+
+    const searched = await worker.fetch(
+      new Request("http://localhost/api/dashboard/artifacts?search=q3"),
+      env as never,
+    );
+
+    expect(((await searched.json()) as { total: number }).total).toBe(1);
+  });
+
+  test("indexes PDFs with the pdf kind, apart from HTML documents and files", async () => {
+    const env = createEnv();
+
+    const commitBundle = async (files: Record<string, string>): Promise<{ id: string }> =>
+      (await (await beginBundle(env, files)).commit()).json() as Promise<{ id: string }>;
+
+    const pdf = await commitBundle({ "paper.pdf": "%PDF-1.7" });
+    const html = await publishFixture(env);
+    const file = await commitBundle({ "data.zip": "PK" });
+
+    const entries = await readDashboardEntries(env);
+    const kinds = Object.fromEntries(entries.map((entry) => [entry.id, entry.kind]));
+
+    expect(kinds).toEqual({ [pdf.id]: "pdf", [html.id]: "document", [file.id]: "file" });
+    expect(entries.find((entry) => entry.id === pdf.id)?.contentType).toBe("application/pdf");
+  });
+
+  test("folds a stored legacy artifactType into tags on read and accepts it from old CLIs on publish", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    const key = `artifacts/${published.id}/metadata.json`;
+    const metadata = JSON.parse(await (await env.ARTIFACTS.get(key))!.text());
+
+    metadata.attributes = { title: "Legacy", artifactType: "report", tags: ["work"] };
+    await env.ARTIFACTS.put(key, JSON.stringify(metadata));
+    await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY);
+
+    const [entry] = await readDashboardEntries(env);
+
+    expect(entry?.attributes).toEqual({ title: "Legacy", tags: ["work", "report"] });
+
+    const detail = await worker.fetch(
+      new Request(`https://pagebin.test/api/artifacts/${published.id}`, {
+        headers: { Authorization: "Bearer publish-secret" },
+      }),
+      env as never,
+    );
+
+    expect(((await detail.json()) as { attributes: object }).attributes).toEqual({
+      title: "Legacy",
+      tags: ["work", "report"],
+    });
+
+    const oldCli = await publishFixture(env, { attributes: { artifactType: "other" } });
+
+    expect((await readMetadataFixture(env, oldCli.id)).attributes).toEqual({});
+  });
+});

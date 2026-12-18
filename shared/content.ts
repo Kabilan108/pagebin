@@ -64,8 +64,12 @@ export function contentType(path: string): string {
   return CONTENT_TYPES.get(ext ?? "") ?? "application/octet-stream";
 }
 
-export function contentKind(type: string): "document" | "image" | "video" | "audio" | "file" {
+export type ContentKind = "document" | "pdf" | "image" | "video" | "audio" | "file";
+
+export function contentKind(type: string): ContentKind {
   if (type.startsWith("text/html")) return "document";
+
+  if (type === "application/pdf") return "pdf";
 
   if (type.startsWith("image/")) return "image";
 

@@ -121,7 +121,7 @@ describe("parseArgs", () => {
           "Dashboard plan",
           "--project",
           "dashboard",
-          "--type",
+          "--tag",
           "plan",
         ],
         { PAGEBIN_ENDPOINT: "https://example.com" },
@@ -133,7 +133,7 @@ describe("parseArgs", () => {
         attributes: {
           title: "Dashboard plan",
           project: "dashboard",
-          artifactType: "plan",
+          tags: ["plan"],
         },
       },
     });
@@ -250,22 +250,84 @@ describe("parseArgs", () => {
     }
   });
 
-  test("normalizes type aliases case-insensitively", () => {
-    const aliases = {
-      log: "implementation-log",
-      "IMPL-LOG": "implementation-log",
-      implementation_log: "implementation-log",
-      Implementation: "implementation-log",
-      audit: "report",
-      BENCHMARK: "report",
-    };
+  test("collects repeated and comma-separated publish tags, normalized and deduplicated", () => {
+    expect(
+      parseArgs(["publish", "plan.html", "--tag", " Work ", "--tag", "q3,REPORT,work"], {
+        PAGEBIN_ENDPOINT: "https://example.com",
+      }),
+    ).toMatchObject({ options: { attributes: { tags: ["work", "q3", "report"] } } });
 
-    for (const [alias, artifactType] of Object.entries(aliases)) {
-      expect(
-        parseArgs(["publish", "plan.html", "--type", alias], {
+    for (const [args, message] of [
+      [["--tag", "has space"], 'Tag "has space" may contain only'],
+      [["--tag", ","], "--tag requires at least one tag name."],
+      [["--tag", "x".repeat(33)], "longer than 32 characters"],
+      [["--tag", Array.from({ length: 21 }, (_, i) => `t${i}`).join(",")], "at most 20 tags"],
+    ] as const) {
+      expect(() =>
+        parseArgs(["publish", "plan.html", ...args], { PAGEBIN_ENDPOINT: "https://example.com" }),
+      ).toThrow(message);
+    }
+  });
+
+  test("rejects the removed --type flag", () => {
+    for (const command of ["publish", "watch"]) {
+      expect(() =>
+        parseArgs([command, "plan.html", "--type", "plan"], {
           PAGEBIN_ENDPOINT: "https://example.com",
         }),
-      ).toMatchObject({ options: { attributes: { artifactType } } });
+      ).toThrow(`Unknown option for ${command}: --type`);
+    }
+
+    expect(() =>
+      parseArgs(["update", "artifact-id-1234", "plan.html", "--type", "plan"], {
+        PAGEBIN_ENDPOINT: "https://example.com",
+      }),
+    ).toThrow("Unknown option for update: --type");
+  });
+
+  test("documents --tag, not the removed --type, in publish help, the skill, and the README", async () => {
+    const help = await runPagebin(["publish", "--help"], {});
+    const skill = await runPagebin(["skill"], {});
+    const readme = await readFile(join(import.meta.dir, "..", "README.md"), "utf8");
+
+    expect(help.exitCode).toBe(0);
+    expect(skill.exitCode).toBe(0);
+
+    for (const text of [help.stdout, skill.stdout]) {
+      expect(text).toContain("--tag");
+      expect(text).not.toContain("--type");
+    }
+
+    expect(readme).not.toMatch(/pagebin \w+ .*--type/);
+  });
+
+  test("parses update tag edits without a file and rejects conflicting combinations", () => {
+    const env = { PAGEBIN_ENDPOINT: "https://example.com" };
+
+    expect(parseArgs(["update", "artifact-id-1234", "--tag", "Work,q3"], env)).toMatchObject({
+      command: "update",
+      options: { filePath: null, tagEdit: { set: ["work", "q3"] } },
+    });
+
+    expect(parseArgs(["update", "artifact-id-1234", "--clear-tags"], env)).toMatchObject({
+      options: { tagEdit: { set: [] } },
+    });
+
+    expect(
+      parseArgs(
+        ["update", "artifact-id-1234", "--add-tag", "a,b", "--remove-tag", "c", "--add-tag", "D"],
+        env,
+      ),
+    ).toMatchObject({ options: { tagEdit: { add: ["a", "b", "d"], remove: ["c"] } } });
+
+    for (const [args, message] of [
+      [["--tag", "a", "--add-tag", "b"], "--tag replaces every tag"],
+      [["--clear-tags", "--remove-tag", "b"], "--clear-tags replaces every tag"],
+      [["--tag", "a", "--clear-tags"], "--tag and --clear-tags cannot be combined."],
+      [["--add-tag", "a", "--remove-tag", "a"], 'Tag "a" cannot be both added and removed.'],
+      [["--add-tag", "Bad!"], 'Tag "bad!" may contain only'],
+    ] as const) {
+      expect(() => parseArgs(["update", "artifact-id-1234", ...args], env)).toThrow(message);
     }
   });
 
@@ -806,7 +868,7 @@ describe("skill command", () => {
     expect(result.stdout).toContain("Never give users a `/raw/.../v/<n>/...` URL");
     expect(result.stdout).toContain("take a screenshot before deciding that the artifact is blank");
     expect(result.stdout).toContain("PAGEBIN_CONFIG");
-    expect(result.stdout).toContain("`implementation_log`");
+    expect(result.stdout).toContain("--add-tag NAME");
     expect(result.stdout).not.toContain("highlight.js");
   });
 
@@ -1008,7 +1070,7 @@ describe("publish command", () => {
         expect(JSON.parse(String(form.get("attributes")))).toEqual({
           title: "Explicit title",
           project: "dashboard",
-          artifactType: "plan",
+          tags: ["plan", "work"],
         });
 
         return Response.json(
@@ -1040,8 +1102,8 @@ describe("publish command", () => {
           "Explicit title",
           "--project",
           "dashboard",
-          "--type",
-          "plan",
+          "--tag",
+          "plan,work",
         ],
         { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
       );
@@ -1354,7 +1416,7 @@ flowchart LR
   });
 });
 
-describe("configuration and type aliases", () => {
+describe("configuration and tag inference", () => {
   test("reads quoted and exported credentials from the config file", async () => {
     const directory = await mkdtemp(join(tmpdir(), "pagebin-config-test-"));
     const configPath = join(directory, "env");
@@ -1552,15 +1614,16 @@ describe("configuration and type aliases", () => {
     expect(missingToken.stderr).toContain(configPath);
   });
 
-  test("warns on an unknown type and publishes it as other without polluting JSON", async () => {
-    const filePath = await writeTempFile("unknown-type.html", "<!doctype html><h1>report</h1>");
-    const statePath = `${filePath}.state.json`;
+  test("infers one tag from the filename on publish unless --tag or --no-infer is given", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-tag-infer-"));
+    const sent: Array<{ filename: string; tags: string[] | undefined }> = [];
 
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
         const form = await request.formData();
-        expect(JSON.parse(String(form.get("attributes"))).artifactType).toBe("other");
+        const attributes = JSON.parse(String(form.get("attributes") ?? "{}"));
+        sent.push({ filename: String(form.get("filename")), tags: attributes.tags });
         const origin = new URL(request.url).origin;
 
         return Response.json({
@@ -1571,22 +1634,186 @@ describe("configuration and type aliases", () => {
           revision: 1,
           version: 1,
           contentSha256: "a".repeat(64),
-          attributes: { artifactType: "other" },
+          attributes,
         });
+      },
+    });
+
+    const cases: Array<[string, string[]]> = [
+      ["weekly-audit.html", []],
+      ["rollout-plan.html", ["--tag", "Work"]],
+      ["design-review.html", ["--no-infer"]],
+      ["notes.html", []],
+      ["impl_implementation-log.html", []],
+    ];
+
+    try {
+      for (const [filename, flags] of cases) {
+        const filePath = join(directory, filename);
+        await writeFile(filePath, "<!doctype html><h1>x</h1>");
+
+        const result = await runPagebin(
+          ["publish", filePath, ...flags, "--json", "--endpoint", server.url.origin],
+          {
+            PAGEBIN_PUBLISH_TOKEN: "publish-token",
+            PAGEBIN_STATE_PATH: join(directory, `${filename}.state.json`),
+          },
+        );
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stderr).toBe("");
+      }
+
+      expect(sent).toEqual([
+        { filename: "weekly-audit.html", tags: ["report"] },
+        { filename: "rollout-plan.html", tags: ["work"] },
+        { filename: "design-review.html", tags: undefined },
+        { filename: "notes.html", tags: undefined },
+        { filename: "impl_implementation-log.html", tags: ["implementation-log"] },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("update tags", () => {
+  const artifactResponse = (attributes: Record<string, unknown>) => ({
+    id: "artifact-id-1234",
+    filename: "plan.html",
+    createdAt: "2026-07-12T00:00:00.000Z",
+    updatedAt: "2026-07-15T00:00:00.000Z",
+    expiresAt: null,
+    sandbox: "standard",
+    size: 31,
+    revision: 2,
+    version: 1,
+    versions: [
+      {
+        version: 1,
+        size: 31,
+        createdAt: "2026-07-12T00:00:00.000Z",
+        contentSha256: "a".repeat(64),
+        current: true,
+      },
+    ],
+    contentSha256: "a".repeat(64),
+    attributes,
+  });
+
+  test("sends tag edits through PATCH when no file is given", async () => {
+    const bodies: unknown[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        expect(request.method).toBe("PATCH");
+        expect(new URL(request.url).pathname).toBe("/api/artifacts/artifact-id-1234");
+        bodies.push(await request.json());
+
+        return Response.json(artifactResponse({ tags: ["work"] }));
+      },
+    });
+
+    try {
+      for (const flags of [
+        ["--add-tag", "Work", "--remove-tag", "draft"],
+        ["--tag", "a,b"],
+        ["--clear-tags"],
+        ["--remove-tag", "old", "--ttl", "never"],
+      ]) {
+        const result = await runPagebin(
+          ["update", "artifact-id-1234", ...flags, "--json", "--endpoint", server.url.origin],
+          { PAGEBIN_PUBLISH_TOKEN: "publish-token" },
+        );
+
+        expect(result.exitCode).toBe(0);
+        expect(JSON.parse(result.stdout).attributes.tags).toEqual(["work"]);
+      }
+
+      expect(bodies).toEqual([
+        { addTags: ["work"], removeTags: ["draft"] },
+        { tags: ["a", "b"] },
+        { tags: [] },
+        { ttlSeconds: null, removeTags: ["old"] },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("sends add/remove tag edits with a content update for the Worker to apply, without a pre-read", async () => {
+    const filePath = await writeTempFile("cli-tag-plan.html", "<!doctype html><h1>updated</h1>");
+    const requests: string[] = [];
+    let uploadedAttributes: Record<string, unknown> | null = null;
+    const tagFields: string[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        requests.push(`${request.method} ${path}`);
+
+        if (request.method === "PUT" && path === "/api/artifacts/artifact-id-1234/content") {
+          const form = await request.formData();
+          uploadedAttributes = JSON.parse(String(form.get("attributes")));
+          tagFields.push(String(form.get("addTags")), String(form.get("removeTags")));
+
+          return Response.json(artifactResponse({ tags: ["plan", "concurrent", "shipped"] }));
+        }
+
+        return new Response("unexpected", { status: 500 });
       },
     });
 
     try {
       const result = await runPagebin(
-        ["publish", filePath, "--type", "mystery", "--json", "--endpoint", server.url.origin],
-        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+        [
+          "update",
+          "artifact-id-1234",
+          filePath,
+          "--add-tag",
+          "shipped",
+          "--remove-tag",
+          "draft",
+          "--endpoint",
+          server.url.origin,
+        ],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: `${filePath}.state.json` },
       );
 
       expect(result.exitCode).toBe(0);
-      expect(result.stderr).toBe(
-        'Unknown --type value "mystery"; accepted types are plan, report, review, explainer, implementation-log, other. Using other.\n',
+      expect(requests).toEqual(["PUT /api/artifacts/artifact-id-1234/content"]);
+      expect(uploadedAttributes).not.toHaveProperty("tags");
+      expect(tagFields).toEqual(['["shipped"]', '["draft"]']);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("never infers tags from the filename on a content update", async () => {
+    const filePath = await writeTempFile("cli-quarterly-report.html", "<!doctype html><h1>r</h1>");
+    let uploadedAttributes: Record<string, unknown> | null = null;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const form = await request.formData();
+        uploadedAttributes = JSON.parse(String(form.get("attributes")));
+
+        return Response.json(artifactResponse(uploadedAttributes ?? {}));
+      },
+    });
+
+    try {
+      const result = await runPagebin(
+        ["update", "artifact-id-1234", filePath, "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: `${filePath}.state.json` },
       );
-      expect(JSON.parse(result.stdout).attributes.artifactType).toBe("other");
+
+      expect(result.exitCode).toBe(0);
+      expect(uploadedAttributes).not.toBeNull();
+      expect(uploadedAttributes).not.toHaveProperty("tags");
     } finally {
       server.stop(true);
     }
@@ -4469,6 +4696,89 @@ describe("review modes on publish and update", () => {
         rawUrl: `${origin}/raw/${id}/bundle-token`,
         reviewMode: "owner",
       });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("sends add/remove tag edits in the staged bundle session instead of a full tag list", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pagebin-bundle-tags-"));
+    const statePath = join(directory, "artifacts.json");
+    const filePath = join(directory, "index.html");
+    await writeFile(filePath, "<h1>bundle</h1>");
+    const id = "artifact-id-1234";
+    let sessionBody: Record<string, unknown> = {};
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+
+        if (request.method === "GET") return Response.json(artifactDetail());
+
+        if (url.pathname === "/api/uploads") {
+          sessionBody = (await request.json()) as Record<string, unknown>;
+
+          return Response.json({ id, sessionId: "session-id-12345", missing: ["index.html"] });
+        }
+
+        if (url.pathname.endsWith("/file")) return Response.json({ uploaded: true });
+
+        return Response.json({
+          ...updatePayload({ version: 2 }),
+          entrypoint: "index.html",
+          files: [],
+        });
+      },
+    });
+
+    const origin = server.url.origin;
+
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        artifacts: [
+          {
+            endpoint: origin,
+            id,
+            url: `${origin}/p/${id}/token`,
+            rawUrl: `${origin}/raw/${id}/token`,
+            filePath,
+            createdAt: FIXTURE_TIME,
+            updatedAt: FIXTURE_TIME,
+            revision: 1,
+            review: true,
+            reviewMode: "owner",
+            contentSha256: null,
+            attributes: {},
+            bundle: true,
+            assets: [],
+          },
+        ],
+      }),
+    );
+
+    try {
+      const result = await runPagebin(
+        [
+          "update",
+          filePath,
+          "--add-tag",
+          "Shipped",
+          "--remove-tag",
+          "draft",
+          "--no-infer",
+          "--endpoint",
+          origin,
+        ],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.stderr).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(sessionBody).toMatchObject({ id, addTags: ["shipped"], removeTags: ["draft"] });
+      expect(sessionBody.attributes).not.toHaveProperty("tags");
     } finally {
       server.stop(true);
     }

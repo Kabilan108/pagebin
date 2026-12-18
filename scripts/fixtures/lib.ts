@@ -1,8 +1,10 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-export const ROOT = resolve(import.meta.dir, "..", "..");
+// import.meta.url rather than Bun's import.meta.dir: scripts/migrate-tags.ts imports this under Node.
+export const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 
 export const PROD_BUCKET = "pagebin-artifacts";
 
@@ -12,7 +14,7 @@ export const PREVIEW_BUCKET = "pagebin-preview";
 
 export const LOCAL_BUCKET = "pagebin-artifacts-local";
 
-export const DASHBOARD_INDEX_KEY = "_index/dashboard-v1.json";
+export { DASHBOARD_INDEX_KEY } from "../../shared/dashboard-index.ts";
 
 export const ARTIFACT_ID_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
@@ -263,7 +265,12 @@ function objectPath(key: string): string {
 // Thin client for the account-level R2 REST API that wrangler itself uses. It cannot set
 // custom metadata on writes, so thumbnails written through it carry none.
 export class R2Rest {
-  constructor(private readonly credentials: CloudflareCredentials) {}
+  // A plain field, not a parameter property: Node's type stripping rejects those.
+  private readonly credentials: CloudflareCredentials;
+
+  constructor(credentials: CloudflareCredentials) {
+    this.credentials = credentials;
+  }
 
   private url(path: string): string {
     return `https://api.cloudflare.com/client/v4/accounts/${this.credentials.accountId}/r2/buckets${path}`;

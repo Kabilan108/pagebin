@@ -112,6 +112,8 @@ interface BundleUploadOptions {
   reissue?: boolean;
   ttlSeconds?: number | null | undefined;
   attributes: ArtifactAttributes;
+  addTags?: string[];
+  removeTags?: string[];
 }
 
 export async function sendBundle(

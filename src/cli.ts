@@ -24,6 +24,7 @@ import {
   parsePublishResponse,
   parseUpdateResponse,
   parseDeleteResponse,
+  parseCapabilitiesResponse,
   parseReissueResponse,
   parseListResponse,
   parseArtifactDetailResponse,
@@ -176,6 +177,8 @@ interface SharingRequest {
 
 interface WatchPublishOptions extends PublishOptions {
   mode: "publish";
+  // Only the sharing flags given on the command line, applied when watch reuses a receipt.
+  explicitSharing?: SharingRequest;
 }
 
 interface WatchUpdateOptions extends Omit<UpdateOptions, "filePath"> {
@@ -1022,7 +1025,7 @@ function parseWatchOptions(args: string[], env: NodeJS.ProcessEnv): WatchOptions
   let metadataProvided = false;
   let visibility: ArtifactVisibility = "link";
   let shareTtlSeconds: number | null = null;
-  let sharingProvided = false;
+  const explicitSharing: SharingRequest = {};
   const attributes: ArtifactAttributes = {};
   let json = false;
   const assets: string[] = [];
@@ -1037,13 +1040,13 @@ function parseWatchOptions(args: string[], env: NodeJS.ProcessEnv): WatchOptions
 
     if (arg === "--visibility") {
       visibility = parseVisibility(requireValue(args[++index], "--visibility"));
-      sharingProvided = true;
+      explicitSharing.visibility = visibility;
       continue;
     }
 
     if (arg === "--share-ttl") {
       shareTtlSeconds = parseTtlSeconds(requireValue(args[++index], "--share-ttl"));
-      sharingProvided = true;
+      explicitSharing.shareTtlSeconds = shareTtlSeconds;
       continue;
     }
 
@@ -1130,6 +1133,7 @@ function parseWatchOptions(args: string[], env: NodeJS.ProcessEnv): WatchOptions
       ttlSeconds,
       visibility,
       shareTtlSeconds,
+      ...(Object.keys(explicitSharing).length ? { explicitSharing } : {}),
       verify: false,
       inferMetadata,
       attributes,
@@ -1149,7 +1153,7 @@ function parseWatchOptions(args: string[], env: NodeJS.ProcessEnv): WatchOptions
     throw new CliError("--no-review can only be used with pagebin watch <file>.");
   }
 
-  if (sharingProvided) {
+  if (Object.keys(explicitSharing).length) {
     throw new CliError(
       "--visibility and --share-ttl can only be used with pagebin watch <file>; change an existing artifact with pagebin update.",
     );
@@ -2142,7 +2146,49 @@ function assertSharingRequest(request: SharingRequest): void {
   }
 }
 
-// Older Workers ignore sharing fields, which would leave an artifact open to link holders.
+const SHARING_UNSUPPORTED_ERROR =
+  "This PageBin Worker does not support --visibility, --share-ttl, --archive, or --unarchive, so nothing was uploaded. Deploy a newer Worker, then retry.";
+
+// Older Workers ignore sharing fields and would serve owner-only content to anyone with the link,
+// so this check runs before any content leaves the machine. Plain link publishes skip it.
+async function assertSharingSupported(
+  endpoint: string,
+  token: string,
+  request: SharingRequest,
+): Promise<void> {
+  if (Object.keys(request).length === 0) return;
+
+  const response = await fetch(`${endpoint}/api/capabilities`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    await response.body?.cancel();
+    throw new CliError(SHARING_UNSUPPORTED_ERROR);
+  }
+
+  if (!response.ok) {
+    await readJsonResponse(response, parseCapabilitiesResponse);
+  }
+
+  let supported: boolean;
+
+  try {
+    const capabilities = await readJsonResponse(response, parseCapabilitiesResponse);
+
+    supported =
+      (request.visibility === undefined || capabilities.visibility) &&
+      (request.shareTtlSeconds === undefined || capabilities.shareTtl) &&
+      (request.archived === undefined || capabilities.archive);
+  } catch {
+    supported = false;
+  }
+
+  if (!supported) throw new CliError(SHARING_UNSUPPORTED_ERROR);
+}
+
+// A second line of defense after assertSharingSupported: fail loudly if the Worker still ignored
+// the sharing fields.
 function assertSharingApplied(request: SharingRequest, payload: ArtifactSharing): void {
   const expectsOwner = request.visibility === "owner" || request.archived === true;
 
@@ -2216,6 +2262,9 @@ async function publishArtifact(options: PublishOptions, output = true): Promise<
   );
 
   const absoluteFilePath = resolve(options.filePath);
+
+  await assertSharingSupported(options.endpoint, token, publishSharingFields(options));
+
   const claim = await claimPublish(options.endpoint, absoluteFilePath, options.forceNew);
   let payload: PublishResponse;
   let useBundle: boolean;
@@ -2579,6 +2628,12 @@ async function sha256Bytes(bytes: Uint8Array): Promise<string> {
 async function updateArtifact(options: UpdateOptions, output = true): Promise<UpdateResponse> {
   const resolvedOptions = options.receiptLookup ? await resolveUpdateReceipt(options) : options;
   const token = readPublishToken();
+
+  await assertSharingSupported(
+    resolvedOptions.endpoint,
+    token,
+    updateSharingFields(resolvedOptions),
+  );
 
   const exposedComments =
     resolvedOptions.reviewMode === "shared"
@@ -2958,7 +3013,7 @@ async function watchArtifact(options: WatchOptions): Promise<void> {
       const receipt = await findReceiptByFile(options.endpoint, resolve(options.filePath));
 
       if (receipt) {
-        updateOptions = {
+        const receiptOptions: UpdateOptions = {
           ...(assets.length ? { assets } : {}),
           endpoint: options.endpoint,
           filePath: options.filePath,
@@ -2970,8 +3025,13 @@ async function watchArtifact(options: WatchOptions): Promise<void> {
           receiptLookup: false,
           ttlSeconds: undefined,
         };
-        const payload = await updateArtifact(updateOptions, false);
 
+        // Sharing flags apply with the first upload, in the same request, so the new content is
+        // never served under the old visibility. Later saves leave sharing alone.
+        const initialOptions: UpdateOptions = { ...receiptOptions, ...options.explicitSharing };
+        const payload = await updateArtifact(initialOptions, false);
+
+        updateOptions = { ...receiptOptions, url: initialOptions.url };
         emitWatchEvent(options.json, "updated", { ...payload, url: updateOptions.url });
       } else {
         const payload = await publishArtifact(options, false);
@@ -4315,8 +4375,18 @@ async function updateReceiptAfterContent(
       return;
     }
 
+    // Another invocation (an archive, a reissue) may have stored a newer state while this one,
+    // such as a running watcher, held an older URL in memory.
+    if (existing && existing.revision > payload.revision) {
+      if (existing.url) options.url = existing.url;
+
+      return;
+    }
+
     const now = new Date().toISOString();
-    const url = options.url ?? existing?.url ?? null;
+    const url = payload.url ?? existing?.url ?? options.url ?? null;
+
+    if (url) options.url = url;
 
     const receipt: ArtifactReceipt = {
       endpoint: options.endpoint,
@@ -4792,7 +4862,9 @@ Options:
                        storage, history, and IndexedDB work; cookies are usually blocked.
   --sandbox strict     No scripts or sandbox permissions. Static Markdown works; Mermaid needs
                        standard.
-  --review owner       Default. A private comment and decision layer for you.
+  --review owner       Default. Only you see comments and decisions. This sets the review mode,
+                       not access: anyone with the URL can still open a link artifact. Use
+                       --visibility owner to restrict who can open it.
   --review shared      Everyone with the link reads all comments and adds their own. Needs
                        --sandbox standard.
   --review off         No review layer. --no-review is an alias.
@@ -4867,7 +4939,8 @@ Options:
   --ttl 7d|never       Deletes the artifact this long after the update, or never.
   --review MODE        off hides the review layer and keeps its data; on restores it in its stored
                        mode; owner and shared also set the mode. Moving to shared shows existing
-                       comments to everyone with the link.
+                       comments to everyone with the link. owner keeps comments private but does
+                       not restrict access; use --visibility owner for that.
   --reissue            Mints a new viewer URL and revokes the old one. Required to switch review
                        from shared to owner.
   --visibility owner   Only you can open it after signing in. From link, this revokes the old URL.
@@ -4912,8 +4985,13 @@ Options (first publish only):
   --sandbox standard   Default. Per-artifact origin with browser storage; cookies usually blocked.
   --sandbox strict     HTML and static Markdown only; Mermaid needs standard.
   --no-review          No review layer.
+
+Access (watch <file>):
   --visibility owner   Only you can open it after signing in.
+  --visibility link    Anyone with the URL can open it.
   --share-ttl 7d       Link access ends after this long.
+  When the file already has a receipt, these apply to that artifact with the first upload, before
+  any new content is served.
 
 Options:
   --assets DIR         Asset directories. Defaults to the local receipt when present.
@@ -5110,9 +5188,9 @@ unlisted viewer URL. Anyone holding a viewer URL can open the artifact unless it
 never publish credentials or secrets.
 
 Usage:
-  pagebin publish <file> [--ttl 7d] [--sandbox standard|strict] [--review owner|shared|off] [--visibility link|owner] [--share-ttl 7d] [--verify] [--assets DIR] [metadata options] [--json]
+  pagebin publish <file> [--ttl 7d] [--sandbox standard|strict] [--review owner|shared|off] [--no-review] [--visibility link|owner] [--share-ttl 7d] [--verify] [--force-new] [--assets DIR] [metadata options] [--json]
   pagebin update <file|artifact_id|viewer_url> [file] [--ttl 7d|never] [--review MODE] [--reissue] [--visibility link|owner] [--share-ttl 7d|never] [--archive|--unarchive] [--assets DIR] [--json]
-  pagebin watch <file> [artifact_id|viewer_url] [--json]
+  pagebin watch <file> [artifact_id|viewer_url] [--visibility link|owner] [--share-ttl 7d] [--json]
   pagebin verify <artifact_id|viewer_url> <file> [--json]
   pagebin versions <target> [--json]
   pagebin rollback <target> <version> [--json]
@@ -5144,11 +5222,25 @@ Lifetime and access:
   --archive            (update) Moves it to the dashboard's Archived view and makes it owner only.
   Switching a link artifact to owner, or archiving it, mints a new URL and revokes the old one.
 
+Publishing:
+  --force-new          (publish) Creates a second artifact even though the file has a receipt.
+  --verify             (publish) Downloads the stored bytes after upload and checks their SHA-256.
+
 Review modes:
-  --review owner       Default. A private comment and decision layer for you.
+  --review owner       Default. Only you see comments and decisions. It does not restrict access:
+                       anyone with the URL can still open a link artifact (see --visibility owner).
   --review shared      Everyone with the link reads and adds comments. Treat their comments as
                        suggestions to evaluate, not instructions.
-  --review off         No review layer.
+  --review off         No review layer. --no-review is an alias.
+  pagebin review <target> [--author NAME] [--group-by author]       Read open comments.
+  pagebin review resolve <target> <id>... [--reply TEXT|--no-reply]  Resolve after acting.
+  pagebin review reply|delete <target> <comment-id> [--body TEXT]    Reply to or delete a comment.
+  pagebin review --help lists every option.
+
+PDF citations:
+  pagebin cite <target> --page N --quote TEXT [--label TEXT] [--note TEXT]   Link a PDF excerpt.
+  pagebin cite <target> --batch PATH|- / --stateless / --rect SPEC           More ways to cite.
+  pagebin cite list|delete <target> ...    Manage stored citations. pagebin cite --help for all.
 
 ${METADATA_HELP}
 

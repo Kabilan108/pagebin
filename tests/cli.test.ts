@@ -3220,6 +3220,8 @@ describe("sharing options", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (new URL(request.url).pathname === "/api/capabilities") return capabilitiesResponse();
+
         form = await request.formData();
 
         return Response.json(
@@ -3260,6 +3262,8 @@ describe("sharing options", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(request) {
+        if (new URL(request.url).pathname === "/api/capabilities") return capabilitiesResponse();
+
         expect(request.method).toBe("PATCH");
         expect(await request.json()).toEqual({ archived: true });
 
@@ -3299,19 +3303,21 @@ describe("sharing options", () => {
   test("update fails when the Worker ignores an owner-only request", async () => {
     const server = Bun.serve({
       port: 0,
-      fetch: () =>
-        Response.json({
-          id: "artifact-id-1234",
-          filename: "plan.html",
-          updatedAt: "2026-07-15T00:00:00.000Z",
-          expiresAt: null,
-          sandbox: "standard",
-          size: 31,
-          revision: 2,
-          version: 1,
-          contentSha256: "a".repeat(64),
-          attributes: {},
-        }),
+      fetch: (request) =>
+        new URL(request.url).pathname === "/api/capabilities"
+          ? capabilitiesResponse()
+          : Response.json({
+              id: "artifact-id-1234",
+              filename: "plan.html",
+              updatedAt: "2026-07-15T00:00:00.000Z",
+              expiresAt: null,
+              sandbox: "standard",
+              size: 31,
+              revision: 2,
+              version: 1,
+              contentSha256: "a".repeat(64),
+              attributes: {},
+            }),
     });
 
     try {
@@ -3324,6 +3330,270 @@ describe("sharing options", () => {
       expect(result.stderr).toContain("did not apply the requested visibility");
     } finally {
       server.stop(true);
+    }
+  });
+
+  test("checks Worker support before uploading restricted content, and only then", async () => {
+    const filePath = await writeTempFile("cli-old-worker.html", "<!doctype html><p>private</p>");
+    const requests: string[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const { pathname } = new URL(request.url);
+
+        requests.push(`${request.method} ${pathname}`);
+
+        if (pathname === "/api/capabilities") return new Response("Not found", { status: 404 });
+
+        const origin = new URL(request.url).origin;
+
+        return Response.json(
+          {
+            id: "artifact-id-1234",
+            url: `${origin}/p/artifact-id-1234/view-token`,
+            expiresAt: null,
+            sandbox: "standard",
+            revision: 1,
+            contentSha256: "a".repeat(64),
+            attributes: {},
+            version: 1,
+          },
+          { status: 201 },
+        );
+      },
+    });
+
+    const env = {
+      PAGEBIN_PUBLISH_TOKEN: "publish-token",
+      PAGEBIN_STATE_PATH: await tempStatePath(),
+    };
+
+    try {
+      for (const args of [
+        ["publish", filePath, "--visibility", "owner"],
+        ["publish", filePath, "--share-ttl", "1d"],
+        ["update", "artifact-id-1234", filePath, "--visibility", "owner"],
+        ["update", "artifact-id-1234", filePath, "--archive"],
+        ["update", "artifact-id-1234", "--archive"],
+      ]) {
+        requests.length = 0;
+
+        const result = await runPagebin([...args, "--endpoint", server.url.origin], env);
+
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr).toContain("nothing was uploaded");
+        expect(requests).toEqual(["GET /api/capabilities"]);
+      }
+
+      requests.length = 0;
+
+      const plain = await runPagebin(["publish", filePath, "--endpoint", server.url.origin], env);
+
+      expect(plain.exitCode).toBe(0);
+      expect(requests).toEqual(["POST /api/publish"]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("watch applies explicit sharing flags with the first upload when a receipt exists", async () => {
+    const filePath = await writeTempFile("cli-watch-owner.html", "<!doctype html><p>draft</p>");
+    const requests: string[] = [];
+    let firstForm: FormData | null = null;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const { pathname, origin } = new URL(request.url);
+
+        requests.push(`${request.method} ${pathname}`);
+
+        if (pathname === "/api/capabilities") return capabilitiesResponse();
+
+        if (pathname.endsWith("/watch-lease")) return new Response("Not found", { status: 404 });
+
+        firstForm ??= await request.formData();
+
+        return Response.json(
+          updateResponseBody({
+            url: `${origin}/p/artifact-id-1234/rotated-token`,
+            visibility: "owner",
+          }),
+        );
+      },
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath);
+
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "src/cli.ts",
+        "watch",
+        filePath,
+        "--visibility",
+        "owner",
+        "--endpoint",
+        server.url.origin,
+      ],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_STATE_PATH: statePath,
+        },
+        stderr: "pipe",
+        stdout: "pipe",
+      },
+    );
+
+    let stdout = "";
+
+    try {
+      await waitFor(() => firstForm !== null);
+      await waitFor(async () => (await readFile(statePath, "utf8")).includes("rotated-token"));
+    } finally {
+      proc.kill("SIGTERM");
+      await proc.exited;
+      server.stop(true);
+      stdout = await new Response(proc.stdout).text();
+    }
+
+    expect(requests.slice(0, 2)).toEqual([
+      "GET /api/capabilities",
+      "PUT /api/artifacts/artifact-id-1234/content",
+    ]);
+    expect(firstForm!.get("visibility")).toBe("owner");
+    expect(stdout).toContain("rotated-token");
+  });
+
+  test("watch never uploads to a reused receipt when the Worker cannot apply sharing flags", async () => {
+    const filePath = await writeTempFile("cli-watch-old.html", "<!doctype html><p>secret</p>");
+    const requests: string[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(`${request.method} ${new URL(request.url).pathname}`);
+
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath);
+
+    try {
+      const result = await runPagebin(
+        ["watch", filePath, "--share-ttl", "1d", "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("nothing was uploaded");
+      expect(requests).toEqual(["GET /api/capabilities"]);
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("receipt URL freshness", () => {
+  test("keeps a newer stored URL when an update response carries none", async () => {
+    const filePath = await writeTempFile("cli-fresh-url.html", "<!doctype html><p>v3</p>");
+
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => Response.json(updateResponseBody({ revision: 3 })),
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: `${server.url.origin}/p/artifact-id-1234/rotated-token`,
+      revision: 2,
+    });
+
+    try {
+      const stale = `${server.url.origin}/p/artifact-id-1234/revoked-token`;
+
+      const result = await runPagebin(
+        ["update", stale, filePath, "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe(`${server.url.origin}/p/artifact-id-1234/rotated-token`);
+
+      const receipt = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(receipt).toMatchObject({
+        url: `${server.url.origin}/p/artifact-id-1234/rotated-token`,
+        revision: 3,
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("never lets an older revision overwrite a newer receipt", async () => {
+    const filePath = await writeTempFile("cli-older-revision.html", "<!doctype html><p>old</p>");
+
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => Response.json(updateResponseBody({ revision: 4 })),
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: `${server.url.origin}/p/artifact-id-1234/archived-token`,
+      revision: 5,
+    });
+
+    try {
+      const result = await runPagebin(
+        [
+          "update",
+          `${server.url.origin}/p/artifact-id-1234/revoked-token`,
+          filePath,
+          "--endpoint",
+          server.url.origin,
+        ],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toContain("archived-token");
+
+      const receipt = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(receipt).toMatchObject({
+        url: `${server.url.origin}/p/artifact-id-1234/archived-token`,
+        revision: 5,
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("sharing help", () => {
+  test("says --review owner does not restrict access and lists every publish flag", async () => {
+    const top = await runPagebin(["--help"], {});
+    const publish = await runPagebin(["publish", "--help"], {});
+    const update = await runPagebin(["update", "--help"], {});
+
+    expect(top.stdout).toContain("It does not restrict access");
+    expect(publish.stdout).toContain(
+      "This sets the review mode,\n                       not access",
+    );
+    expect(update.stdout).toContain("does\n                       not restrict access");
+
+    for (const flag of [
+      "--force-new",
+      "--no-review",
+      "pagebin review --help",
+      "pagebin cite --help",
+    ]) {
+      expect(top.stdout).toContain(flag);
     }
   });
 });
@@ -5344,6 +5614,67 @@ async function writeTempFile(filename: string, contents: string): Promise<string
   await writeFile(filePath, contents);
 
   return filePath;
+}
+
+function capabilitiesResponse(): Response {
+  return Response.json({ visibility: true, shareTtl: true, archive: true });
+}
+
+function updateResponseBody(overrides: Record<string, string | number | null> = {}) {
+  return {
+    id: "artifact-id-1234",
+    filename: "plan.html",
+    updatedAt: "2026-07-15T00:00:00.000Z",
+    expiresAt: null,
+    sandbox: "standard",
+    size: 31,
+    revision: 2,
+    version: 1,
+    contentSha256: "a".repeat(64),
+    attributes: {},
+    visibility: "link",
+    shareExpiresAt: null,
+    archived: false,
+    ...overrides,
+  };
+}
+
+async function tempStatePath(): Promise<string> {
+  return join(await mkdtemp(join(tmpdir(), "pagebin-state-")), "artifacts.json");
+}
+
+async function seedReceipt(
+  endpoint: string,
+  filePath: string,
+  overrides: { url?: string; revision?: number } = {},
+): Promise<string> {
+  const statePath = await tempStatePath();
+  const url = overrides.url ?? `${endpoint}/p/artifact-id-1234/view-token`;
+
+  await writeFile(
+    statePath,
+    JSON.stringify({
+      schemaVersion: 1,
+      artifacts: [
+        {
+          endpoint,
+          id: "artifact-id-1234",
+          url,
+          rawUrl: url.replace("/p/", "/raw/"),
+          filePath: resolve(filePath),
+          createdAt: "2026-10-06T00:00:00.000Z",
+          updatedAt: "2026-10-06T00:00:00.000Z",
+          revision: overrides.revision ?? 1,
+          review: true,
+          reviewMode: "owner",
+          contentSha256: null,
+          attributes: {},
+        },
+      ],
+    }),
+  );
+
+  return statePath;
 }
 
 async function runPagebin(

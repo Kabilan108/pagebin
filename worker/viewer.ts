@@ -32,6 +32,9 @@ export interface DocumentViewerOptions {
   isLive: boolean;
   allowLive?: boolean;
   isOwner: boolean;
+  ownerOnly?: boolean;
+  // Set when the frame loads through a signed grant; the viewer reloads before it lapses.
+  grantExpiresAt?: number | null;
   review: ReviewViewerConfig | null;
   pdfCitations?: PdfCitationsViewerConfig | null;
   contentHtml: string;
@@ -47,9 +50,18 @@ export interface MediaViewerOptions {
   contentType: string;
   size: number;
   revision: number;
+  ownerOnly?: boolean;
   rawPath: string;
   downloadPath: string;
 }
+
+interface ViewerAccessState {
+  ownerOnly: boolean;
+  grantExpiresAt: number | null;
+}
+
+// Reload this long before a frame grant expires, so delayed asset loads still carry a valid grant.
+const GRANT_RELOAD_MARGIN_MS = 120_000;
 
 const VIEWER_VIEWPORT = "width=device-width, initial-scale=1, interactive-widget=resizes-content";
 
@@ -314,6 +326,7 @@ function revisionPollScript(
   token: string,
   revision: number,
   allowLiveDot: boolean,
+  access: ViewerAccessState,
 ): string {
   const versionPath = `/api/artifacts/${encodeURIComponent(id)}/version/${encodeURIComponent(token)}`;
 
@@ -338,9 +351,19 @@ function revisionPollScript(
 const pagebinMinDelayMs = 2000;
 const pagebinMaxDelayMs = 60000;
 const pagebinVersion = ${escapeScriptText(JSON.stringify(revision))};
+const pagebinOwnerOnly = ${escapeScriptText(JSON.stringify(access.ownerOnly))};
+const pagebinGrantReloadAt = ${escapeScriptText(JSON.stringify(access.grantExpiresAt === null ? null : access.grantExpiresAt - GRANT_RELOAD_MARGIN_MS))};
 let pagebinDelayMs = pagebinMinDelayMs;
 let pagebinTimer;
 let pagebinPolling = false;
+function pagebinGrantStale() {
+  return pagebinGrantReloadAt !== null && Date.now() >= pagebinGrantReloadAt;
+}
+if (pagebinGrantReloadAt !== null) {
+  setTimeout(() => {
+    if (!document.hidden) location.reload();
+  }, Math.max(0, pagebinGrantReloadAt - Date.now()));
+}
 function pagebinSchedule() {
   clearTimeout(pagebinTimer);
   if (!document.hidden) {
@@ -349,6 +372,10 @@ function pagebinSchedule() {
 }
 async function pagebinPoll() {
   if (pagebinPolling || document.hidden) return;
+  if (pagebinGrantStale()) {
+    location.reload();
+    return;
+  }
   pagebinPolling = true;
   try {
     const response = await fetch(${escapeScriptText(JSON.stringify(versionPath))}, { cache: "no-store" });
@@ -359,6 +386,10 @@ async function pagebinPoll() {
     if (response.ok) {
       const payload = await response.json();
       if (Number.isFinite(payload.revision) && payload.revision !== pagebinVersion) {
+        location.reload();
+        return;
+      }
+      if (typeof payload.ownerOnly === "boolean" && payload.ownerOnly !== pagebinOwnerOnly) {
         location.reload();
         return;
       }${updateLiveDot}
@@ -386,6 +417,7 @@ function viewerRevisionPollScript(options: DocumentViewerOptions): string {
     options.token,
     options.revision,
     options.pinnedVersion === null && options.allowLive !== false,
+    { ownerOnly: options.ownerOnly ?? false, grantExpiresAt: options.grantExpiresAt ?? null },
   );
 }
 
@@ -477,7 +509,10 @@ ${FAVICON_LINK}
 </div>
 <script>
 (() => {
-  ${copyScript(null)}${revisionPollScript(options.id, options.token, options.revision, false)}
+  ${copyScript(null)}${revisionPollScript(options.id, options.token, options.revision, false, {
+    ownerOnly: options.ownerOnly ?? false,
+    grantExpiresAt: null,
+  })}
 })();
 </script>
 </body>

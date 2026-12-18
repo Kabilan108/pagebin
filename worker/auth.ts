@@ -63,7 +63,7 @@ const OAUTH_STATE_SIGNING_CONTEXT = "pb_oauth_state.v1.";
 
 const FRAME_GRANT_SIGNING_CONTEXT = "pb_frame.v1.";
 
-export const FRAME_GRANT_TTL_SECONDS = 600;
+export const FRAME_GRANT_TTL_SECONDS = 1800;
 
 const SESSION_TTL_SECONDS = 30 * 86400;
 
@@ -97,6 +97,33 @@ const GOOGLE_KEY_CACHE_MAX_ENTRIES = 64;
 
 const LOGIN_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+// Browsers keep the #fragment of an owner-only viewer URL (such as a PDF citation) across the
+// redirect to sign-in, but the server never sees it, so this script carries it into next.
+export const LOGIN_FRAGMENT_SCRIPT = [
+  "(() => {",
+  "  const hash = location.hash;",
+  "  if (hash.length < 2) return;",
+  '  const google = document.getElementById("googleBtn");',
+  "  if (google) {",
+  "    const url = new URL(google.href);",
+  '    const next = url.searchParams.get("next");',
+  '    if (next && !next.includes("#")) {',
+  '      url.searchParams.set("next", next + hash);',
+  "      google.href = url.toString();",
+  "    }",
+  "  }",
+  '  const passkey = document.getElementById("passkeyBtn");',
+  '  if (passkey && passkey.dataset.next && !passkey.dataset.next.includes("#")) {',
+  "    passkey.dataset.next += hash;",
+  "  }",
+  "})();",
+].join("\n");
+
+// SHA-256 of LOGIN_FRAGMENT_SCRIPT, so the page without passkeys allows only that script.
+const LOGIN_FRAGMENT_SCRIPT_HASH = "sha256-VeaD/a+8IuNFyT5muMs+FWZduoQNQd6N27PP3cfEXtM=";
+
+const LOGIN_PAGE_FRAGMENT_CSP = `default-src 'none'; script-src '${LOGIN_FRAGMENT_SCRIPT_HASH}'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
 
 const LOGIN_PAGE_PASSKEY_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -745,7 +772,7 @@ function renderLoginPageResponse(
     next !== "/" ? `/auth/google?next=${encodeURIComponent(next)}` : "/auth/google";
 
   const googleButton = methods.google
-    ? `<a class="btn" href="${escapeHtml(googleHref)}">Sign in with Google</a>`
+    ? `<a class="btn" id="googleBtn" href="${escapeHtml(googleHref)}">Sign in with Google</a>`
     : "";
 
   const errorBlock = hasPasskeys
@@ -860,6 +887,15 @@ ${googleButton}
 </script>`
     : "";
 
+  const carriesFragment = next !== "/" && (methods.google || hasPasskeys);
+  const fragmentScript = carriesFragment ? `\n<script>${LOGIN_FRAGMENT_SCRIPT}</script>` : "";
+
+  const csp = hasPasskeys
+    ? LOGIN_PAGE_PASSKEY_CSP
+    : carriesFragment
+      ? LOGIN_PAGE_FRAGMENT_CSP
+      : LOGIN_PAGE_CSP;
+
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -895,14 +931,14 @@ p{margin:0 0 22px;color:#a1a1aa}
 <p>${subtitle}</p>
 ${errorBlock}
 ${actionsBlock}
-</main>${passkeyScript}
+</main>${fragmentScript}${passkeyScript}
 </body>
 </html>`;
 
   return new Response(html, {
     status,
     headers: authSecureHeaders({
-      "Content-Security-Policy": hasPasskeys ? LOGIN_PAGE_PASSKEY_CSP : LOGIN_PAGE_CSP,
+      "Content-Security-Policy": csp,
       "Content-Type": "text/html; charset=utf-8",
     }),
   });
@@ -1136,15 +1172,24 @@ async function importSessionHmacKey(
   );
 }
 
+// "frame" grants open standard documents on the frame origin; "raw" grants open strict-sandbox
+// documents, which load through /raw/ in an opaque-origin iframe that sends no session cookie.
+export type FrameGrantRoute = "frame" | "raw";
+
 export interface FrameGrantBinding {
   id: string;
   version: number;
   tokenHash: string;
+  route: FrameGrantRoute;
+  // Identifies the bytes the grant opens, so a version number reused by replaced content never
+  // inherits an older grant.
+  contentIdentity: string;
 }
 
 interface FrameGrantPayload {
   id: string;
   v: number;
+  r: FrameGrantRoute;
   exp: number;
 }
 
@@ -1178,30 +1223,41 @@ async function frameGrantKey(env: AuthEnv, allowEphemeralKey: boolean): Promise<
   return ephemeralFrameKey;
 }
 
-function frameGrantContext(tokenHash: string): string {
-  return `${FRAME_GRANT_SIGNING_CONTEXT}${tokenHash}.`;
+function frameGrantContext(binding: FrameGrantBinding): string {
+  return `${FRAME_GRANT_SIGNING_CONTEXT}${binding.tokenHash}.${binding.contentIdentity}.`;
 }
 
 export function isFrameGrant(credential: string): boolean {
   return credential.includes(".");
 }
 
+export interface MintedFrameGrant {
+  grant: string;
+  expiresAt: number;
+}
+
 export async function mintFrameGrant(
   env: AuthEnv,
   binding: FrameGrantBinding,
   allowEphemeralKey: boolean,
-): Promise<string | null> {
+): Promise<MintedFrameGrant | null> {
   const key = await frameGrantKey(env, allowEphemeralKey);
 
   if (!key) return null;
 
+  const exp = Math.floor(Date.now() / 1000) + FRAME_GRANT_TTL_SECONDS;
+
   const payload: FrameGrantPayload = {
     id: binding.id,
     v: binding.version,
-    exp: Math.floor(Date.now() / 1000) + FRAME_GRANT_TTL_SECONDS,
+    r: binding.route,
+    exp,
   };
 
-  return signHmacToken(key, frameGrantContext(binding.tokenHash), payload);
+  return {
+    grant: await signHmacToken(key, frameGrantContext(binding), payload),
+    expiresAt: exp * 1000,
+  };
 }
 
 export async function verifyFrameGrant(
@@ -1215,13 +1271,14 @@ export async function verifyFrameGrant(
   if (!key) return false;
 
   const payload = parseFrameGrantPayload(
-    await verifyHmacToken(key, frameGrantContext(binding.tokenHash), grant),
+    await verifyHmacToken(key, frameGrantContext(binding), grant),
   );
 
   return (
     payload !== null &&
     payload.id === binding.id &&
     payload.v === binding.version &&
+    payload.r === binding.route &&
     Math.floor(Date.now() / 1000) < payload.exp
   );
 }
@@ -1468,13 +1525,14 @@ function parseFrameGrantPayload(value: unknown): FrameGrantPayload | null {
     typeof value.id !== "string" ||
     typeof value.v !== "number" ||
     !Number.isSafeInteger(value.v) ||
+    (value.r !== "frame" && value.r !== "raw") ||
     typeof value.exp !== "number" ||
     !Number.isSafeInteger(value.exp)
   ) {
     return null;
   }
 
-  return { id: value.id, v: value.v, exp: value.exp };
+  return { id: value.id, v: value.v, r: value.r, exp: value.exp };
 }
 
 function parseOAuthStatePayload(value: unknown): OAuthStatePayload | null {

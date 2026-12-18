@@ -86,7 +86,9 @@ Active documents remain sandboxed, including direct SVG navigation. Every viewer
 
 `--share-ttl 7d` ends link access after that time without deleting anything; the artifact then behaves as owner only. It is separate from `--ttl`, which deletes the artifact. `--share-ttl never` on update removes the share expiry.
 
-`pagebin update --archive` moves an artifact to the dashboard's Archived view and makes it owner only. `--unarchive` returns it to its normal view and keeps it owner only; add `--visibility link` to share it again. Switching a link artifact to owner, or archiving it, rotates the capability token so earlier link holders lose access; the CLI saves the new URL in the local receipt. Every visibility, share-expiry, or archive change bumps the revision, so open viewers reload and re-check access.
+`pagebin update --archive` moves an artifact to the dashboard's Archived view and makes it owner only. `--unarchive` returns it to its normal view and keeps it owner only; add `--visibility link` to share it again. Switching a link artifact to owner, or archiving it, rotates the capability token so earlier link holders lose access; the CLI saves the new URL in the local receipt. Every visibility, share-expiry, or archive change bumps the revision, so open viewers reload and re-check access. The revision poll also reports whether the artifact is effectively owner only, so a viewer opened by link reloads when its share expires.
+
+Before sending content with `--visibility owner`, `--share-ttl`, `--archive`, or `--unarchive` (on publish, update, or watch), the CLI asks the Worker's authenticated `GET /api/capabilities` whether it supports them, and aborts without uploading when an older Worker does not. `--review owner` only keeps comments private; it does not restrict who can open a link artifact.
 
 ### Version history
 
@@ -169,7 +171,7 @@ Legacy artifacts remain viewable but cannot be opened from the dashboard until r
 ## Security model
 
 - Link URLs are unlisted bearer capabilities, not identity-based access control. Owner-only artifacts add a session check after the capability check.
-- Owner-only documents load their frame with a 10-minute grant signed by `PAGEBIN_SESSION_SECRET` and bound to the artifact, version, and current token hash, because the usercontent origin never sees the session cookie. `/frame/` rejects the plain capability token for owner-only artifacts. Without a session secret, only local dev hosts mint grants, with a per-isolate key.
+- Owner-only documents load their frame with a 30-minute grant signed by `PAGEBIN_SESSION_SECRET` and bound to the artifact, version, content identity, route, and current token hash, because the usercontent origin never sees the session cookie. Standard documents get `/frame/` grants; strict documents get `/raw/` grants, and neither opens the other route. The viewer reloads two minutes before its grant expires, or when the tab returns after expiry, to mint a fresh one. `/frame/` rejects the plain capability token for owner-only artifacts. Without a session secret, only local dev hosts mint grants, with a per-isolate key.
 - Viewer tokens use 256 bits of randomness. Only their SHA-256 hashes are used for public request authentication.
 - A review write already in flight when a viewer link is reissued may still finish, but the revoked link cannot read the review or start another write.
 - A second AES-256-GCM encrypted token copy enables single-artifact dashboard recovery. The key is a Worker secret and is never stored in R2.

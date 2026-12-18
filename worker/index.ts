@@ -25,6 +25,8 @@ import {
   verifyFrameGrant,
   verifyGoogleIdToken,
   type AuthEnv,
+  type FrameGrantBinding,
+  type FrameGrantRoute,
   type SessionPayload,
 } from "./auth";
 import {
@@ -232,6 +234,8 @@ interface VersionPayload {
   version: number;
   contentSha256: string | null;
   watchLeaseUntil?: string | null;
+  // Lets an open viewer reload when link access ends or returns.
+  ownerOnly: boolean;
 }
 
 interface ListedArtifact extends ArtifactSharing {
@@ -551,6 +555,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   if (request.method === "GET" && url.pathname === "/api/artifacts") {
     return listArtifacts(request, env);
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/capabilities") {
+    return capabilities(request, env);
   }
 
   const updateMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/content$/);
@@ -2724,6 +2732,16 @@ async function updateArtifactMetadata(
   return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
 }
 
+// The CLI checks this before sending owner-only or archived content, so a Worker that predates
+// those options never receives (and serves) content it would leave open to link holders.
+async function capabilities(request: Request, env: Env): Promise<Response> {
+  if (!(await isAuthorized(request, env))) {
+    return json({ error: "Unauthorized." }, 401);
+  }
+
+  return json({ visibility: true, shareTtl: true, archive: true });
+}
+
 async function listArtifacts(request: Request, env: Env): Promise<Response> {
   if (!(await isAuthorized(request, env))) {
     return json({ error: "Unauthorized." }, 401);
@@ -3014,6 +3032,7 @@ async function artifactVersion(
     version: artifactHead(metadata).version,
     contentSha256: metadata.contentSha256,
     watchLeaseUntil: lease,
+    ownerOnly: isOwnerOnly(metadata),
   };
 
   return json(payload);
@@ -3560,22 +3579,18 @@ async function serveViewer(
 
   if (!metadata) return siteNotFound();
 
+  const ownerOnly = isOwnerOnly(metadata);
   const ownerAuth = await authorizeDashboard(request, env, hostname);
 
-  if (isOwnerOnly(metadata) && !ownerAuth.authorized) {
+  if (ownerOnly && !ownerAuth.authorized) {
     return ownerLoginRedirect(request, env, hostname);
   }
 
-  return serveArtifactViewer(
-    request,
-    env,
-    hostname,
-    metadata,
-    artifactHead(metadata),
-    token,
-    false,
+  return serveArtifactViewer(request, env, hostname, metadata, artifactHead(metadata), token, {
+    pinned: false,
     ownerAuth,
-  );
+    ownerOnly,
+  });
 }
 
 async function servePinnedViewer(
@@ -3595,13 +3610,26 @@ async function servePinnedViewer(
 
   if (!metadata || !entry) return siteNotFound();
 
+  const ownerOnly = isOwnerOnly(metadata);
   const ownerAuth = await authorizeDashboard(request, env, hostname);
 
-  if (isOwnerOnly(metadata) && !ownerAuth.authorized) {
+  if (ownerOnly && !ownerAuth.authorized) {
     return ownerLoginRedirect(request, env, hostname);
   }
 
-  return serveArtifactViewer(request, env, hostname, metadata, entry, token, true, ownerAuth);
+  return serveArtifactViewer(request, env, hostname, metadata, entry, token, {
+    pinned: true,
+    ownerAuth,
+    ownerOnly,
+  });
+}
+
+interface ViewerAccess {
+  pinned: boolean;
+  ownerAuth: DashboardAuthResult;
+  // Evaluated once by the caller, before its owner check, so a share expiring mid-request cannot
+  // split the access decision.
+  ownerOnly: boolean;
 }
 
 async function serveArtifactViewer(
@@ -3611,8 +3639,7 @@ async function serveArtifactViewer(
   metadata: ArtifactMetadata,
   entry: ArtifactVersion,
   token: string,
-  pinned: boolean,
-  ownerAuth: DashboardAuthResult,
+  { pinned, ownerAuth, ownerOnly }: ViewerAccess,
 ): Promise<Response> {
   const { id } = metadata;
   const file = entrypointFile(entry);
@@ -3646,6 +3673,7 @@ async function serveArtifactViewer(
           contentType: file.contentType,
           size: file.size,
           revision: metadata.revision,
+          ownerOnly,
           rawPath,
           downloadPath,
         }),
@@ -3658,23 +3686,31 @@ async function serveArtifactViewer(
 
   const isOwner = ownerAuth.authorized;
   const frameOrigin = kind === "document" ? await documentFrameOrigin(env, metadata) : null;
-  const ownerOnlyDocument = kind === "document" && isOwnerOnly(metadata);
+  const ownerOnlyDocument = kind === "document" && ownerOnly;
+  let frameCredential = token;
+  let grantExpiresAt: number | null = null;
+  let frameRawPath = rawPath;
 
-  const frameCredential = ownerOnlyDocument
-    ? await mintFrameGrant(
-        env,
-        { id, version: entry.version, tokenHash: metadata.tokenHash },
-        allowsEphemeralFrameKey(hostname, env),
-      )
-    : token;
+  if (ownerOnlyDocument) {
+    if (!ownerAuth.authorized) return siteNotFound();
 
-  if (frameCredential === null) {
-    return text("Owner-only documents need PAGEBIN_SESSION_SECRET to load.\n", 503, {
-      "Content-Type": "text/plain; charset=utf-8",
-    });
+    const minted = await mintFrameGrant(
+      env,
+      frameGrantBinding(metadata, entry, metadata.sandbox === "strict" ? "raw" : "frame"),
+      allowsEphemeralFrameKey(hostname, env),
+    );
+
+    if (minted === null) {
+      return text("Owner-only documents need PAGEBIN_SESSION_SECRET to load.\n", 503, {
+        "Content-Type": "text/plain; charset=utf-8",
+      });
+    }
+
+    frameCredential = minted.grant;
+    grantExpiresAt = minted.expiresAt;
+
+    if (metadata.sandbox === "strict") frameRawPath = pinnedRawPath(id, minted.grant, entry);
   }
-
-  const frameRawPath = ownerOnlyDocument ? pinnedRawPath(id, frameCredential, entry) : rawPath;
 
   const isFileFallback =
     file !== undefined && kind === "file" && file.contentType !== "application/pdf";
@@ -3723,6 +3759,8 @@ async function serveArtifactViewer(
         isLive,
         allowLive: kind === "document",
         isOwner,
+        ownerOnly,
+        grantExpiresAt,
         review: reviewViewerConfig(metadata, entry, token, frameCredential, frameOrigin),
         pdfCitations,
         contentHtml,
@@ -3883,9 +3921,18 @@ async function readCapabilityMetadata(
   grantVersion: number | null,
 ): Promise<CapabilityAccess> {
   if (isFrameGrant(credential)) {
-    return grantVersion === null
-      ? null
-      : readFrameGrantMetadata(env, hostname, id, credential, grantVersion);
+    if (grantVersion === null) return null;
+
+    const metadata = await readFrameGrantMetadata(
+      env,
+      hostname,
+      id,
+      credential,
+      grantVersion,
+      "raw",
+    );
+
+    return metadata?.sandbox === "strict" ? metadata : null;
   }
 
   const metadata = await readAuthorizedMetadata(env, id, credential);
@@ -3905,6 +3952,7 @@ async function readFrameGrantMetadata(
   id: string,
   grant: string,
   version: number,
+  route: FrameGrantRoute,
 ): Promise<ArtifactMetadata | null> {
   if (!isValidId(id)) return null;
 
@@ -3919,14 +3967,37 @@ async function readFrameGrantMetadata(
     return null;
   }
 
+  const entry = metadata.versions.find((candidate) => candidate.version === version);
+
+  if (!entry) return null;
+
   const valid = await verifyFrameGrant(
     env,
     grant,
-    { id, version, tokenHash: metadata.tokenHash },
+    frameGrantBinding(metadata, entry, route),
     allowsEphemeralFrameKey(hostname, env),
   );
 
   return valid ? metadata : null;
+}
+
+function frameGrantBinding(
+  metadata: ArtifactMetadata,
+  entry: ArtifactVersion,
+  route: FrameGrantRoute,
+): FrameGrantBinding {
+  return {
+    id: metadata.id,
+    version: entry.version,
+    tokenHash: metadata.tokenHash,
+    route,
+    contentIdentity: [
+      entry.contentKey,
+      entry.contentSha256 ?? "",
+      entry.manifest?.sha256 ?? "",
+      entry.createdAt,
+    ].join("|"),
+  };
 }
 
 // Sends an unauthenticated visitor of an owner-only viewer URL to sign in, then straight back.
@@ -5178,7 +5249,7 @@ async function serveFrame(request: Request, env: Env, url: URL): Promise<Respons
   const grant = isFrameGrant(token);
 
   const metadata = grant
-    ? await readFrameGrantMetadata(env, url.hostname, id, token, Number(version))
+    ? await readFrameGrantMetadata(env, url.hostname, id, token, Number(version), "frame")
     : await readAuthorizedMetadata(env, id, token);
 
   // A static capability token never opens an owner-only frame: the frame origin cannot see the

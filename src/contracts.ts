@@ -86,6 +86,12 @@ export interface DeleteResponse {
   deleted: boolean;
 }
 
+export interface CapabilitiesResponse {
+  visibility: boolean;
+  shareTtl: boolean;
+  archive: boolean;
+}
+
 export interface ListResponse {
   artifacts: ListedArtifact[];
 }
@@ -882,6 +888,19 @@ export function parseUpdateResponse(value: unknown): UpdateResponse {
   const parsed = parseContract(value, isUpdateResponse, "update response");
 
   return withSharingDefaults(withReviewDefaults(parsed));
+}
+
+function isCapabilitiesResponse(value: unknown): value is CapabilitiesResponse {
+  return (
+    isObject(value) &&
+    typeof value.visibility === "boolean" &&
+    typeof value.shareTtl === "boolean" &&
+    typeof value.archive === "boolean"
+  );
+}
+
+export function parseCapabilitiesResponse(value: unknown): CapabilitiesResponse {
+  return parseContract(value, isCapabilitiesResponse, "capabilities response");
 }
 
 export function parseDeleteResponse(value: unknown): DeleteResponse {

@@ -2116,6 +2116,9 @@ export function dashboardHtml(): string {
       <a class="lb-btn" id="lbDownload" download aria-label="Download original" title="Download original">
         <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
       </a>
+      <button type="button" class="lb-btn" id="lbMoreBtn" aria-label="More actions" title="Visibility, archive, and more" aria-expanded="false" aria-controls="rowMenu">
+        <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+      </button>
       <button type="button" class="lb-btn" id="lbClose" aria-label="Close preview" title="Close (Esc)">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
@@ -2568,6 +2571,7 @@ export function dashboardHtml(): string {
   const $lbMeta = document.getElementById("lbMeta");
   const $lbMedia = document.getElementById("lbMedia");
   const $lbClose = document.getElementById("lbClose");
+  const $lbMoreBtn = document.getElementById("lbMoreBtn");
   const $lbPrev = document.getElementById("lbPrev");
   const $lbNext = document.getElementById("lbNext");
   const $lbDownload = document.getElementById("lbDownload");
@@ -3509,7 +3513,7 @@ export function dashboardHtml(): string {
   }
 
   function currentVisibilityChoice(a) {
-    if (a.visibility === "owner") return "owner";
+    if (isOwnerOnly(a)) return "owner";
     return a.shareExpiresAt ? "timed" : "link";
   }
 
@@ -3635,6 +3639,9 @@ export function dashboardHtml(): string {
     } finally {
       $rowMenu.classList.remove("busy");
       if (activeRowMenu === menu) closeRowMenu();
+      if (state.lightboxId && !filteredArtifacts().some((a) => a.id === state.lightboxId)) {
+        closeLightbox();
+      }
     }
   }
 
@@ -5268,6 +5275,10 @@ export function dashboardHtml(): string {
   });
 
   $lbClose.addEventListener("click", closeLightbox);
+  $lbMoreBtn.addEventListener("click", () => {
+    const artifact = state.artifacts.find((a) => a.id === state.lightboxId);
+    if (artifact) toggleRowMenu(artifact, $lbMoreBtn);
+  });
   $lbPrev.addEventListener("click", () => stepLightbox(-1));
   $lbNext.addEventListener("click", () => stepLightbox(1));
   document.getElementById("lbCopyBtn").addEventListener("click", () => {
@@ -5287,6 +5298,7 @@ export function dashboardHtml(): string {
       return;
     }
     if (state.lightboxId) {
+      if (activeRowMenu && e.key === "Escape") return;
       if (e.key === "Escape") closeLightbox();
       else if (!$lbMedia.contains(document.activeElement)) {
         if (e.key === "ArrowLeft") stepLightbox(-1);

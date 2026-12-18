@@ -990,7 +990,9 @@ describe("Google OIDC PKCE routes", () => {
     const { env: prodEnv } = createAuthEnv();
     const prodHtml = await loginHtml(prodEnv, "https://admin.page-bin.com");
 
-    expect(prodHtml).toContain('<a class="btn" href="/auth/google">Sign in with Google</a>');
+    expect(prodHtml).toContain(
+      '<a class="btn" id="googleBtn" href="/auth/google">Sign in with Google</a>',
+    );
     expect(prodHtml).toContain("Sign in with your authorized Google account to manage artifacts.");
 
     const { env: previewEnv } = createAuthEnv({ PAGEBIN_STAGE_ADMIN: "1" });

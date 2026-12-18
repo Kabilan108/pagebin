@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 
+import { dashboardHtml } from "../worker/dashboard";
 import worker from "../worker/index";
-import { mintFrameGrant, mintSessionCookie, sanitizeNextPath } from "../worker/auth";
+import {
+  FRAME_GRANT_TTL_SECONDS,
+  LOGIN_FRAGMENT_SCRIPT,
+  mintFrameGrant,
+  mintSessionCookie,
+  sanitizeNextPath,
+} from "../worker/auth";
 import { type ReviewRecord, REVIEW_LIMITS } from "../shared/review";
 import {
   DASHBOARD_INDEX_KEY,
@@ -546,6 +553,7 @@ describe("worker", () => {
       updatedAt: payload.updatedAt,
       size: 31,
       watchLeaseUntil: null,
+      ownerOnly: false,
     });
   });
 
@@ -3103,10 +3111,17 @@ describe("artifact visibility", () => {
       (await fetchAs(env, `https://page-bin.com/frame/${published.id}/${token}/v/2`)).status,
     ).toBe(404);
 
-    const expired = await withClockOffset(601_000, () =>
+    const stillValid = await withClockOffset(25 * 60_000, () =>
       fetchAs(env, `https://page-bin.com${src}`),
     );
 
+    expect(stillValid.status).toBe(200);
+
+    const expired = await withClockOffset(FRAME_GRANT_TTL_SECONDS * 1000 + 1000, () =>
+      fetchAs(env, `https://page-bin.com${src}`),
+    );
+
+    expect(FRAME_GRANT_TTL_SECONDS).toBe(1800);
     expect(expired.status).toBe(404);
 
     const reissued = await worker.fetch(
@@ -3125,7 +3140,14 @@ describe("artifact visibility", () => {
     const env = createEnv();
     const published = await publishFixture(env, { visibility: "owner" });
     const tokenHash = await sha256ForTest(viewerToken(published.url));
-    const binding = { id: published.id, version: 1, tokenHash };
+
+    const binding = {
+      id: published.id,
+      version: 1,
+      tokenHash,
+      route: "frame" as const,
+      contentIdentity: "content",
+    };
 
     expect(await mintFrameGrant(env as never, binding, false)).toBeNull();
 
@@ -3464,6 +3486,334 @@ describe("artifact visibility", () => {
     expect((await fetchAs(env, published.url)).status).toBe(200);
   });
 });
+
+describe("owner-only frame grants and access changes", () => {
+  test("rejects a frame grant once replaced content reuses its version number", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner", review: false });
+    const viewer = await fetchAs(env, published.url, { Cookie: await ownerCookie(env) });
+    const src = iframeSrcOf(await viewer.text());
+
+    expect(src).toBe(`/frame/${published.id}/${src.split("/")[3]}/v/1`);
+    expect((await fetchAs(env, `https://page-bin.com${src}`)).status).toBe(200);
+
+    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const session = await beginBundle(env, { "photo.png": png }, published.id);
+
+    expect((await session.commit()).status).toBe(200);
+
+    const replaced = await readMetadataFixture(env, published.id);
+
+    expect(replaced.versions.map((entry) => entry.version)).toEqual([1]);
+    expect((await fetchAs(env, `https://page-bin.com${src}`)).status).toBe(404);
+  });
+
+  test("binds grants to their route: frame grants never open /raw/, raw grants only strict documents", async () => {
+    const env = ownerEnv();
+    const standard = await publishFixture(env, { visibility: "owner" });
+    const cookie = await ownerCookie(env);
+
+    const frameSrc = iframeSrcOf(
+      await (await fetchAs(env, standard.url, { Cookie: cookie })).text(),
+    );
+
+    const frameGrant = frameSrc.split("/")[3]!;
+
+    expect((await fetchAs(env, `https://page-bin.com${frameSrc}`)).status).toBe(200);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/raw/${standard.id}/${frameGrant}/v/1`)).status,
+    ).toBe(404);
+
+    const bundle = await beginBundle(
+      env,
+      { "index.html": '<!doctype html><img src="a.png">', "a.png": new Uint8Array([1, 2, 3]) },
+      undefined,
+      undefined,
+      { visibility: "owner" },
+    );
+
+    const created = (await (await bundle.commit()).json()) as { id: string; url: string };
+
+    const bundleSrc = iframeSrcOf(
+      await (await fetchAs(env, created.url, { Cookie: cookie })).text(),
+    );
+
+    const bundleGrant = bundleSrc.split("/")[3]!;
+
+    expect((await fetchAs(env, `https://page-bin.com${bundleSrc}`)).status).toBe(200);
+
+    for (const path of ["index.html", "a.png"]) {
+      expect(
+        (await fetchAs(env, `https://page-bin.com/raw/${created.id}/${bundleGrant}/v/1/${path}`))
+          .status,
+      ).toBe(404);
+    }
+
+    const strict = await publishFixture(env, { visibility: "owner", sandbox: "strict" });
+    const rawSrc = iframeSrcOf(await (await fetchAs(env, strict.url, { Cookie: cookie })).text());
+    const rawGrant = rawSrc.split("/")[3]!;
+
+    expect((await fetchAs(env, `https://page-bin.com${rawSrc}`)).status).toBe(200);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${strict.id}/${rawGrant}/v/1`)).status,
+    ).toBe(404);
+
+    const metadata = await readMetadataFixture(env, standard.id);
+    const entry = metadata.versions[0]!;
+
+    const binding = {
+      id: standard.id,
+      version: 1,
+      tokenHash: await sha256ForTest(viewerToken(standard.url)),
+      contentIdentity: [entry.contentKey, entry.contentSha256 ?? "", "", entry.createdAt].join("|"),
+    };
+
+    const forgedRaw = await mintFrameGrant(env as never, { ...binding, route: "raw" }, false);
+    const genuineFrame = await mintFrameGrant(env as never, { ...binding, route: "frame" }, false);
+
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${standard.id}/${genuineFrame!.grant}/v/1`))
+        .status,
+    ).toBe(200);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/raw/${standard.id}/${forgedRaw!.grant}/v/1`))
+        .status,
+    ).toBe(404);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${standard.id}/${forgedRaw!.grant}/v/1`))
+        .status,
+    ).toBe(404);
+  });
+
+  test("decides owner-only once per viewer request, so an expiring share never mints a grant for an anonymous visitor", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const token = viewerToken(published.url);
+    const realNow = Date.now;
+    const realParse = Date.parse;
+    const start = realNow();
+    let crossed = false;
+
+    // The clock crosses shareExpiresAt right after the first access check reads it.
+    Date.now = () => (crossed ? start + 61_000 : start);
+    Date.parse = (value: string) => {
+      if (value === published.shareExpiresAt) crossed = true;
+
+      return realParse(value);
+    };
+
+    let response: Response;
+
+    try {
+      response = await fetchAs(env, published.url);
+    } finally {
+      Date.now = realNow;
+      Date.parse = realParse;
+    }
+
+    expect(crossed).toBe(true);
+    expect(response.status).toBe(200);
+
+    const src = iframeSrcOf(await response.text());
+
+    expect(src.split("/")[3]).toBe(token);
+  });
+
+  test("reports effective owner-only state in the revision poll across the share expiry", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const versionUrl = `https://page-bin.com/api/artifacts/${published.id}/version/${viewerToken(published.url)}`;
+    const cookie = await ownerCookie(env);
+
+    expect(await (await fetchAs(env, versionUrl)).json()).toMatchObject({
+      revision: 1,
+      ownerOnly: false,
+    });
+
+    await withClockOffset(61_000, async () => {
+      expect((await fetchAs(env, versionUrl)).status).toBe(401);
+
+      const owner = await fetchAs(env, versionUrl, { Cookie: cookie });
+
+      expect(owner.status).toBe(200);
+      expect(await owner.json()).toMatchObject({ revision: 1, ownerOnly: true });
+    });
+  });
+
+  test("reloads a link-mode viewer when the poll reports owner-only", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const html = await (await fetchAs(env, published.url)).text();
+    const unchanged = runViewerPoll(html, { revision: 1, ownerOnly: false });
+
+    expect(unchanged.timers.some((timer) => timer.delay > 60_000)).toBe(false);
+    await unchanged.firePoll();
+    expect(unchanged.state).toEqual({ reloads: 0, fetches: 1 });
+
+    const flipped = runViewerPoll(html, { revision: 1, ownerOnly: true });
+
+    await flipped.firePoll();
+    expect(flipped.state).toEqual({ reloads: 1, fetches: 1 });
+  });
+
+  test("reloads an owner viewer before its frame grant expires", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+    const before = Date.now();
+
+    const html = await (
+      await fetchAs(env, published.url, { Cookie: await ownerCookie(env) })
+    ).text();
+
+    const poll = runViewerPoll(html, { revision: 1, ownerOnly: true });
+    const reloadTimer = poll.timers.find((timer) => timer.delay > 60_000);
+    const expectedDelay = FRAME_GRANT_TTL_SECONDS * 1000 - 120_000;
+
+    expect(reloadTimer).toBeDefined();
+    expect(Math.abs(reloadTimer!.delay - expectedDelay)).toBeLessThan(Date.now() - before + 2000);
+
+    await poll.firePoll();
+    expect(poll.state).toEqual({ reloads: 0, fetches: 1 });
+
+    reloadTimer!.callback();
+    expect(poll.state.reloads).toBe(1);
+
+    const hidden = runViewerPoll(html, { revision: 1, ownerOnly: true });
+
+    hidden.document.hidden = true;
+    hidden.timers.find((timer) => timer.delay > 60_000)!.callback();
+    expect(hidden.state.reloads).toBe(0);
+
+    await withClockOffset(FRAME_GRANT_TTL_SECONDS * 1000, async () => {
+      hidden.document.hidden = false;
+      await hidden.listeners.get("visibilitychange")!();
+    });
+    expect(hidden.state).toEqual({ reloads: 1, fetches: 0 });
+  });
+});
+
+describe("dashboard sharing controls", () => {
+  test("selects Owner only for an expired share", () => {
+    const html = dashboardHtml();
+
+    const source = ["isShareExpired", "isOwnerOnly", "currentVisibilityChoice"]
+      .map((name) => new RegExp(`function ${name}\\(a\\) \\{[\\s\\S]*?\\n  \\}`).exec(html)?.[0])
+      .join("\n");
+
+    const choice = new Function("a", `${source}\nreturn currentVisibilityChoice(a);`) as (
+      a: Record<string, unknown>,
+    ) => string;
+
+    const past = new Date(Date.now() - 1000).toISOString();
+    const future = new Date(Date.now() + 60_000).toISOString();
+
+    expect(choice({ visibility: "link", shareExpiresAt: past })).toBe("owner");
+    expect(choice({ visibility: "link", shareExpiresAt: future })).toBe("timed");
+    expect(choice({ visibility: "link", shareExpiresAt: null })).toBe("link");
+    expect(choice({ visibility: "owner", shareExpiresAt: null })).toBe("owner");
+  });
+
+  test("offers visibility and archive actions from the media lightbox", () => {
+    const html = dashboardHtml();
+
+    expect(html).toContain('id="lbMoreBtn"');
+    expect(html).toContain("toggleRowMenu(artifact, $lbMoreBtn)");
+    expect(html).toMatch(/<div id="rowMenuVisibilityGroup">/);
+    expect(html).toContain('id="rowMenuArchive"');
+  });
+});
+
+describe("sign-in keeps the viewer URL fragment", () => {
+  test("pins the fragment script by hash in the login CSP", async () => {
+    const env = ownerEnv({
+      PAGEBIN_GOOGLE_CLIENT_ID: "pagebin-google-client.apps.googleusercontent.com",
+      PAGEBIN_GOOGLE_CLIENT_SECRET: "google-client-secret-value",
+      PAGEBIN_ADMIN_GOOGLE_SUBS: "owner-sub",
+    });
+
+    const next = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/token";
+
+    const response = await fetchAs(
+      env,
+      `https://admin.page-bin.com/auth/login?next=${encodeURIComponent(next)}`,
+    );
+
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(LOGIN_FRAGMENT_SCRIPT)),
+    );
+
+    const hash = btoa(String.fromCharCode(...digest));
+
+    expect(response.headers.get("Content-Security-Policy")).toContain(
+      `script-src 'sha256-${hash}'`,
+    );
+    expect(await response.text()).toContain(`<script>${LOGIN_FRAGMENT_SCRIPT}</script>`);
+  });
+
+  test("appends location.hash to the Google and passkey next targets", () => {
+    const next = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/token/v/1";
+
+    const google = {
+      href: `https://admin.page-bin.com/auth/google?next=${encodeURIComponent(next)}`,
+    };
+
+    const passkey = { dataset: { next } };
+    const hash = "#page=3&quote=net%20revenue";
+
+    new Function("location", "document", LOGIN_FRAGMENT_SCRIPT)(
+      { hash },
+      { getElementById: (id: string) => (id === "googleBtn" ? google : passkey) },
+    );
+
+    expect(new URL(google.href).searchParams.get("next")).toBe(`${next}${hash}`);
+    expect(passkey.dataset.next).toBe(`${next}${hash}`);
+    expect(sanitizeNextPath(`${next}${hash}`, ownerEnv() as never)).toBe(`${next}${hash}`);
+  });
+});
+
+interface ViewerPollPayload {
+  revision: number;
+  ownerOnly: boolean;
+}
+
+type ViewerCallback = () => void | Promise<void>;
+
+function runViewerPoll(html: string, payload: ViewerPollPayload) {
+  const body = /const pagebinMinDelayMs[\s\S]*?\npagebinSchedule\(\);\n/.exec(html)?.[0];
+
+  expect(body).toBeDefined();
+
+  const timers: { callback: ViewerCallback; delay: number }[] = [];
+  const listeners = new Map<string, ViewerCallback>();
+  const state = { reloads: 0, fetches: 0 };
+
+  const document = {
+    hidden: false,
+    addEventListener: (type: string, callback: ViewerCallback) => listeners.set(type, callback),
+    getElementById: () => null,
+    querySelector: () => null,
+  };
+
+  new Function("document", "location", "fetch", "setTimeout", "clearTimeout", body!)(
+    document,
+    { reload: () => (state.reloads += 1) },
+    async () => {
+      state.fetches += 1;
+
+      return Response.json(payload);
+    },
+    (callback: ViewerCallback, delay: number) => timers.push({ callback, delay }),
+    () => {},
+  );
+
+  return {
+    timers,
+    listeners,
+    state,
+    document,
+    firePoll: async () => timers.find((timer) => timer.delay === 2000)!.callback(),
+  };
+}
 
 interface PublishFixtureOptions {
   sandbox?: "standard" | "strict";

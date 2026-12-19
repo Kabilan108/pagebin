@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.0 - 2026-12-18
+
+- Replaced `--type` / `artifactType` with freeform tags: `--tag` on `pagebin publish`, and `--tag`, `--add-tag`, `--remove-tag`, `--clear-tags` on `pagebin update`. The dashboard edits tags through `PATCH /api/dashboard/artifacts/:id/tags` and an Edit tags dialog, and reads a new `_index/dashboard-v2.json` index. `scripts/migrate-tags.ts` backfills tags into existing metadata.
+- Added an explicit `"pdf"` format kind. PDFs now appear under dashboard **Documents** with a PDF badge; HTML-only frames and review stay scoped to `"document"`.
+- Moved dashboard views into a declarative registry (`worker/dashboard-views.ts`). Search filters strictly on format with `type:`, accepts several `tag:` tokens, and tag chips are clickable.
+- Added artifact visibility (`--visibility link|owner`), share expiry (`--share-ttl`), and archiving (`--archive` / `--unarchive`, an **Archived** sidebar view, and row-menu and media lightbox controls). Owner-only frames use HMAC-signed grants, login redirects try the capability token first and keep long `#fragment` citations intact, and the CLI preflights new features against `GET /api/capabilities`.
+- Removed `pagebin skill`. `pagebin --help` and `pagebin <command> --help` are now the complete reference manual.
+- Fixed `bun run stage:up` to generate and persist a staging-only `PAGEBIN_CAPABILITY_KEY`.
+- Operational note: the Worker changes deployed when PRs #32 and #33 merged. The Worker folds a stored or legacy-sent `artifactType` into tags on read and publish; `bun scripts/migrate-tags.ts --target prod --confirm-prod` rewrites stored metadata once.
+
 ## 0.15.0 - 2026-12-17
 
 - Added PDF excerpt citations: agents can create saved citations with `pagebin cite <target>` (single or `--batch`), list them with `pagebin cite list`, delete them with `pagebin cite delete`, or build stateless `#page=...&quote=...` links with `--stateless`.

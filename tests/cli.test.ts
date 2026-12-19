@@ -3725,6 +3725,183 @@ describe("delayed URL rotation", () => {
       server.stop(true);
     }
   });
+
+  test("update warns and does not select the stored receipt URL when validation fails with 503", async () => {
+    const filePath = await writeTempFile("cli-url-check-503.html", "<!doctype html><p>v5</p>");
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname.includes("/version/")) {
+          return new Response("Service unavailable", { status: 503 });
+        }
+
+        return Response.json(updateResponseBody({ revision: 5 }));
+      },
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: `${server.url.origin}/p/artifact-id-1234/revoked-token`,
+      revision: 2,
+      urlRevision: 1,
+    });
+
+    try {
+      const freshUrl = `${server.url.origin}/p/artifact-id-1234/fresh-token`;
+
+      const result = await runPagebin(
+        ["update", freshUrl, filePath, "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe(freshUrl);
+      expect(result.stderr).toContain("HTTP 503");
+
+      const receipt = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(receipt).toMatchObject({
+        url: `${server.url.origin}/p/artifact-id-1234/revoked-token`,
+        urlRevision: 1,
+        revision: 5,
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("initial watch warns and does not emit the stored receipt URL when validation returns 503", async () => {
+    const filePath = await writeTempFile("cli-watch-url-503.html", "<!doctype html><p>w</p>");
+    let updated = false;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const pathname = new URL(request.url).pathname;
+
+        if (pathname.includes("/version/")) {
+          return new Response("Service unavailable", { status: 503 });
+        }
+
+        if (pathname.endsWith("/watch-lease")) {
+          return Response.json({ id: "artifact-id-1234", watchLeaseUntil: null });
+        }
+
+        updated = true;
+
+        return Response.json(updateResponseBody({ revision: 5 }));
+      },
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: `${server.url.origin}/p/artifact-id-1234/revoked-token`,
+      revision: 2,
+      urlRevision: 1,
+    });
+
+    const freshUrl = `${server.url.origin}/p/artifact-id-1234/fresh-token`;
+
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "src/cli.ts",
+        "watch",
+        freshUrl,
+        filePath,
+        "--json",
+        "--endpoint",
+        server.url.origin,
+      ],
+      {
+        cwd: resolve(import.meta.dir, ".."),
+        env: {
+          ...process.env,
+          PAGEBIN_CONFIG: join(tmpdir(), "pagebin-nonexistent-config"),
+          PAGEBIN_PUBLISH_TOKEN: "publish-token",
+          PAGEBIN_STATE_PATH: statePath,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+
+    let stdout = "";
+    let stderr = "";
+
+    try {
+      await waitFor(() => updated);
+      await waitFor(
+        async () => JSON.parse(await readFile(statePath, "utf8")).artifacts[0]?.revision === 5,
+      );
+    } finally {
+      proc.kill("SIGTERM");
+      await proc.exited;
+      server.stop(true);
+      stdout = await new Response(proc.stdout).text();
+      stderr = await new Response(proc.stderr).text();
+    }
+
+    expect(stderr).toContain("HTTP 503");
+    expect(stdout).toContain("fresh-token");
+    expect(stdout).not.toContain("revoked-token");
+  });
+
+  test("validates a supplied URL when the stored receipt has no URL and blocks an older reissue", async () => {
+    const filePath = await writeTempFile("cli-null-receipt-url.html", "<!doctype html><p>v5</p>");
+    const versionChecks: string[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const pathname = new URL(request.url).pathname;
+        const version = /^\/api\/artifacts\/artifact-id-1234\/version\/([^/]+)$/.exec(pathname);
+
+        if (version) {
+          versionChecks.push(version[1]!);
+
+          return Response.json({ id: "artifact-id-1234", revision: 5 });
+        }
+
+        return Response.json(updateResponseBody({ revision: 5 }));
+      },
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: null,
+      revision: 2,
+    });
+
+    try {
+      const freshUrl = `${server.url.origin}/p/artifact-id-1234/fresh-token`;
+
+      const result = await runPagebin(
+        ["update", freshUrl, filePath, "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe(freshUrl);
+      expect(versionChecks).toEqual(["fresh-token"]);
+
+      const receipt = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(receipt).toMatchObject({
+        url: freshUrl,
+        urlRevision: 5,
+        revision: 5,
+      });
+
+      // A delayed revision-3 reissue must not overwrite the URL confirmed at revision 5.
+      expect(
+        mergeReceiptUrl(receipt, `${server.url.origin}/p/artifact-id-1234/older-reissue`, 3, null),
+      ).toMatchObject({
+        url: freshUrl,
+        urlRevision: 5,
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
 });
 
 describe("sharing help", () => {
@@ -5799,14 +5976,16 @@ async function seedReceipt(
   endpoint: string,
   filePath: string,
   overrides: {
-    url?: string;
+    url?: string | null;
     revision?: number;
     urlRevision?: number;
     contentSha256?: string;
   } = {},
 ): Promise<string> {
   const statePath = await tempStatePath();
-  const url = overrides.url ?? `${endpoint}/p/artifact-id-1234/view-token`;
+
+  const url =
+    overrides.url === undefined ? `${endpoint}/p/artifact-id-1234/view-token` : overrides.url;
 
   await writeFile(
     statePath,
@@ -5817,7 +5996,7 @@ async function seedReceipt(
           endpoint,
           id: "artifact-id-1234",
           url,
-          rawUrl: url.replace("/p/", "/raw/"),
+          rawUrl: url ? url.replace("/p/", "/raw/") : null,
           filePath: resolve(filePath),
           createdAt: "2026-10-06T00:00:00.000Z",
           updatedAt: "2026-10-06T00:00:00.000Z",

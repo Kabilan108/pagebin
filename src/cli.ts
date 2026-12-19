@@ -2761,22 +2761,45 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
 
   if (payload.url) resolvedOptions.url = payload.url;
 
-  const storedUrl = suppliedUrl
-    ? (await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id))?.url
+  const existingReceipt = suppliedUrl
+    ? await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id)
     : null;
 
-  // Only a stored receipt URL that differs from the supplied one needs the Worker to pick between
-  // them; without a receipt the supplied URL is the only candidate.
-  const confirmedUrl =
-    !payload.url &&
-    suppliedUrl &&
-    storedUrl &&
-    storedUrl !== suppliedUrl &&
-    (await viewerUrlIsCurrent(resolvedOptions.endpoint, resolvedOptions.id, suppliedUrl, token))
-      ? suppliedUrl
-      : null;
+  const storedUrl = existingReceipt?.url ?? null;
 
-  await updateReceiptAfterContent(resolvedOptions, payload, attributes, confirmedUrl);
+  let confirmedUrl: string | null = null;
+  let preserveSuppliedOutputUrl = false;
+  let clearFallbackUrl = false;
+
+  if (!payload.url && suppliedUrl && existingReceipt && storedUrl !== suppliedUrl) {
+    const urlCheck = await checkViewerUrlCurrent(
+      resolvedOptions.endpoint,
+      resolvedOptions.id,
+      suppliedUrl,
+      token,
+    );
+
+    if (urlCheck.state === "current") {
+      confirmedUrl = suppliedUrl;
+    } else if (urlCheck.state === "unknown") {
+      preserveSuppliedOutputUrl = true;
+      console.error(
+        storedUrl
+          ? `Warning: could not verify whether the supplied viewer URL is current (${urlCheck.reason}); kept the stored receipt URL unchanged, so verify which link is current.`
+          : `Warning: could not verify whether the supplied viewer URL is current (${urlCheck.reason}); saved it without confirming it is current.`,
+      );
+    } else if (!storedUrl) {
+      clearFallbackUrl = true;
+      console.error(
+        "Warning: the supplied viewer URL is no longer current (404); did not save it to the local receipt.",
+      );
+    }
+  }
+
+  await updateReceiptAfterContent(resolvedOptions, payload, attributes, confirmedUrl, {
+    preserveSuppliedOutputUrl,
+    clearFallbackUrl,
+  });
   assertSharingApplied(updateSharingFields(resolvedOptions), payload);
 
   if (output && payload.url && !options.json) {
@@ -4386,18 +4409,23 @@ async function upsertReceipt(receipt: ArtifactReceipt, claim?: PublishClaim): Pr
   });
 }
 
+type ViewerUrlCheck =
+  | { state: "current" }
+  | { state: "revoked" }
+  | { state: "unknown"; reason: string };
+
 // A token checked against the Worker, so a stale receipt never overrides a link the user supplied
 // after a reissue elsewhere. Owner-only artifacts answer 200 here because the request carries the
-// publish token.
-async function viewerUrlIsCurrent(
+// publish token. Network errors and non-404 failures stay distinct from a definitive revocation.
+async function checkViewerUrlCurrent(
   endpoint: string,
   id: string,
   viewerUrl: string,
   token: string,
-): Promise<boolean> {
+): Promise<ViewerUrlCheck> {
   const capability = new URL(viewerUrl).pathname.split("/")[3];
 
-  if (!capability) return false;
+  if (!capability) return { state: "revoked" };
 
   let response: Response;
 
@@ -4406,13 +4434,20 @@ async function viewerUrlIsCurrent(
       `${endpoint}/api/artifacts/${encodeURIComponent(id)}/version/${encodeURIComponent(capability)}`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
-  } catch {
-    return false;
+  } catch (error) {
+    return {
+      state: "unknown",
+      reason: error instanceof Error && error.message ? error.message : "network error",
+    };
   }
 
   await response.body?.cancel();
 
-  return response.ok;
+  if (response.ok) return { state: "current" };
+
+  if (response.status === 404) return { state: "revoked" };
+
+  return { state: "unknown", reason: `HTTP ${response.status}` };
 }
 
 interface ReceiptUrl {
@@ -4452,6 +4487,7 @@ async function updateReceiptAfterContent(
   payload: UpdateResponse,
   attributes: ArtifactAttributes,
   confirmedUrl: string | null,
+  urlMergeOptions: { preserveSuppliedOutputUrl?: boolean; clearFallbackUrl?: boolean } = {},
 ): Promise<void> {
   await mutateReceiptStore((store) => {
     const existing = store.artifacts.find(
@@ -4462,14 +4498,20 @@ async function updateReceiptAfterContent(
       return;
     }
 
+    const fallbackUrl = urlMergeOptions.clearFallbackUrl ? null : options.url;
+
     const urlState = mergeReceiptUrl(
       existing,
       payload.url ?? confirmedUrl,
       payload.revision,
-      options.url,
+      fallbackUrl,
     );
 
-    if (urlState.url) options.url = urlState.url;
+    if (urlMergeOptions.clearFallbackUrl && !urlState.url) {
+      options.url = null;
+    } else if (urlState.url && !urlMergeOptions.preserveSuppliedOutputUrl) {
+      options.url = urlState.url;
+    }
 
     // Another invocation (a running watcher, an archive) may have stored a newer content revision
     // while this response was in flight.

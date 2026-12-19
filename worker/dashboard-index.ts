@@ -42,6 +42,9 @@ export interface DashboardIndexEntry extends ReviewCountsSummary {
   size: number;
   revision: number;
   contentSha256: string | null;
+  visibility: "link" | "owner";
+  shareExpiresAt: string | null;
+  archived: boolean;
   attributes: ArtifactAttributes;
   kind: ContentKind;
   contentType: string;

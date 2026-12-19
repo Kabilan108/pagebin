@@ -17,11 +17,16 @@ import {
   hasAdminGoogleAllowlist,
   hasValidSessionSecret,
   isAllowedAdminGoogleIdentity,
+  isFrameGrant,
+  mintFrameGrant,
   mintSessionCookie,
   readSessionCookie,
   routeAuth,
+  verifyFrameGrant,
   verifyGoogleIdToken,
   type AuthEnv,
+  type FrameGrantBinding,
+  type FrameGrantRoute,
   type SessionPayload,
 } from "./auth";
 import {
@@ -125,7 +130,16 @@ interface Env extends AuthEnv {
   PAGEBIN_ANDROID_ASSETLINKS?: string;
 }
 
-interface ArtifactMetadata {
+type ArtifactVisibility = "link" | "owner";
+
+// shareExpiresAt only revokes link access; expiresAt still deletes the artifact.
+interface ArtifactSharing {
+  visibility: ArtifactVisibility;
+  shareExpiresAt: string | null;
+  archived: boolean;
+}
+
+interface ArtifactMetadata extends ArtifactSharing {
   id: string;
   filename: string;
   tokenHash: string;
@@ -170,7 +184,7 @@ interface EncryptedViewerToken {
   keyVersion: string;
 }
 
-interface PublishPayload {
+interface PublishPayload extends ArtifactSharing {
   id: string;
   url: string;
   expiresAt: string | null;
@@ -191,7 +205,7 @@ interface ReissuePayload {
   revision: number;
 }
 
-interface UpdatePayload {
+interface UpdatePayload extends ArtifactSharing {
   id: string;
   filename: string;
   updatedAt: string;
@@ -216,9 +230,11 @@ interface VersionPayload {
   version: number;
   contentSha256: string | null;
   watchLeaseUntil?: string | null;
+  // Lets an open viewer reload when link access ends or returns.
+  ownerOnly: boolean;
 }
 
-interface ListedArtifact {
+interface ListedArtifact extends ArtifactSharing {
   id: string;
   filename: string;
   createdAt: string;
@@ -456,7 +472,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   );
 
   if (request.method === "GET" && manifestMatch) {
-    const metadata = await readAuthorizedMetadata(env, manifestMatch[1]!, manifestMatch[2]!);
+    const metadata = await readCapabilityMetadata(
+      request,
+      env,
+      hostname,
+      manifestMatch[1]!,
+      manifestMatch[2]!,
+      null,
+    );
+
+    if (metadata === "owner-only") return json({ error: "Unauthorized." }, 401);
 
     if (!metadata) return siteNotFound();
 
@@ -486,9 +511,16 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   );
 
   if ((request.method === "GET" || request.method === "HEAD") && fileMatch) {
-    const metadata = await readAuthorizedMetadata(env, fileMatch[2]!, fileMatch[3]!);
+    const metadata = await readCapabilityMetadata(
+      request,
+      env,
+      hostname,
+      fileMatch[2]!,
+      fileMatch[3]!,
+      fileMatch[1] === "raw" && fileMatch[4] ? Number(fileMatch[4]) : null,
+    );
 
-    if (!metadata) return siteNotFound();
+    if (!metadata || metadata === "owner-only") return siteNotFound();
 
     const entry = fileMatch[4]
       ? metadata.versions.find((v) => v.version === Number(fileMatch[4]))
@@ -517,6 +549,10 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
   if (request.method === "GET" && url.pathname === "/api/artifacts") {
     return listArtifacts(request, env);
+  }
+
+  if (request.method === "GET" && url.pathname === "/api/capabilities") {
+    return capabilities(request, env);
   }
 
   const updateMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/content$/);
@@ -570,13 +606,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   const versionsMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/versions\/([^/]+)$/);
 
   if (request.method === "GET" && versionsMatch?.[1] && versionsMatch[2]) {
-    return artifactVersions(env, versionsMatch[1], versionsMatch[2]);
+    return artifactVersions(request, env, hostname, versionsMatch[1], versionsMatch[2]);
   }
 
   const versionMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/version\/([^/]+)$/);
 
   if (request.method === "GET" && versionMatch?.[1] && versionMatch[2]) {
-    return artifactVersion(env, versionMatch[1], versionMatch[2]);
+    return artifactVersion(request, env, hostname, versionMatch[1], versionMatch[2]);
   }
 
   const deleteMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)$/);
@@ -620,13 +656,20 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   const pinnedRawMatch = url.pathname.match(/^\/raw\/([^/]+)\/([^/]+)\/v\/([^/]+)$/);
 
   if (request.method === "GET" && pinnedRawMatch?.[1] && pinnedRawMatch[2] && pinnedRawMatch[3]) {
-    return servePinnedRaw(env, pinnedRawMatch[1], pinnedRawMatch[2], pinnedRawMatch[3]);
+    return servePinnedRaw(
+      request,
+      env,
+      hostname,
+      pinnedRawMatch[1],
+      pinnedRawMatch[2],
+      pinnedRawMatch[3],
+    );
   }
 
   const rawMatch = url.pathname.match(/^\/raw\/([^/]+)\/([^/]+)$/);
 
   if (request.method === "GET" && rawMatch?.[1] && rawMatch[2]) {
-    return serveRaw(env, rawMatch[1], rawMatch[2]);
+    return serveRaw(request, env, hostname, rawMatch[1], rawMatch[2]);
   }
 
   return url.pathname.startsWith("/api/") || hostname === "api.page-bin.com"
@@ -798,7 +841,24 @@ async function dispatchDashboard(
       return json({ error: "Missing dashboard mutation header." }, 403);
     }
 
-    return dashboardReviewRequest(request, env, reviewMatch[1]);
+    return dashboardMetadataRequest(request, env, reviewMatch[1], DASHBOARD_REVIEW_KEYS);
+  }
+
+  const sharingMatch = /^\/api\/dashboard\/artifacts\/([^/]+)\/(visibility|archive)$/.exec(
+    url.pathname,
+  );
+
+  if (request.method === "PATCH" && sharingMatch?.[1] && sharingMatch[2]) {
+    if (!isDashboardMutationAllowed(request, authSource)) {
+      return json({ error: "Missing dashboard mutation header." }, 403);
+    }
+
+    return dashboardMetadataRequest(
+      request,
+      env,
+      sharingMatch[1],
+      sharingMatch[2] === "archive" ? DASHBOARD_ARCHIVE_KEYS : DASHBOARD_VISIBILITY_KEYS,
+    );
   }
 
   const tagsMatch = url.pathname.match(/^\/api\/dashboard\/artifacts\/([^/]+)\/tags$/);
@@ -1779,6 +1839,7 @@ function toDashboardIndexEntry(
     size: metadata.size,
     revision: metadata.revision,
     contentSha256: metadata.contentSha256,
+    ...sharingFields(metadata),
     attributes: normalizeStoredAttributes(metadata.attributes),
     kind: contentKind(contentType),
     contentType,
@@ -2063,25 +2124,34 @@ async function dashboardRollbackRequest(
   return rollbackArtifact(request, env, id, expectedTokenHash, true);
 }
 
-// The dashboard only changes review settings; TTL edits stay with the publisher API.
-async function dashboardReviewRequest(request: Request, env: Env, id: string): Promise<Response> {
+const DASHBOARD_REVIEW_KEYS = ["review", "reviewMode", "reissue"];
+
+const DASHBOARD_VISIBILITY_KEYS = ["visibility", "shareTtlSeconds"];
+
+const DASHBOARD_ARCHIVE_KEYS = ["archived"];
+
+// The dashboard changes review, visibility and archive settings through the publisher PATCH, one
+// group per endpoint; TTL edits stay with the publisher API. Switching to owner rotates the link.
+async function dashboardMetadataRequest(
+  request: Request,
+  env: Env,
+  id: string,
+  allowedKeys: string[],
+): Promise<Response> {
   let body: unknown;
 
   try {
     body = await request.json();
   } catch {
-    return json({ error: "Review update body must be valid JSON." }, 400);
+    return json({ error: "Update body must be valid JSON." }, 400);
   }
 
   if (
     !isPlainObject(body) ||
     Object.keys(body).length === 0 ||
-    Object.keys(body).some((key) => key !== "review" && key !== "reviewMode" && key !== "reissue")
+    Object.keys(body).some((key) => !allowedKeys.includes(key))
   ) {
-    return json(
-      { error: "Review update body may contain only review, reviewMode, and reissue." },
-      400,
-    );
+    return json({ error: `Update body may contain only ${allowedKeys.join(", ")}.` }, 400);
   }
 
   const internalRequest = new Request(
@@ -2305,6 +2375,7 @@ async function getArtifact(request: Request, env: Env, id: string): Promise<Resp
     size: metadata.size,
     revision: metadata.revision,
     contentSha256: metadata.contentSha256,
+    ...sharingFields(metadata),
     attributes: metadata.attributes,
     version: head.version,
     versions: artifactVersionSummaries(metadata),
@@ -2340,13 +2411,17 @@ async function publish(request: Request, env: Env): Promise<Response> {
 
   if (settingsError) return json({ error: settingsError }, 400);
 
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const sharing = sharingTransition(NEW_ARTIFACT_SHARING, parsedOptions.sharing, nowIso);
+
+  if ("error" in sharing) return json({ error: sharing.error }, 400);
+
   const id = randomBase64Url(16);
   const token = randomBase64Url(32);
   const tokenHash = await sha256Hex(token);
   const encryptedToken = await encryptViewerToken(env, id, token);
   const contentSha256 = await sha256Hex(upload.html);
-  const now = new Date();
-  const nowIso = now.toISOString();
 
   const expiresAt =
     parsedOptions.ttlSeconds === null
@@ -2363,6 +2438,7 @@ async function publish(request: Request, env: Env): Promise<Response> {
     sandbox: parsedOptions.sandbox,
     review: parsedOptions.review,
     reviewMode: parsedOptions.reviewMode,
+    ...sharing.sharing,
     size: upload.file.size,
     revision: 1,
     contentKey: htmlKey(id),
@@ -2409,6 +2485,7 @@ async function publish(request: Request, env: Env): Promise<Response> {
     sandbox: parsedOptions.sandbox,
     review: parsedOptions.review,
     reviewMode: parsedOptions.reviewMode,
+    ...sharingFields(metadata),
     revision: metadata.revision,
     version: 1,
     contentSha256,
@@ -2461,6 +2538,7 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
   let review: boolean | undefined;
   let reviewMode: ReviewMode | undefined;
   let reissue: boolean;
+  let sharingChange: SharingChange;
   let tagEdit: TagEdit | null;
 
   try {
@@ -2471,12 +2549,19 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
     review = parseOptionalReviewFormValue(upload.form.get("review"));
     reviewMode = parseOptionalReviewModeFormValue(upload.form.get("reviewMode"));
     reissue = parseReissueFormValue(upload.form.get("reissue"));
+    sharingChange = parseSharingForm(upload.form);
   } catch (error) {
     return json(
       { error: error instanceof Error ? error.message : "Invalid artifact attributes." },
       400,
     );
   }
+
+  const sharing = sharingTransition(metadata, sharingChange, new Date().toISOString());
+
+  if ("error" in sharing) return json({ error: sharing.error }, 400);
+
+  reissue ||= sharing.revokesLink;
 
   const reviewChangeResponse = reviewChangeError(metadata, review, reviewMode, reissue, true);
 
@@ -2496,6 +2581,7 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
       ttlSeconds === undefined &&
       review === undefined &&
       reviewMode === undefined &&
+      !sharing.changed &&
       rotation === null;
 
     if (isNoOp) {
@@ -2514,6 +2600,7 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
         expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
         review: review ?? metadata.review,
         reviewMode: reviewMode ?? metadata.reviewMode,
+        ...sharing.sharing,
       },
       rotation,
     );
@@ -2554,6 +2641,7 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
       expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
       review: review ?? metadata.review,
       reviewMode: reviewMode ?? metadata.reviewMode,
+      ...sharing.sharing,
     },
     rotation,
   );
@@ -2624,21 +2712,10 @@ async function updateArtifactMetadata(
 
   const keys = Object.keys(body);
 
-  const allowedKeys = [
-    "ttlSeconds",
-    "review",
-    "reviewMode",
-    "reissue",
-    "tags",
-    "addTags",
-    "removeTags",
-  ];
-
-  if (keys.length === 0 || keys.some((key) => !allowedKeys.includes(key))) {
+  if (keys.length === 0 || keys.some((key) => !METADATA_UPDATE_KEYS.includes(key))) {
     return json(
       {
-        error:
-          "Metadata update body may contain only ttlSeconds, review, reviewMode, reissue, tags, addTags, and removeTags.",
+        error: `Metadata update body may contain only ${METADATA_UPDATE_KEYS.join(", ")}.`,
       },
       400,
     );
@@ -2648,6 +2725,7 @@ async function updateArtifactMetadata(
   let review: boolean | undefined;
   let reviewMode: ReviewMode | undefined;
   let reissue: boolean;
+  let sharingChange: SharingChange;
   let tagEdit: TagEdit | null;
 
   try {
@@ -2655,6 +2733,7 @@ async function updateArtifactMetadata(
     review = Object.hasOwn(body, "review") ? parseReviewBoolean(body.review) : undefined;
     reviewMode = Object.hasOwn(body, "reviewMode") ? parseReviewMode(body.reviewMode) : undefined;
     reissue = Object.hasOwn(body, "reissue") ? parseReissueBoolean(body.reissue) : false;
+    sharingChange = parseSharingJson(body);
     tagEdit = parseTagEdit(body);
   } catch (error) {
     return json(
@@ -2669,6 +2748,13 @@ async function updateArtifactMetadata(
   if (review === true && isMediaKind(contentKind(entrypointFile(entry)?.contentType ?? ""))) {
     return json({ error: MEDIA_REVIEW_ERROR }, 400);
   }
+
+  const updatedAt = new Date().toISOString();
+  const sharing = sharingTransition(metadata, sharingChange, updatedAt);
+
+  if ("error" in sharing) return json({ error: sharing.error }, 400);
+
+  reissue ||= sharing.revokesLink;
 
   // Unchanged review settings are not re-checked: a rollback can leave shared review on a head
   // that no longer supports it, and that must not block tag or TTL edits.
@@ -2696,7 +2782,6 @@ async function updateArtifactMetadata(
   }
 
   const rotation = reissue ? await rotateViewerToken(env, id) : null;
-  const updatedAt = new Date().toISOString();
 
   const nextMetadata: ArtifactMetadata = withViewerToken(
     {
@@ -2706,6 +2791,7 @@ async function updateArtifactMetadata(
       expiresAt: updatedExpiration(metadata.expiresAt, ttlSeconds, updatedAt),
       review: review ?? metadata.review,
       reviewMode: reviewMode ?? metadata.reviewMode,
+      ...sharing.sharing,
       attributes,
     },
     rotation,
@@ -2718,6 +2804,16 @@ async function updateArtifactMetadata(
   await indexDashboardUpdate(env, nextMetadata, metadata);
 
   return json(updatePayload(nextMetadata, rotatedViewerUrl(request, env, id, rotation)));
+}
+
+// The CLI checks this before sending owner-only or archived content, so a Worker that predates
+// those options never receives (and serves) content it would leave open to link holders.
+async function capabilities(request: Request, env: Env): Promise<Response> {
+  if (!(await isAuthorized(request, env))) {
+    return json({ error: "Unauthorized." }, 401);
+  }
+
+  return json({ visibility: true, shareTtl: true, archive: true });
 }
 
 async function listArtifacts(request: Request, env: Env): Promise<Response> {
@@ -2736,6 +2832,7 @@ async function listArtifacts(request: Request, env: Env): Promise<Response> {
     size: artifact.size,
     revision: artifact.revision,
     contentSha256: artifact.contentSha256,
+    ...sharingFields(artifact),
     attributes: artifact.attributes,
   }));
 
@@ -2982,8 +3079,16 @@ async function updateWatchLease(request: Request, env: Env, id: string): Promise
   return json({ id, watchLeaseUntil });
 }
 
-async function artifactVersion(env: Env, id: string, token: string): Promise<Response> {
-  const metadata = await readAuthorizedMetadata(env, id, token);
+async function artifactVersion(
+  request: Request,
+  env: Env,
+  hostname: string,
+  id: string,
+  token: string,
+): Promise<Response> {
+  const metadata = await readCapabilityMetadata(request, env, hostname, id, token, null);
+
+  if (metadata === "owner-only") return json({ error: "Unauthorized." }, 401);
 
   if (!metadata) {
     return notFound();
@@ -3001,13 +3106,22 @@ async function artifactVersion(env: Env, id: string, token: string): Promise<Res
     version: artifactHead(metadata).version,
     contentSha256: metadata.contentSha256,
     watchLeaseUntil: lease,
+    ownerOnly: isOwnerOnly(metadata),
   };
 
   return json(payload);
 }
 
-async function artifactVersions(env: Env, id: string, token: string): Promise<Response> {
-  const metadata = await readAuthorizedMetadata(env, id, token);
+async function artifactVersions(
+  request: Request,
+  env: Env,
+  hostname: string,
+  id: string,
+  token: string,
+): Promise<Response> {
+  const metadata = await readCapabilityMetadata(request, env, hostname, id, token, null);
+
+  if (metadata === "owner-only") return json({ error: "Unauthorized." }, 401);
 
   if (!metadata) {
     return notFound();
@@ -3104,7 +3218,9 @@ async function routeReviewRequest(
     return reviewNotFound();
   }
 
-  const metadata = await readAuthorizedMetadata(env, id, token);
+  const metadata = await readCapabilityMetadata(request, env, hostname, id, token, null);
+
+  if (metadata === "owner-only") return json({ error: "Unauthorized." }, 401);
 
   if (
     !metadata ||
@@ -3295,7 +3411,9 @@ async function routeCitationRequest(
 
     if (!id || !token) return citationNotFound();
 
-    const metadata = await readAuthorizedMetadata(env, id, token);
+    const metadata = await readCapabilityMetadata(request, env, hostname, id, token, null);
+
+    if (metadata === "owner-only") return json({ error: "Unauthorized." }, 401);
 
     if (!metadata || !metadata.versions.some(isPdfEntry)) return citationNotFound();
 
@@ -3507,6 +3625,7 @@ function reviewViewerConfig(
   metadata: ArtifactMetadata,
   entry: ArtifactVersion,
   token: string,
+  frameCredential: string,
   frameOrigin: string | null,
 ): ReviewViewerConfig | null {
   if (!metadata.review || metadata.sandbox !== "standard" || !isDocumentEntry(entry)) return null;
@@ -3517,7 +3636,7 @@ function reviewViewerConfig(
     title: metadata.attributes.title ?? metadata.filename,
     filename: metadata.filename,
     version: entry.version,
-    framePath: framePath(metadata.id, token, entry),
+    framePath: framePath(metadata.id, frameCredential, entry),
     frameOrigin,
     mode: metadata.reviewMode,
   };
@@ -3534,15 +3653,18 @@ async function serveViewer(
 
   if (!metadata) return siteNotFound();
 
-  return serveArtifactViewer(
-    request,
-    env,
-    hostname,
-    metadata,
-    artifactHead(metadata),
-    token,
-    false,
-  );
+  const ownerOnly = isOwnerOnly(metadata);
+  const ownerAuth = await authorizeDashboard(request, env, hostname);
+
+  if (ownerOnly && !ownerAuth.authorized) {
+    return ownerLoginRedirect(request, env, hostname);
+  }
+
+  return serveArtifactViewer(request, env, hostname, metadata, artifactHead(metadata), token, {
+    pinned: false,
+    ownerAuth,
+    ownerOnly,
+  });
 }
 
 async function servePinnedViewer(
@@ -3562,7 +3684,26 @@ async function servePinnedViewer(
 
   if (!metadata || !entry) return siteNotFound();
 
-  return serveArtifactViewer(request, env, hostname, metadata, entry, token, true);
+  const ownerOnly = isOwnerOnly(metadata);
+  const ownerAuth = await authorizeDashboard(request, env, hostname);
+
+  if (ownerOnly && !ownerAuth.authorized) {
+    return ownerLoginRedirect(request, env, hostname);
+  }
+
+  return serveArtifactViewer(request, env, hostname, metadata, entry, token, {
+    pinned: true,
+    ownerAuth,
+    ownerOnly,
+  });
+}
+
+interface ViewerAccess {
+  pinned: boolean;
+  ownerAuth: DashboardAuthResult;
+  // Evaluated once by the caller, before its owner check, so a share expiring mid-request cannot
+  // split the access decision.
+  ownerOnly: boolean;
 }
 
 async function serveArtifactViewer(
@@ -3572,7 +3713,7 @@ async function serveArtifactViewer(
   metadata: ArtifactMetadata,
   entry: ArtifactVersion,
   token: string,
-  pinned: boolean,
+  { pinned, ownerAuth, ownerOnly }: ViewerAccess,
 ): Promise<Response> {
   const { id } = metadata;
   const file = entrypointFile(entry);
@@ -3595,27 +3736,55 @@ async function serveArtifactViewer(
   };
 
   if (file && isMediaKind(kind)) {
-    return text(
-      renderMediaViewerHtml({
-        id,
-        token,
-        title,
-        filename,
-        kind,
-        contentType: file.contentType,
-        size: file.size,
-        revision: metadata.revision,
-        rawPath,
-        downloadPath,
-      }),
-      200,
-      { ...headers, "Content-Security-Policy": viewerCsp(null) },
+    return withRefreshedSessionCookie(
+      text(
+        renderMediaViewerHtml({
+          id,
+          token,
+          title,
+          filename,
+          kind,
+          contentType: file.contentType,
+          size: file.size,
+          revision: metadata.revision,
+          ownerOnly,
+          rawPath,
+          downloadPath,
+        }),
+        200,
+        { ...headers, "Content-Security-Policy": viewerCsp(null) },
+      ),
+      ownerAuth.refreshedCookie,
     );
   }
 
-  const ownerAuth = await authorizeDashboard(request, env, hostname);
   const isOwner = ownerAuth.authorized;
   const frameOrigin = kind === "document" ? await documentFrameOrigin(env, metadata) : null;
+  const ownerOnlyDocument = kind === "document" && ownerOnly;
+  let frameCredential = token;
+  let grantExpiresAt: number | null = null;
+  let frameRawPath = rawPath;
+
+  if (ownerOnlyDocument) {
+    if (!ownerAuth.authorized) return siteNotFound();
+
+    const minted = await mintFrameGrant(
+      env,
+      frameGrantBinding(metadata, entry, metadata.sandbox === "strict" ? "raw" : "frame"),
+      allowsEphemeralFrameKey(hostname, env),
+    );
+
+    if (minted === null) {
+      return text("Owner-only documents need PAGEBIN_SESSION_SECRET to load.\n", 503, {
+        "Content-Type": "text/plain; charset=utf-8",
+      });
+    }
+
+    frameCredential = minted.grant;
+    grantExpiresAt = minted.expiresAt;
+
+    if (metadata.sandbox === "strict") frameRawPath = pinnedRawPath(id, minted.grant, entry);
+  }
 
   const isFileFallback = file !== undefined && kind === "file";
 
@@ -3627,7 +3796,7 @@ async function serveArtifactViewer(
         size: file.size,
         downloadPath,
       })
-    : viewerFrame(id, token, metadata, entry, rawPath, frameOrigin);
+    : viewerFrame(id, frameCredential, metadata, entry, frameRawPath, frameOrigin);
 
   const watchLeaseUntil =
     kind === "document" ? (await readWatchLease(env, id)).watchLeaseUntil : null;
@@ -3663,7 +3832,9 @@ async function serveArtifactViewer(
         isLive,
         allowLive: kind === "document",
         isOwner,
-        review: reviewViewerConfig(metadata, entry, token, frameOrigin),
+        ownerOnly,
+        grantExpiresAt,
+        review: reviewViewerConfig(metadata, entry, token, frameCredential, frameOrigin),
         pdfCitations,
         contentHtml,
         isFileFallback,
@@ -3675,10 +3846,16 @@ async function serveArtifactViewer(
   );
 }
 
-async function serveRaw(env: Env, id: string, token: string): Promise<Response> {
-  const metadata = await readAuthorizedMetadata(env, id, token);
+async function serveRaw(
+  request: Request,
+  env: Env,
+  hostname: string,
+  id: string,
+  token: string,
+): Promise<Response> {
+  const metadata = await readCapabilityMetadata(request, env, hostname, id, token, null);
 
-  if (!metadata) {
+  if (!metadata || metadata === "owner-only") {
     return siteNotFound();
   }
 
@@ -3708,18 +3885,24 @@ async function serveRaw(env: Env, id: string, token: string): Promise<Response> 
 }
 
 async function servePinnedRaw(
+  request: Request,
   env: Env,
+  hostname: string,
   id: string,
   token: string,
   versionValue: string,
 ): Promise<Response> {
-  const metadata = await readAuthorizedMetadata(env, id, token);
   const version = parseArtifactVersionNumber(versionValue);
 
-  const entry =
-    version === null ? null : metadata?.versions.find((candidate) => candidate.version === version);
+  if (version === null) return siteNotFound();
 
-  if (!metadata || !entry) {
+  const metadata = await readCapabilityMetadata(request, env, hostname, id, token, version);
+
+  if (!metadata || metadata === "owner-only") return siteNotFound();
+
+  const entry = metadata.versions.find((candidate) => candidate.version === version);
+
+  if (!entry) {
     return siteNotFound();
   }
 
@@ -3768,6 +3951,162 @@ async function readAuthorizedMetadata(
   }
 
   return metadata;
+}
+
+function isOwnerOnly(sharing: ArtifactSharing, now = Date.now()): boolean {
+  return (
+    sharing.visibility === "owner" ||
+    (sharing.shareExpiresAt !== null && now >= Date.parse(sharing.shareExpiresAt))
+  );
+}
+
+function sharingFields(sharing: ArtifactSharing): ArtifactSharing {
+  return {
+    visibility: sharing.visibility,
+    shareExpiresAt: sharing.shareExpiresAt,
+    archived: sharing.archived,
+  };
+}
+
+function allowsEphemeralFrameKey(hostname: string, env: Env): boolean {
+  return isLocalDevHostname(hostname) || devAdminHostnames(env).includes(hostname);
+}
+
+// Owner access on capability routes: a publish token (so verify works), an admin API key, a
+// dashboard session, or a local dev host.
+async function isOwnerRequest(request: Request, env: Env, hostname: string): Promise<boolean> {
+  if (await isAuthorized(request, env)) return true;
+
+  return (await authorizeDashboard(request, env, hostname, { allowBearer: true })).authorized;
+}
+
+type CapabilityAccess = ArtifactMetadata | "owner-only" | null;
+
+// The capability token is checked before owner auth, so a wrong token always looks like a missing
+// artifact and never reveals that an artifact is owner-only. Frame grants are accepted only on
+// version-pinned routes (grantVersion), because each grant is bound to one version.
+async function readCapabilityMetadata(
+  request: Request,
+  env: Env,
+  hostname: string,
+  id: string,
+  credential: string,
+  grantVersion: number | null,
+): Promise<CapabilityAccess> {
+  if (isFrameGrant(credential)) {
+    if (grantVersion === null) return null;
+
+    const metadata = await readFrameGrantMetadata(
+      env,
+      hostname,
+      id,
+      credential,
+      grantVersion,
+      "raw",
+    );
+
+    return metadata?.sandbox === "strict" ? metadata : null;
+  }
+
+  const metadata = await readAuthorizedMetadata(env, id, credential);
+
+  if (!metadata) return null;
+
+  if (isOwnerOnly(metadata) && !(await isOwnerRequest(request, env, hostname))) {
+    return "owner-only";
+  }
+
+  return metadata;
+}
+
+async function readFrameGrantMetadata(
+  env: Env,
+  hostname: string,
+  id: string,
+  grant: string,
+  version: number,
+  route: FrameGrantRoute,
+): Promise<ArtifactMetadata | null> {
+  if (!isValidId(id)) return null;
+
+  const stored = await readStoredMetadata(env, id);
+  const metadata = stored?.metadata;
+
+  if (
+    !metadata ||
+    metadata.deletedAt ||
+    (metadata.expiresAt && Date.now() >= Date.parse(metadata.expiresAt))
+  ) {
+    return null;
+  }
+
+  const entry = metadata.versions.find((candidate) => candidate.version === version);
+
+  if (!entry) return null;
+
+  const valid = await verifyFrameGrant(
+    env,
+    grant,
+    frameGrantBinding(metadata, entry, route),
+    allowsEphemeralFrameKey(hostname, env),
+  );
+
+  return valid ? metadata : null;
+}
+
+function frameGrantBinding(
+  metadata: ArtifactMetadata,
+  entry: ArtifactVersion,
+  route: FrameGrantRoute,
+): FrameGrantBinding {
+  return {
+    id: metadata.id,
+    version: entry.version,
+    tokenHash: metadata.tokenHash,
+    route,
+    contentIdentity: [
+      entry.contentKey,
+      entry.contentSha256 ?? "",
+      entry.manifest?.sha256 ?? "",
+      entry.createdAt,
+    ].join("|"),
+  };
+}
+
+// Sends an unauthenticated visitor of an owner-only viewer URL to sign in, then straight back.
+function ownerLoginRedirect(request: Request, env: Env, hostname: string): Response {
+  const url = new URL(request.url);
+  const viewerPath = `${url.pathname}${url.search}`;
+
+  if (isAdminHostname(hostname, env)) {
+    return loginRedirect(`/auth/login?next=${encodeURIComponent(viewerPath)}`);
+  }
+
+  const adminOrigin = configuredAdminOrigin(env, hostname);
+
+  if (!adminOrigin) return siteNotFound();
+
+  const next = `${publicOrigin(request, env)}${viewerPath}`;
+
+  return loginRedirect(`${adminOrigin}/auth/login?next=${encodeURIComponent(next)}`);
+}
+
+function loginRedirect(location: string): Response {
+  return new Response(null, { status: 302, headers: secureHeaders({ Location: location }) });
+}
+
+function configuredAdminOrigin(env: Env, hostname: string): string | null {
+  const configured = env.PAGEBIN_ADMIN_ORIGIN?.trim();
+
+  if (!configured) return hostname === "page-bin.com" ? "https://admin.page-bin.com" : null;
+
+  try {
+    const url = new URL(configured);
+
+    return url.protocol === "https:" || url.protocol === "http:" ? url.origin : null;
+  } catch {
+    return null;
+  }
 }
 
 function extractBearerToken(request: Request): string | null {
@@ -3891,6 +4230,7 @@ function parsePublishOptions(form: FormData):
       sandbox: SandboxMode;
       review: boolean;
       reviewMode: ReviewMode;
+      sharing: SharingChange;
       attributes: ArtifactAttributes;
     }
   | { error: string } {
@@ -3900,6 +4240,7 @@ function parsePublishOptions(form: FormData):
       review: parsePublishReviewFormValue(form.get("review")),
       reviewMode: parseOptionalReviewModeFormValue(form.get("reviewMode")) ?? "owner",
       ttlSeconds: parseOptionalPositiveInt(form.get("ttlSeconds")),
+      sharing: parseSharingForm(form),
       attributes: parseArtifactAttributes(form, "fold"),
     };
   } catch (error) {
@@ -4196,6 +4537,7 @@ function updatePayload(metadata: ArtifactMetadata, url: string | null = null): U
     revision: metadata.revision,
     version: artifactHead(metadata).version,
     contentSha256: metadata.contentSha256,
+    ...sharingFields(metadata),
     attributes: metadata.attributes,
     ...(url === null ? {} : { url }),
   };
@@ -4255,6 +4597,86 @@ function reviewChangeError(
   }
 
   return null;
+}
+
+const METADATA_UPDATE_KEYS = [
+  "ttlSeconds",
+  "review",
+  "reviewMode",
+  "reissue",
+  "tags",
+  "addTags",
+  "removeTags",
+  "visibility",
+  "shareTtlSeconds",
+  "archived",
+];
+
+const NEW_ARTIFACT_SHARING: ArtifactSharing = {
+  visibility: "link",
+  shareExpiresAt: null,
+  archived: false,
+};
+
+const ARCHIVED_LINK_ERROR =
+  "Archived artifacts are owner-only. Unarchive the artifact before sharing it by link.";
+
+const OWNER_SHARE_TTL_ERROR =
+  "A share expiry applies only to link visibility; an owner-only artifact has no link access to expire.";
+
+interface SharingChange {
+  visibility?: ArtifactVisibility | undefined;
+  shareTtlSeconds?: number | null | undefined;
+  archived?: boolean | undefined;
+}
+
+interface SharingTransition {
+  sharing: ArtifactSharing;
+  changed: boolean;
+  // Link holders lose access, so the capability token must rotate.
+  revokesLink: boolean;
+}
+
+// Archiving forces owner visibility; unarchiving keeps it. Owner visibility never carries a share
+// expiry. An explicit link visibility without a share TTL shares with no expiry.
+function sharingTransition(
+  previous: ArtifactSharing,
+  change: SharingChange,
+  nowIso: string,
+): SharingTransition | { error: string } {
+  const archived = change.archived ?? previous.archived;
+
+  if (archived && change.visibility === "link") return { error: ARCHIVED_LINK_ERROR };
+
+  const visibility: ArtifactVisibility =
+    change.archived === true ? "owner" : (change.visibility ?? previous.visibility);
+
+  const shareTtlSeconds = change.shareTtlSeconds;
+
+  if (visibility === "owner" && shareTtlSeconds !== undefined && shareTtlSeconds !== null) {
+    return { error: OWNER_SHARE_TTL_ERROR };
+  }
+
+  let shareExpiresAt = previous.shareExpiresAt;
+
+  if (visibility === "owner" || shareTtlSeconds === null) {
+    shareExpiresAt = null;
+  } else if (shareTtlSeconds !== undefined) {
+    shareExpiresAt = new Date(Date.parse(nowIso) + shareTtlSeconds * 1000).toISOString();
+  } else if (change.visibility === "link") {
+    shareExpiresAt = null;
+  }
+
+  const sharing: ArtifactSharing = { visibility, shareExpiresAt, archived };
+
+  return {
+    sharing,
+    changed:
+      sharing.visibility !== previous.visibility ||
+      sharing.shareExpiresAt !== previous.shareExpiresAt ||
+      sharing.archived !== previous.archived,
+    revokesLink: previous.visibility === "link" && visibility === "owner",
+  };
 }
 
 function entrypointFile(entry: ArtifactVersion): StoredFile | undefined {
@@ -4367,6 +4789,60 @@ function parseReissueFormValue(value: unknown): boolean {
   if (value === "true") return true;
 
   throw new Error("Reissue must be true or false.");
+}
+
+function parseVisibility(value: unknown): ArtifactVisibility {
+  if (value === "link" || value === "owner") return value;
+
+  throw new Error('Visibility must be "link" or "owner".');
+}
+
+function parseShareTtl(value: unknown): number | null {
+  if (value === null || value === "never") return null;
+
+  try {
+    const parsed = parseUpdateTtl(value);
+
+    if (parsed === undefined || parsed === null) throw new Error("missing");
+
+    return parsed;
+  } catch {
+    throw new Error(
+      "Share TTL must be a positive integer number of seconds (10 years or less) or never.",
+    );
+  }
+}
+
+function parseArchivedBoolean(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+
+  throw new Error("Archived must be a boolean.");
+}
+
+function parseSharingForm(form: FormData): SharingChange {
+  const visibility = form.get("visibility");
+  const shareTtl = form.get("shareTtlSeconds");
+  const archived = form.get("archived");
+
+  if (archived !== null && archived !== "true" && archived !== "false") {
+    throw new Error("Archived must be true or false.");
+  }
+
+  return {
+    ...(visibility === null ? {} : { visibility: parseVisibility(visibility) }),
+    ...(shareTtl === null ? {} : { shareTtlSeconds: parseShareTtl(shareTtl) }),
+    ...(archived === null ? {} : { archived: archived === "true" }),
+  };
+}
+
+function parseSharingJson(body: Record<string, unknown>): SharingChange {
+  return {
+    ...(body.visibility === undefined ? {} : { visibility: parseVisibility(body.visibility) }),
+    ...(body.shareTtlSeconds === undefined
+      ? {}
+      : { shareTtlSeconds: parseShareTtl(body.shareTtlSeconds) }),
+    ...(body.archived === undefined ? {} : { archived: parseArchivedBoolean(body.archived) }),
+  };
 }
 
 async function readUtf8File(file: UploadedFile): Promise<string | null> {
@@ -4731,6 +5207,9 @@ function normalizeMetadata(metadata: ArtifactMetadata): ArtifactMetadata {
     revision: metadata.revision ?? 1,
     review: metadata.review ?? true,
     reviewMode: metadata.reviewMode === "shared" ? "shared" : "owner",
+    visibility: metadata.visibility === "owner" ? "owner" : "link",
+    shareExpiresAt: metadata.shareExpiresAt ?? null,
+    archived: metadata.archived === true,
     contentKey,
     contentSha256,
     versions,
@@ -4911,6 +5390,7 @@ interface UploadSession {
   reviewMode?: ReviewMode | undefined;
   reissue?: boolean | undefined;
   ttlSeconds?: number | null | undefined;
+  sharing?: SharingChange | undefined;
   attributes: ArtifactAttributes;
   tagEdit?: { add: string[]; remove: string[] } | undefined;
 }
@@ -4921,6 +5401,12 @@ function sessionKey(id: string, session: string): string {
 
 function manifestRawPath(id: string, token: string, entry: ArtifactVersion): string {
   return `/raw/${encodeURIComponent(id)}/${encodeURIComponent(token)}/v/${entry.version}/${filePathUrl(entry.manifest!.entrypoint)}`;
+}
+
+function pinnedRawPath(id: string, credential: string, entry: ArtifactVersion): string {
+  return entry.manifest
+    ? manifestRawPath(id, credential, entry)
+    : `/raw/${encodeURIComponent(id)}/${encodeURIComponent(credential)}/v/${entry.version}`;
 }
 
 function framePath(id: string, token: string, entry: ArtifactVersion): string {
@@ -4954,9 +5440,17 @@ async function serveFrame(request: Request, env: Env, url: URL): Promise<Respons
     return siteNotFound();
   }
 
-  const metadata = await readAuthorizedMetadata(env, id, token);
+  const grant = isFrameGrant(token);
 
-  if (!metadata || metadata.sandbox === "strict") return siteNotFound();
+  const metadata = grant
+    ? await readFrameGrantMetadata(env, url.hostname, id, token, Number(version), "frame")
+    : await readAuthorizedMetadata(env, id, token);
+
+  // A static capability token never opens an owner-only frame: the frame origin cannot see the
+  // owner's session, so only a grant minted by an authorized viewer may.
+  if (!metadata || metadata.sandbox === "strict" || (!grant && isOwnerOnly(metadata))) {
+    return siteNotFound();
+  }
 
   const entry = metadata.versions.find((candidate) => candidate.version === Number(version));
 
@@ -5375,6 +5869,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     let review: boolean | undefined;
     let reviewMode: ReviewMode | undefined;
     let reissue: boolean;
+    let sharingChange: SharingChange;
     let tagEdit: { add: string[]; remove: string[] } | null;
 
     try {
@@ -5391,9 +5886,18 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       review = body.review === undefined ? undefined : parseReviewBoolean(body.review);
       reviewMode = body.reviewMode === undefined ? undefined : parseReviewMode(body.reviewMode);
       reissue = body.reissue === undefined ? false : parseReissueBoolean(body.reissue);
+      sharingChange = parseSharingJson(body);
     } catch (error) {
       return json({ error: String(error) }, 400);
     }
+
+    const sharing = sharingTransition(
+      stored?.metadata ?? NEW_ARTIFACT_SHARING,
+      sharingChange,
+      new Date().toISOString(),
+    );
+
+    if ("error" in sharing) return json({ error: sharing.error }, 400);
 
     const configuredLimit = Number(env.PAGEBIN_MAX_FILE_BYTES ?? FILE_LIMIT);
 
@@ -5454,7 +5958,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       stored?.metadata ?? { sandbox, reviewMode: "owner", review: !media },
       media && reviewMode === "shared" ? true : effectiveReview,
       reviewMode,
-      reissue,
+      reissue || sharing.revokesLink,
       entrypointKind === "document",
     );
 
@@ -5491,6 +5995,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       ...(reviewMode === undefined ? {} : { reviewMode }),
       ...(reissue ? { reissue } : {}),
       ttlSeconds,
+      sharing: sharingChange,
       attributes,
       ...(tagEdit ? { tagEdit } : {}),
     };
@@ -5556,7 +6061,15 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
       return json({ error: `Missing file: ${file.path}` }, 409);
   }
 
-  const reissue = session.reissue === true;
+  const commitSharing = sharingTransition(
+    stored?.metadata ?? NEW_ARTIFACT_SHARING,
+    session.sharing ?? {},
+    new Date().toISOString(),
+  );
+
+  if ("error" in commitSharing) return json({ error: commitSharing.error }, 400);
+
+  const reissue = session.reissue === true || commitSharing.revokesLink;
   const effectiveReview = media ? false : session.review;
 
   const reviewChangeResponse = reviewChangeError(
@@ -5594,6 +6107,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     (session.review === undefined || (media && !previous.review)) &&
     session.reviewMode === undefined &&
     !reissue &&
+    !commitSharing.changed &&
     JSON.stringify(merged.attributes) === JSON.stringify(previous.attributes)
   ) {
     await env.ARTIFACTS.delete(sessionKey(id!, sessionId!));
@@ -5650,6 +6164,7 @@ async function routeUpload(request: Request, env: Env, url: URL): Promise<Respon
     sandbox: session.sandbox,
     review: media ? false : (session.review ?? previous?.review ?? true),
     reviewMode: session.reviewMode ?? previous?.reviewMode ?? "owner",
+    ...commitSharing.sharing,
     size,
     revision: (previous?.revision ?? 0) + 1,
     contentKey,

@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 
+import { dashboardHtml } from "../worker/dashboard";
 import worker from "../worker/index";
-import { mintSessionCookie } from "../worker/auth";
+import {
+  FRAME_GRANT_TTL_SECONDS,
+  LOGIN_FRAGMENT_SCRIPT,
+  mintFrameGrant,
+  mintSessionCookie,
+  sanitizeNextPath,
+} from "../worker/auth";
 import { type ReviewRecord, REVIEW_LIMITS } from "../shared/review";
 import {
   DASHBOARD_INDEX_KEY,
@@ -308,6 +315,8 @@ interface TestEnv {
   PAGEBIN_SESSION_SECRET?: string;
   PAGEBIN_SESSION_COOKIE_DOMAIN?: string;
   PAGEBIN_ADMIN_GOOGLE_EMAILS?: string;
+  PAGEBIN_ADMIN_ORIGIN?: string;
+  PAGEBIN_STAGE_ADMIN?: string;
 }
 
 describe("worker", () => {
@@ -544,6 +553,7 @@ describe("worker", () => {
       updatedAt: payload.updatedAt,
       size: 31,
       watchLeaseUntil: null,
+      ownerOnly: false,
     });
   });
 
@@ -1227,6 +1237,9 @@ describe("worker", () => {
       review: true,
       reviewMode: "owner",
       sandbox: "standard",
+      visibility: "link",
+      shareExpiresAt: null,
+      archived: false,
       size: 52,
       revision: 1,
       contentSha256: payload.artifacts[0]?.contentSha256,
@@ -2848,11 +2861,1157 @@ describe("worker", () => {
   });
 });
 
+const OWNER_SESSION_SECRET = "owner-session-secret-0123456789abcdef";
+
+function ownerEnv(overrides: Partial<TestEnv> = {}): TestEnv {
+  return createEnv({
+    PAGEBIN_PUBLIC_ORIGIN: "https://page-bin.com",
+    PAGEBIN_SESSION_SECRET: OWNER_SESSION_SECRET,
+    PAGEBIN_SESSION_COOKIE_DOMAIN: ".page-bin.com",
+    ...overrides,
+  });
+}
+
+async function ownerCookie(env: TestEnv): Promise<string> {
+  const setCookie = await mintSessionCookie(
+    new Request("https://admin.page-bin.com/"),
+    env as never,
+    { sub: "owner-sub" },
+  );
+
+  return setCookie.split(";")[0]!;
+}
+
+async function fetchAs(
+  env: TestEnv,
+  url: string,
+  headers: Record<string, string> = {},
+  method = "GET",
+): Promise<Response> {
+  return worker.fetch(new Request(url, { method, headers }), env as never);
+}
+
+function iframeSrcOf(html: string): string {
+  const src = /<iframe id="pagebin-frame"[^>]* src="([^"]+)"/.exec(html)?.[1];
+
+  expect(src).toBeDefined();
+
+  return src!.replaceAll("&amp;", "&");
+}
+
+async function withClockOffset<T>(offsetMs: number, callback: () => Promise<T>): Promise<T> {
+  const realNow = Date.now;
+
+  Date.now = () => realNow() + offsetMs;
+
+  try {
+    return await callback();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+async function dashboardPatch(
+  env: TestEnv,
+  id: string,
+  action: "visibility" | "archive",
+  body: Record<string, ReviewRequestPayload>,
+  headers: Record<string, string> = { "X-PageBin-Dashboard": "1" },
+): Promise<Response> {
+  return worker.fetch(
+    new Request(`http://localhost/api/dashboard/artifacts/${id}/${action}`, {
+      method: "PATCH",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    env as never,
+  );
+}
+
+describe("artifact visibility", () => {
+  test("checks the capability token before redirecting owner-only viewers to sign in", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+
+    expect(published.visibility).toBe("owner");
+
+    const wrongToken = `https://page-bin.com/p/${published.id}/${"x".repeat(43)}`;
+
+    for (const url of [wrongToken, `${wrongToken}/v/1`]) {
+      const response = await fetchAs(env, url);
+
+      expect(response.status).toBe(404);
+      expect(response.headers.get("Location")).toBeNull();
+    }
+
+    for (const url of [published.url, `${published.url}/v/1`]) {
+      const response = await fetchAs(env, url);
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(
+        `https://admin.page-bin.com/auth/login?next=${encodeURIComponent(url)}`,
+      );
+    }
+
+    const configured = ownerEnv({ PAGEBIN_ADMIN_ORIGIN: "https://admin.example.test" });
+
+    configured.ARTIFACTS = env.ARTIFACTS;
+
+    expect((await fetchAs(configured, published.url)).headers.get("Location")).toBe(
+      `https://admin.example.test/auth/login?next=${encodeURIComponent(published.url)}`,
+    );
+
+    const signedIn = await fetchAs(env, published.url, { Cookie: await ownerCookie(env) });
+
+    expect(signedIn.status).toBe(200);
+    expect(await signedIn.text()).toContain('id="pagebin-frame"');
+  });
+
+  test("redirects to the same-host sign-in page on stage previews", async () => {
+    const env = createEnv({
+      PAGEBIN_STAGE_ADMIN: "1",
+      PAGEBIN_SESSION_SECRET: OWNER_SESSION_SECRET,
+    });
+
+    const published = await publishFixture(env, { visibility: "owner" });
+    const url = new URL(published.url);
+    const response = await fetchAs(env, `${published.url}?v=3`);
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/auth/login?next=${encodeURIComponent(`${url.pathname}?v=3`)}`,
+    );
+
+    const noAdmin = createEnv({ PAGEBIN_SESSION_SECRET: OWNER_SESSION_SECRET });
+    const other = await publishFixture(noAdmin, { visibility: "owner" });
+
+    expect((await fetchAs(noAdmin, other.url)).status).toBe(404);
+  });
+
+  test("returns signing in from an owner-only artifact straight to its viewer URL", async () => {
+    const env = ownerEnv();
+    const viewerUrl = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/token/v/2?x=1";
+
+    const response = await fetchAs(
+      env,
+      `https://admin.page-bin.com/auth/login?next=${encodeURIComponent(viewerUrl)}`,
+      { Cookie: await ownerCookie(env) },
+    );
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(viewerUrl);
+
+    const foreign = await fetchAs(
+      env,
+      `https://admin.page-bin.com/auth/login?next=${encodeURIComponent("https://evil.test/p/x")}`,
+      { Cookie: await ownerCookie(env) },
+    );
+
+    expect(foreign.headers.get("Location")).toBe("/");
+  });
+
+  test("sanitizeNextPath accepts only the exact public viewer origin", () => {
+    const env = { PAGEBIN_PUBLIC_ORIGIN: "https://page-bin.com" } as never;
+
+    expect(sanitizeNextPath("https://page-bin.com/p/abc/tok", env)).toBe(
+      "https://page-bin.com/p/abc/tok",
+    );
+    expect(sanitizeNextPath("https://page-bin.com/p/abc/tok/v/2?x=1#h", env)).toBe(
+      "https://page-bin.com/p/abc/tok/v/2?x=1#h",
+    );
+    expect(sanitizeNextPath("/?view=media", env)).toBe("/?view=media");
+
+    for (const rejected of [
+      "https://evil.test/p/abc/tok",
+      "https://page-bin.com.evil.test/p/abc",
+      "https://page-bin.com@evil.test/p/abc",
+      "http://page-bin.com/p/abc/tok",
+      "//page-bin.com/p/abc/tok",
+      "//evil.test/p",
+      "https://page-bin.com/auth/login",
+      "https://page-bin.com/p/a/../../auth/redeem",
+      "/auth/callback",
+      "https://page-bin.com/p/abc\n/tok",
+      "https://page-bin.com\\@evil.test/",
+      "javascript:alert(1)",
+      "p/abc",
+    ]) {
+      expect(sanitizeNextPath(rejected, env)).toBe("/");
+    }
+
+    expect(sanitizeNextPath("https://page-bin.com/p/abc/tok", {} as never)).toBe("/");
+  });
+
+  test("requires owner auth on raw, download, and capability API routes", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+    const token = viewerToken(published.url);
+    const base = "https://page-bin.com";
+    const cookie = await ownerCookie(env);
+    const bearer = { Authorization: "Bearer publish-secret" };
+
+    const pageRoutes = [
+      `${base}/raw/${published.id}/${token}`,
+      `${base}/raw/${published.id}/${token}/v/1`,
+      `${base}/download/${published.id}/${token}`,
+      `${base}/download/${published.id}/${token}/v/1`,
+    ];
+
+    for (const url of pageRoutes) {
+      expect((await fetchAs(env, url)).status).toBe(404);
+      expect((await fetchAs(env, url, {}, "HEAD")).status).toBe(404);
+      expect((await fetchAs(env, url, bearer)).status).toBe(200);
+      expect((await fetchAs(env, url, { Cookie: cookie })).status).toBe(200);
+    }
+
+    expect(await (await fetchAs(env, pageRoutes[0]!, bearer)).text()).toContain("globalThis.ok");
+    expect(
+      (await fetchAs(env, `${base}/raw/${published.id}/${"y".repeat(43)}`, bearer)).status,
+    ).toBe(404);
+    expect(
+      (await fetchAs(env, pageRoutes[0]!, { Authorization: "Bearer wrong-token" })).status,
+    ).toBe(404);
+
+    const apiRoutes = [
+      `${base}/api/artifacts/${published.id}/version/${token}`,
+      `${base}/api/artifacts/${published.id}/versions/${token}`,
+      `${base}/api/artifacts/${published.id}/manifest/${token}`,
+      `${base}/api/artifacts/${published.id}/review/${token}`,
+    ];
+
+    for (const url of apiRoutes) {
+      expect((await fetchAs(env, url)).status).toBe(401);
+      expect((await fetchAs(env, url, { Cookie: cookie })).status).not.toBe(401);
+    }
+
+    expect((await fetchAs(env, apiRoutes[0]!, { Cookie: cookie })).status).toBe(200);
+    expect((await fetchAs(env, apiRoutes[3]!, bearer)).status).toBe(200);
+    expect(
+      (await fetchAs(env, `${base}/api/artifacts/${published.id}/version/${"z".repeat(43)}`))
+        .status,
+    ).toBe(404);
+  });
+
+  test("serves owner-only HTML frames only through signed, version-bound grants", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+    const token = viewerToken(published.url);
+
+    expect(
+      (
+        await updateFixtureResponse(env, published.id, {
+          contents: "<!doctype html><p>second</p>",
+          filename: "plan.html",
+        })
+      ).status,
+    ).toBe(200);
+
+    const cookie = await ownerCookie(env);
+    const viewer = await fetchAs(env, published.url, { Cookie: cookie });
+    const html = await viewer.text();
+    const src = iframeSrcOf(html);
+    const grant = src.split("/")[3]!;
+
+    expect(src).toBe(`/frame/${published.id}/${grant}/v/2`);
+    expect(grant).toContain(".");
+    expect(html).not.toContain(`/frame/${published.id}/${token}`);
+    expect(html).toContain(`"framePath":"/frame/${published.id}/${grant}/v/2"`);
+
+    const frame = await fetchAs(env, `https://page-bin.com${src}`);
+
+    expect(frame.status).toBe(200);
+    expect(await frame.text()).toContain("<p>second</p>");
+
+    const rejected = [
+      `/frame/${published.id}/${token}/v/2`,
+      `/frame/${published.id}/${grant}/v/1`,
+      `/frame/${published.id}/${grant.slice(0, -2)}xx/v/2`,
+      `/download/${published.id}/${grant}/v/2`,
+      `/api/artifacts/${published.id}/version/${grant}`,
+      `/p/${published.id}/${grant}`,
+    ];
+
+    for (const path of rejected) {
+      expect((await fetchAs(env, `https://page-bin.com${path}`)).status).toBeGreaterThanOrEqual(
+        400,
+      );
+    }
+
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${published.id}/${token}/v/2`)).status,
+    ).toBe(404);
+
+    const stillValid = await withClockOffset(25 * 60_000, () =>
+      fetchAs(env, `https://page-bin.com${src}`),
+    );
+
+    expect(stillValid.status).toBe(200);
+
+    const expired = await withClockOffset(FRAME_GRANT_TTL_SECONDS * 1000 + 1000, () =>
+      fetchAs(env, `https://page-bin.com${src}`),
+    );
+
+    expect(FRAME_GRANT_TTL_SECONDS).toBe(1800);
+    expect(expired.status).toBe(404);
+
+    const reissued = await worker.fetch(
+      new Request(`https://pagebin.test/api/artifacts/${published.id}/reissue`, {
+        method: "POST",
+        headers: { Authorization: "Bearer publish-secret" },
+      }),
+      env as never,
+    );
+
+    expect(reissued.status).toBe(200);
+    expect((await fetchAs(env, `https://page-bin.com${src}`)).status).toBe(404);
+  });
+
+  test("does not mint frame grants without a session secret except on dev hosts", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+    const tokenHash = await sha256ForTest(viewerToken(published.url));
+
+    const binding = {
+      id: published.id,
+      version: 1,
+      tokenHash,
+      route: "frame" as const,
+      contentIdentity: "content",
+    };
+
+    expect(await mintFrameGrant(env as never, binding, false)).toBeNull();
+
+    const localViewer = await fetchAs(
+      env,
+      published.url.replace("https://pagebin.test", "http://localhost"),
+    );
+
+    expect(localViewer.status).toBe(200);
+
+    const src = iframeSrcOf(await localViewer.text());
+
+    expect((await fetchAs(env, `http://localhost${src}`)).status).toBe(200);
+    expect((await fetchAs(env, `https://pagebin.test${src}`)).status).toBe(404);
+  });
+
+  test("loads owner-only bundle assets relative to the grant on the usercontent origin", async () => {
+    const env = ownerEnv({ PAGEBIN_USERCONTENT_ORIGIN: "https://{label}.usercontent.test" });
+    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+    const session = await beginBundle(
+      env,
+      { "index.html": '<!doctype html><img src="pictures/a.png">', "pictures/a.png": png },
+      undefined,
+      undefined,
+      { visibility: "owner" },
+    );
+
+    const committed = await session.commit();
+
+    expect(committed.status).toBe(201);
+
+    const created = (await committed.json()) as { id: string; url: string; visibility: string };
+
+    expect(created.visibility).toBe("owner");
+
+    const token = viewerToken(created.url);
+    const origin = `https://${(await sha256ForTest(`pagebin-usercontent:${created.id}`)).slice(0, 32)}.usercontent.test`;
+    const viewer = await fetchAs(env, created.url, { Cookie: await ownerCookie(env) });
+    const src = iframeSrcOf(await viewer.text());
+    const grant = new URL(src).pathname.split("/")[3]!;
+
+    expect(src).toBe(`${origin}/frame/${created.id}/${grant}/v/1/index.html`);
+    expect((await fetchAs(env, src)).status).toBe(200);
+
+    const asset = await fetchAs(env, `${origin}/frame/${created.id}/${grant}/v/1/pictures/a.png`);
+
+    expect(asset.status).toBe(200);
+    expect(new Uint8Array(await asset.arrayBuffer())).toEqual(png);
+    expect(
+      (await fetchAs(env, `${origin}/frame/${created.id}/${token}/v/1/pictures/a.png`)).status,
+    ).toBe(404);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/raw/${created.id}/${token}/v/1/pictures/a.png`))
+        .status,
+    ).toBe(404);
+    expect(
+      (
+        await fetchAs(env, `https://page-bin.com/raw/${created.id}/${token}/v/1/pictures/a.png`, {
+          Authorization: "Bearer publish-secret",
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  test("loads strict owner-only documents from a grant-bound raw URL", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner", sandbox: "strict" });
+    const viewer = await fetchAs(env, published.url, { Cookie: await ownerCookie(env) });
+    const src = iframeSrcOf(await viewer.text());
+    const grant = src.split("/")[3]!;
+
+    expect(src).toBe(`/raw/${published.id}/${grant}/v/1`);
+    expect((await fetchAs(env, `https://page-bin.com${src}`)).status).toBe(200);
+    expect((await fetchAs(env, `https://page-bin.com/raw/${published.id}/${grant}`)).status).toBe(
+      404,
+    );
+  });
+
+  test("enforces owner-only PDF viewer, raw, and citation routes", async () => {
+    const env = ownerEnv();
+
+    const session = await beginBundle(env, { "report.pdf": "%PDF-1.4" }, undefined, undefined, {
+      visibility: "owner",
+    });
+
+    const created = (await (await session.commit()).json()) as { id: string; url: string };
+    const token = viewerToken(created.url);
+    const cookie = await ownerCookie(env);
+    const citations = `https://page-bin.com/api/artifacts/${created.id}/citations/${token}`;
+
+    expect((await fetchAs(env, created.url)).status).toBe(302);
+
+    const viewer = await fetchAs(env, created.url, { Cookie: cookie });
+
+    expect(viewer.status).toBe(200);
+    expect(await viewer.text()).toContain(
+      encodeURIComponent(`/raw/${created.id}/${token}/v/1/report.pdf`),
+    );
+    expect(
+      (await fetchAs(env, `https://page-bin.com/raw/${created.id}/${token}/v/1/report.pdf`)).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetchAs(env, `https://page-bin.com/raw/${created.id}/${token}/v/1/report.pdf`, {
+          Cookie: cookie,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await fetchAs(env, citations)).status).toBe(401);
+    expect((await fetchAs(env, citations, { Cookie: cookie })).status).toBe(200);
+  });
+
+  test("downgrades link artifacts to owner-only when the share expiry passes", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const token = viewerToken(published.url);
+
+    expect(published.visibility).toBe("link");
+    expect(Date.parse(published.shareExpiresAt!)).toBeGreaterThan(Date.now());
+    expect((await fetchAs(env, published.url)).status).toBe(200);
+
+    await withClockOffset(61_000, async () => {
+      expect((await fetchAs(env, published.url)).status).toBe(302);
+      expect((await fetchAs(env, `https://page-bin.com/raw/${published.id}/${token}`)).status).toBe(
+        404,
+      );
+      expect(
+        (await fetchAs(env, `https://page-bin.com/api/artifacts/${published.id}/version/${token}`))
+          .status,
+      ).toBe(401);
+      expect((await fetchAs(env, published.url, { Cookie: await ownerCookie(env) })).status).toBe(
+        200,
+      );
+    });
+
+    const contradictory = await publishFixtureResponse(env, {
+      visibility: "owner",
+      shareTtlSeconds: "60",
+    });
+
+    expect(contradictory.status).toBe(400);
+  });
+
+  test("rotates the token and bumps the revision on visibility and archive changes", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env);
+    const owner = await patchArtifact(env, published.id, { visibility: "owner" });
+    const ownerBody = (await owner.json()) as Record<string, ReviewRequestPayload>;
+
+    expect(owner.status).toBe(200);
+    expect(ownerBody).toMatchObject({ visibility: "owner", shareExpiresAt: null, revision: 2 });
+    expect(typeof ownerBody.url).toBe("string");
+    expect(ownerBody.url).not.toBe(published.url);
+    expect((await fetchAs(env, published.url)).status).toBe(404);
+    expect((await fetchAs(env, String(ownerBody.url))).status).toBe(302);
+
+    expect((await patchArtifact(env, published.id, { shareTtlSeconds: 3600 })).status).toBe(400);
+    expect((await patchArtifact(env, published.id, { visibility: "public" })).status).toBe(400);
+    expect((await patchArtifact(env, published.id, { archived: "yes" })).status).toBe(400);
+
+    const shared = await patchArtifact(env, published.id, {
+      visibility: "link",
+      shareTtlSeconds: 3600,
+    });
+
+    const sharedBody = (await shared.json()) as Record<string, ReviewRequestPayload>;
+
+    expect(sharedBody).toMatchObject({ visibility: "link", revision: 3 });
+    expect(sharedBody.url).toBeUndefined();
+    expect(Date.parse(String(sharedBody.shareExpiresAt)) - Date.now()).toBeGreaterThan(3500_000);
+    expect((await fetchAs(env, String(ownerBody.url))).status).toBe(200);
+
+    const cleared = await patchArtifact(env, published.id, { shareTtlSeconds: "never" });
+
+    expect(await cleared.json()).toMatchObject({ shareExpiresAt: null, revision: 4 });
+
+    const archived = await patchArtifact(env, published.id, { archived: true });
+    const archivedBody = (await archived.json()) as Record<string, ReviewRequestPayload>;
+
+    expect(archivedBody).toMatchObject({ archived: true, visibility: "owner", revision: 5 });
+    expect(typeof archivedBody.url).toBe("string");
+    expect((await fetchAs(env, String(ownerBody.url))).status).toBe(404);
+
+    expect((await patchArtifact(env, published.id, { visibility: "link" })).status).toBe(400);
+    expect(
+      (await patchArtifact(env, published.id, { archived: true, visibility: "link" })).status,
+    ).toBe(400);
+
+    const unarchived = await patchArtifact(env, published.id, { archived: false });
+    const unarchivedBody = (await unarchived.json()) as Record<string, ReviewRequestPayload>;
+
+    expect(unarchivedBody).toMatchObject({ archived: false, visibility: "owner", revision: 6 });
+    expect(unarchivedBody.url).toBeUndefined();
+
+    const rearchived = (await (
+      await patchArtifact(env, published.id, { archived: true })
+    ).json()) as Record<string, ReviewRequestPayload>;
+
+    expect(rearchived.url).toBeUndefined();
+  });
+
+  test("applies visibility from content updates and bundle uploads", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env);
+
+    const updated = await updateFixtureResponse(
+      env,
+      published.id,
+      { contents: "<!doctype html><p>owner</p>", filename: "plan.html" },
+      { visibility: "owner" },
+    );
+
+    const body = (await updated.json()) as Record<string, ReviewRequestPayload>;
+
+    expect(updated.status).toBe(200);
+    expect(body).toMatchObject({ visibility: "owner", version: 2 });
+    expect(typeof body.url).toBe("string");
+    expect((await fetchAs(env, published.url)).status).toBe(404);
+
+    const same = await updateFixtureResponse(
+      env,
+      published.id,
+      { contents: "<!doctype html><p>owner</p>", filename: "plan.html" },
+      { archived: "true" },
+    );
+
+    expect(await same.json()).toMatchObject({ archived: true, version: 2, revision: 3 });
+
+    const session = await beginBundle(
+      env,
+      { "index.html": "<!doctype html><p>bundle</p>" },
+      undefined,
+      undefined,
+      { shareTtlSeconds: 600 },
+    );
+
+    const created = (await (await session.commit()).json()) as Record<string, ReviewRequestPayload>;
+
+    expect(created).toMatchObject({ visibility: "link", archived: false });
+    expect(created.shareExpiresAt).not.toBeNull();
+
+    const rejected = await uploadRequest(env, "/api/uploads", {
+      visibility: "owner",
+      shareTtlSeconds: 600,
+      entrypoint: "index.html",
+      filename: "index.html",
+      files: [{ path: "index.html", size: 1, sha256: "a".repeat(64) }],
+    });
+
+    expect(rejected.status).toBe(400);
+  });
+
+  test("exposes dashboard visibility and archive endpoints behind the mutation header", async () => {
+    const env = createEnv({
+      PAGEBIN_CAPABILITY_KEY: base64UrlForTest(new TextEncoder().encode("k".repeat(32))),
+    });
+
+    const published = await publishFixture(env);
+
+    expect(
+      (await dashboardPatch(env, published.id, "visibility", { visibility: "owner" }, {})).status,
+    ).toBe(403);
+    expect((await dashboardPatch(env, published.id, "visibility", { review: false })).status).toBe(
+      400,
+    );
+    expect(
+      (await dashboardPatch(env, published.id, "archive", { visibility: "owner" })).status,
+    ).toBe(400);
+
+    const owner = await dashboardPatch(env, published.id, "visibility", { visibility: "owner" });
+    const ownerBody = (await owner.json()) as Record<string, ReviewRequestPayload>;
+
+    expect(owner.status).toBe(200);
+    expect(ownerBody).toMatchObject({ visibility: "owner", revision: 2 });
+    expect(typeof ownerBody.url).toBe("string");
+
+    const archived = await dashboardPatch(env, published.id, "archive", { archived: true });
+
+    expect(await archived.json()).toMatchObject({ archived: true, visibility: "owner" });
+
+    const [entry] = await readDashboardEntries(env);
+
+    expect(entry).toMatchObject({ archived: true, visibility: "owner", shareExpiresAt: null });
+
+    const open = await fetchAs(
+      env,
+      `http://localhost/api/dashboard/artifacts/${published.id}/open`,
+    );
+
+    expect(open.status).toBe(303);
+
+    const location = open.headers.get("Location")!;
+
+    expect(location).toContain(`/p/${published.id}/`);
+    expect((await fetchAs(env, location)).status).toBe(200);
+
+    const timed = await dashboardPatch(env, published.id, "visibility", {
+      visibility: "link",
+      shareTtlSeconds: 60,
+    });
+
+    expect(timed.status).toBe(400);
+
+    await dashboardPatch(env, published.id, "archive", { archived: false });
+
+    const relinked = await dashboardPatch(env, published.id, "visibility", {
+      visibility: "link",
+      shareTtlSeconds: 60,
+    });
+
+    expect(await relinked.json()).toMatchObject({ visibility: "link", archived: false });
+  });
+
+  test("defaults legacy metadata to link visibility", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    const key = `artifacts/${published.id}/metadata.json`;
+    const stored = JSON.parse(await (await env.ARTIFACTS.get(key))!.text());
+
+    delete stored.visibility;
+    delete stored.shareExpiresAt;
+    delete stored.archived;
+
+    await env.ARTIFACTS.put(key, JSON.stringify(stored));
+
+    const detail = await fetchAs(env, `https://pagebin.test/api/artifacts/${published.id}`, {
+      Authorization: "Bearer publish-secret",
+    });
+
+    expect(await detail.json()).toMatchObject({
+      visibility: "link",
+      shareExpiresAt: null,
+      archived: false,
+    });
+    expect((await fetchAs(env, published.url)).status).toBe(200);
+  });
+});
+
+describe("owner-only frame grants and access changes", () => {
+  test("rejects a frame grant once replaced content reuses its version number", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner", review: false });
+    const viewer = await fetchAs(env, published.url, { Cookie: await ownerCookie(env) });
+    const src = iframeSrcOf(await viewer.text());
+
+    expect(src).toBe(`/frame/${published.id}/${src.split("/")[3]}/v/1`);
+    expect((await fetchAs(env, `https://page-bin.com${src}`)).status).toBe(200);
+
+    const png = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const session = await beginBundle(env, { "photo.png": png }, published.id);
+
+    expect((await session.commit()).status).toBe(200);
+
+    const replaced = await readMetadataFixture(env, published.id);
+
+    expect(replaced.versions.map((entry) => entry.version)).toEqual([1]);
+    expect((await fetchAs(env, `https://page-bin.com${src}`)).status).toBe(404);
+  });
+
+  test("binds grants to their route: frame grants never open /raw/, raw grants only strict documents", async () => {
+    const env = ownerEnv();
+    const standard = await publishFixture(env, { visibility: "owner" });
+    const cookie = await ownerCookie(env);
+
+    const frameSrc = iframeSrcOf(
+      await (await fetchAs(env, standard.url, { Cookie: cookie })).text(),
+    );
+
+    const frameGrant = frameSrc.split("/")[3]!;
+
+    expect((await fetchAs(env, `https://page-bin.com${frameSrc}`)).status).toBe(200);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/raw/${standard.id}/${frameGrant}/v/1`)).status,
+    ).toBe(404);
+
+    const bundle = await beginBundle(
+      env,
+      { "index.html": '<!doctype html><img src="a.png">', "a.png": new Uint8Array([1, 2, 3]) },
+      undefined,
+      undefined,
+      { visibility: "owner" },
+    );
+
+    const created = (await (await bundle.commit()).json()) as { id: string; url: string };
+
+    const bundleSrc = iframeSrcOf(
+      await (await fetchAs(env, created.url, { Cookie: cookie })).text(),
+    );
+
+    const bundleGrant = bundleSrc.split("/")[3]!;
+
+    expect((await fetchAs(env, `https://page-bin.com${bundleSrc}`)).status).toBe(200);
+
+    for (const path of ["index.html", "a.png"]) {
+      expect(
+        (await fetchAs(env, `https://page-bin.com/raw/${created.id}/${bundleGrant}/v/1/${path}`))
+          .status,
+      ).toBe(404);
+    }
+
+    const strict = await publishFixture(env, { visibility: "owner", sandbox: "strict" });
+    const rawSrc = iframeSrcOf(await (await fetchAs(env, strict.url, { Cookie: cookie })).text());
+    const rawGrant = rawSrc.split("/")[3]!;
+
+    expect((await fetchAs(env, `https://page-bin.com${rawSrc}`)).status).toBe(200);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${strict.id}/${rawGrant}/v/1`)).status,
+    ).toBe(404);
+
+    const metadata = await readMetadataFixture(env, standard.id);
+    const entry = metadata.versions[0]!;
+
+    const binding = {
+      id: standard.id,
+      version: 1,
+      tokenHash: await sha256ForTest(viewerToken(standard.url)),
+      contentIdentity: [entry.contentKey, entry.contentSha256 ?? "", "", entry.createdAt].join("|"),
+    };
+
+    const forgedRaw = await mintFrameGrant(env as never, { ...binding, route: "raw" }, false);
+    const genuineFrame = await mintFrameGrant(env as never, { ...binding, route: "frame" }, false);
+
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${standard.id}/${genuineFrame!.grant}/v/1`))
+        .status,
+    ).toBe(200);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/raw/${standard.id}/${forgedRaw!.grant}/v/1`))
+        .status,
+    ).toBe(404);
+    expect(
+      (await fetchAs(env, `https://page-bin.com/frame/${standard.id}/${forgedRaw!.grant}/v/1`))
+        .status,
+    ).toBe(404);
+  });
+
+  test("decides owner-only once per viewer request, so an expiring share never mints a grant for an anonymous visitor", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const token = viewerToken(published.url);
+    const realNow = Date.now;
+    const realParse = Date.parse;
+    const start = realNow();
+    let crossed = false;
+
+    // The clock crosses shareExpiresAt right after the first access check reads it.
+    Date.now = () => (crossed ? start + 61_000 : start);
+    Date.parse = (value: string) => {
+      if (value === published.shareExpiresAt) crossed = true;
+
+      return realParse(value);
+    };
+
+    let response: Response;
+
+    try {
+      response = await fetchAs(env, published.url);
+    } finally {
+      Date.now = realNow;
+      Date.parse = realParse;
+    }
+
+    expect(crossed).toBe(true);
+    expect(response.status).toBe(200);
+
+    const src = iframeSrcOf(await response.text());
+
+    expect(src.split("/")[3]).toBe(token);
+  });
+
+  test("reports effective owner-only state in the revision poll across the share expiry", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const versionUrl = `https://page-bin.com/api/artifacts/${published.id}/version/${viewerToken(published.url)}`;
+    const cookie = await ownerCookie(env);
+
+    expect(await (await fetchAs(env, versionUrl)).json()).toMatchObject({
+      revision: 1,
+      ownerOnly: false,
+    });
+
+    await withClockOffset(61_000, async () => {
+      expect((await fetchAs(env, versionUrl)).status).toBe(401);
+
+      const owner = await fetchAs(env, versionUrl, { Cookie: cookie });
+
+      expect(owner.status).toBe(200);
+      expect(await owner.json()).toMatchObject({ revision: 1, ownerOnly: true });
+    });
+  });
+
+  test("reloads a link-mode viewer when the poll reports owner-only", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { shareTtlSeconds: "60" });
+    const html = await (await fetchAs(env, published.url)).text();
+    const unchanged = runViewerPoll(html, { revision: 1, ownerOnly: false });
+
+    expect(unchanged.timers.some((timer) => timer.delay > 60_000)).toBe(false);
+    await unchanged.firePoll();
+    expect(unchanged.state).toEqual({ reloads: 0, fetches: 1 });
+
+    const flipped = runViewerPoll(html, { revision: 1, ownerOnly: true });
+
+    await flipped.firePoll();
+    expect(flipped.state).toEqual({ reloads: 1, fetches: 1 });
+  });
+
+  test("reloads an owner viewer before its frame grant expires", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+    const before = Date.now();
+
+    const html = await (
+      await fetchAs(env, published.url, { Cookie: await ownerCookie(env) })
+    ).text();
+
+    const poll = runViewerPoll(html, { revision: 1, ownerOnly: true });
+    const reloadTimer = poll.timers.find((timer) => timer.delay > 60_000);
+    const expectedDelay = FRAME_GRANT_TTL_SECONDS * 1000 - 120_000;
+
+    expect(reloadTimer).toBeDefined();
+    expect(Math.abs(reloadTimer!.delay - expectedDelay)).toBeLessThan(Date.now() - before + 2000);
+
+    await poll.firePoll();
+    expect(poll.state).toEqual({ reloads: 0, fetches: 1 });
+
+    reloadTimer!.callback();
+    expect(poll.state.reloads).toBe(1);
+
+    const hidden = runViewerPoll(html, { revision: 1, ownerOnly: true });
+
+    hidden.document.hidden = true;
+    hidden.timers.find((timer) => timer.delay > 60_000)!.callback();
+    expect(hidden.state.reloads).toBe(0);
+
+    await withClockOffset(FRAME_GRANT_TTL_SECONDS * 1000, async () => {
+      hidden.document.hidden = false;
+      await hidden.listeners.get("visibilitychange")!();
+    });
+    expect(hidden.state).toEqual({ reloads: 1, fetches: 0 });
+  });
+
+  test("times grant renewal from page load whatever the client clock says", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+
+    const html = await (
+      await fetchAs(env, published.url, { Cookie: await ownerCookie(env) })
+    ).text();
+
+    const reloadAfterMs = FRAME_GRANT_TTL_SECONDS * 1000 - 120_000;
+
+    for (const skewMs of [30 * 60_000, -3 * 60_000]) {
+      await withClockOffset(skewMs, async () => {
+        const poll = runViewerPoll(html, { revision: 1, ownerOnly: true });
+        const reloadTimer = poll.timers.find((timer) => timer.delay > 60_000);
+
+        expect(reloadTimer).toBeDefined();
+        expect(Math.abs(reloadTimer!.delay - reloadAfterMs)).toBeLessThan(5000);
+
+        await poll.firePoll();
+        expect(poll.state).toEqual({ reloads: 0, fetches: 1 });
+
+        poll.document.hidden = true;
+
+        await withClockOffset(reloadAfterMs - 60_000, async () => {
+          poll.document.hidden = false;
+          await poll.listeners.get("visibilitychange")!();
+        });
+        expect(poll.state).toEqual({ reloads: 0, fetches: 2 });
+
+        await withClockOffset(reloadAfterMs + 1000, async () => {
+          await poll.listeners.get("visibilitychange")!();
+        });
+        expect(poll.state).toEqual({ reloads: 1, fetches: 2 });
+      });
+    }
+  });
+});
+
+describe("dashboard sharing controls", () => {
+  test("selects Owner only for an expired share", () => {
+    const html = dashboardHtml();
+
+    const source = ["isShareExpired", "isOwnerOnly", "currentVisibilityChoice"]
+      .map((name) => new RegExp(`function ${name}\\(a\\) \\{[\\s\\S]*?\\n  \\}`).exec(html)?.[0])
+      .join("\n");
+
+    const choice = new Function("a", `${source}\nreturn currentVisibilityChoice(a);`) as (
+      a: Record<string, unknown>,
+    ) => string;
+
+    const past = new Date(Date.now() - 1000).toISOString();
+    const future = new Date(Date.now() + 60_000).toISOString();
+
+    expect(choice({ visibility: "link", shareExpiresAt: past })).toBe("owner");
+    expect(choice({ visibility: "link", shareExpiresAt: future })).toBe("timed");
+    expect(choice({ visibility: "link", shareExpiresAt: null })).toBe("link");
+    expect(choice({ visibility: "owner", shareExpiresAt: null })).toBe("owner");
+  });
+
+  test("never leaves the lightbox row menu pointing at a different artifact", async () => {
+    const html = dashboardHtml();
+
+    const source = [
+      "closeRowMenu",
+      "toggleRowMenu",
+      "rowMenuMatchesLightbox",
+      "runRowAction",
+      "openLightbox",
+      "closeLightbox",
+      "stepLightbox",
+      "handleLightboxKeydown",
+    ]
+      .map((name) => {
+        const match = new RegExp(
+          `(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`,
+        ).exec(html)?.[0];
+
+        expect(match).toBeDefined();
+
+        return match;
+      })
+      .join("\n");
+
+    const beforeToggle = /\$rowMenu\.addEventListener\("beforetoggle"[\s\S]*?\n {2}\}\);/.exec(
+      html,
+    )?.[0];
+
+    expect(beforeToggle).toBeDefined();
+
+    const listeners = new Map<string, (event: { newState: string }) => void>();
+
+    const rowMenu = {
+      addEventListener: (type: string, listener: (event: { newState: string }) => void) =>
+        listeners.set(type, listener),
+      hidePopover: () => listeners.get("beforetoggle")?.({ newState: "closed" }),
+      showPopover: () => {},
+      classList: { add: () => {}, remove: () => {} },
+    };
+
+    const lbMoreBtn = { setAttribute: () => {} };
+
+    const artifacts = [
+      { id: "artifact-a", category: "media", kind: "image", title: "A" },
+      { id: "artifact-b", category: "media", kind: "image", title: "B" },
+    ];
+
+    const harness = new Function(
+      "$rowMenu",
+      "$lbMoreBtn",
+      "artifacts",
+      `
+      const state = { lightboxId: null };
+      let activeRowMenu = null;
+      let mutationPending = false;
+      let lightboxTrigger = null;
+      const $rowMenuButtons = [];
+      const $lbMedia = { querySelector: () => null, contains: () => false, replaceChildren: () => {} };
+      const $lbTitle = {}, $lbMeta = {}, $lbPrev = {}, $lbNext = {};
+      const $lbDownload = { setAttribute: () => {} };
+      const $lightbox = { classList: { add: () => {}, remove: () => {} }, contains: () => true };
+      const $lbClose = { focus: () => {} }, $mobileFab = {};
+      const document = { querySelector: () => ({}), activeElement: null };
+      const filteredArtifacts = () => artifacts;
+      const syncRowMenuState = () => {}, positionRowMenu = () => {}, syncUrl = () => {};
+      const pumpVideoProbes = () => {}, releaseVideoElement = () => {};
+      const formatBytes = () => "", formatDDMMYY = () => "", mediaUrl = () => "";
+      const mediaCardCache = new Map(), mediaCardKey = () => "";
+      const hasStoredThumbnail = () => false, thumbnailUrl = () => "", el = () => ({});
+      const artifactPath = () => "";
+      const mutated = [];
+      const runMutation = async (fn) => fn();
+      ${beforeToggle}
+      ${source}
+      return {
+        state,
+        mutated,
+        menuArtifact: () => activeRowMenu?.artifact.id ?? null,
+        openMenu: () => toggleRowMenu(artifacts.find((a) => a.id === state.lightboxId), $lbMoreBtn),
+        openLightbox,
+        stepLightbox,
+        key: (key) => handleLightboxKeydown({ key }),
+        archive: () => runRowAction(async (a) => mutated.push(a.id)),
+      };
+      `,
+    )(rowMenu, lbMoreBtn, artifacts);
+
+    harness.openLightbox("artifact-a");
+    harness.openMenu();
+    expect(harness.menuArtifact()).toBe("artifact-a");
+
+    // ArrowRight while the menu is open leaves the lightbox on A.
+    harness.key("ArrowRight");
+    expect(harness.state.lightboxId).toBe("artifact-a");
+    expect(harness.menuArtifact()).toBe("artifact-a");
+
+    // Any other navigation (the next button) closes the menu before B shows.
+    harness.stepLightbox(1);
+    expect(harness.state.lightboxId).toBe("artifact-b");
+    expect(harness.menuArtifact()).toBeNull();
+    await harness.archive();
+    expect(harness.mutated).toEqual([]);
+
+    harness.openMenu();
+    await harness.archive();
+    expect(harness.mutated).toEqual(["artifact-b"]);
+
+    // A menu that somehow outlives a lightbox switch refuses to act on the hidden artifact.
+    harness.openMenu();
+    harness.state.lightboxId = "artifact-a";
+    await harness.archive();
+    expect(harness.mutated).toEqual(["artifact-b"]);
+    expect(harness.menuArtifact()).toBeNull();
+  });
+
+  test("offers visibility and archive actions from the media lightbox", () => {
+    const html = dashboardHtml();
+
+    expect(html).toContain('id="lbMoreBtn"');
+    expect(html).toContain("toggleRowMenu(artifact, $lbMoreBtn)");
+    expect(html).toMatch(/<div id="rowMenuVisibilityGroup">/);
+    expect(html).toContain('id="rowMenuArchive"');
+  });
+});
+
+describe("sign-in keeps the viewer URL fragment", () => {
+  test("pins the fragment script by hash in the login CSP", async () => {
+    const env = ownerEnv({
+      PAGEBIN_GOOGLE_CLIENT_ID: "pagebin-google-client.apps.googleusercontent.com",
+      PAGEBIN_GOOGLE_CLIENT_SECRET: "google-client-secret-value",
+      PAGEBIN_ADMIN_GOOGLE_SUBS: "owner-sub",
+    });
+
+    const next = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/token";
+
+    const response = await fetchAs(
+      env,
+      `https://admin.page-bin.com/auth/login?next=${encodeURIComponent(next)}`,
+    );
+
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(LOGIN_FRAGMENT_SCRIPT)),
+    );
+
+    const hash = btoa(String.fromCharCode(...digest));
+
+    expect(response.headers.get("Content-Security-Policy")).toContain(
+      `script-src 'sha256-${hash}'`,
+    );
+    expect(await response.text()).toContain(`<script>${LOGIN_FRAGMENT_SCRIPT}</script>`);
+  });
+
+  test("parks location.hash for Google and appends it to the passkey next target", () => {
+    const next = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/token/v/1";
+    const clicks: (() => void)[] = [];
+    const storage = new Map<string, string>();
+
+    const google = {
+      href: `https://admin.page-bin.com/auth/google?next=${encodeURIComponent(next)}`,
+      addEventListener: (_type: string, listener: () => void) => clicks.push(listener),
+    };
+
+    const passkey = { dataset: { next } };
+    const hash = "#page=3&quote=net%20revenue";
+
+    new Function("location", "document", "sessionStorage", LOGIN_FRAGMENT_SCRIPT)(
+      { hash },
+      { getElementById: (id: string) => (id === "googleBtn" ? google : passkey) },
+      { setItem: (key: string, value: string) => storage.set(key, value) },
+    );
+    clicks.forEach((listener) => listener());
+
+    const url = new URL(google.href);
+
+    expect(url.searchParams.get("next")).toBe(next);
+    expect(storage.get(`pb_next_fragment:${url.searchParams.get("fk")}`)).toBe(hash);
+    expect(passkey.dataset.next).toBe(`${next}${hash}`);
+    expect(sanitizeNextPath(`${next}${hash}`, ownerEnv() as never)).toBe(`${next}${hash}`);
+  });
+});
+
+interface ViewerPollPayload {
+  revision: number;
+  ownerOnly: boolean;
+}
+
+type ViewerCallback = () => void | Promise<void>;
+
+function runViewerPoll(html: string, payload: ViewerPollPayload) {
+  const body = /const pagebinMinDelayMs[\s\S]*?\npagebinSchedule\(\);\n/.exec(html)?.[0];
+
+  expect(body).toBeDefined();
+
+  const timers: { callback: ViewerCallback; delay: number }[] = [];
+  const listeners = new Map<string, ViewerCallback>();
+  const state = { reloads: 0, fetches: 0 };
+
+  const document = {
+    hidden: false,
+    addEventListener: (type: string, callback: ViewerCallback) => listeners.set(type, callback),
+    getElementById: () => null,
+    querySelector: () => null,
+  };
+
+  new Function("document", "location", "fetch", "setTimeout", "clearTimeout", body!)(
+    document,
+    { reload: () => (state.reloads += 1) },
+    async () => {
+      state.fetches += 1;
+
+      return Response.json(payload);
+    },
+    (callback: ViewerCallback, delay: number) => timers.push({ callback, delay }),
+    () => {},
+  );
+
+  return {
+    timers,
+    listeners,
+    state,
+    document,
+    firePoll: async () => timers.find((timer) => timer.delay === 2000)!.callback(),
+  };
+}
+
 interface PublishFixtureOptions {
   sandbox?: "standard" | "strict";
   review?: boolean;
   reviewMode?: "owner" | "shared";
   ttlSeconds?: string;
+  visibility?: "link" | "owner";
+  shareTtlSeconds?: string;
   attributes?: Record<string, string | string[]>;
 }
 
@@ -2861,6 +4020,9 @@ interface PublishedArtifact {
   url: string;
   review: boolean;
   version: number;
+  visibility?: "link" | "owner";
+  shareExpiresAt?: string | null;
+  archived?: boolean;
 }
 
 function createEnv(overrides: Partial<TestEnv> = {}): TestEnv {
@@ -2906,6 +4068,8 @@ async function publishFixtureResponse(
       ...(options.review !== undefined ? { review: String(options.review) } : {}),
       ...(options.reviewMode ? { reviewMode: options.reviewMode } : {}),
       ...(options.ttlSeconds ? { ttlSeconds: options.ttlSeconds } : {}),
+      ...(options.visibility ? { visibility: options.visibility } : {}),
+      ...(options.shareTtlSeconds ? { shareTtlSeconds: options.shareTtlSeconds } : {}),
       ...(options.attributes ? { attributes: JSON.stringify(options.attributes) } : {}),
     },
     file: {
@@ -6904,5 +8068,91 @@ describe("tags and the pdf kind", () => {
     expect((await patchArtifact(env, pdf.id, { reviewMode: "shared", review: true })).status).toBe(
       400,
     );
+  });
+
+  test("keeps an owner-only tagged PDF private through citations, tag edits, archive, and rollback", async () => {
+    const env = ownerEnv();
+
+    const session = await beginBundle(env, { "contract.pdf": "%PDF-1.7" }, undefined, undefined, {
+      visibility: "owner",
+      attributes: { tags: ["Legal", "q3"] },
+    });
+
+    const created = (await (await session.commit()).json()) as { id: string; url: string };
+    const token = viewerToken(created.url);
+    const cookie = await ownerCookie(env);
+    const raw = `https://page-bin.com/raw/${created.id}/${token}/v/1/contract.pdf`;
+    const viewerCitations = `https://page-bin.com/api/artifacts/${created.id}/citations/${token}`;
+
+    const cite = await worker.fetch(
+      new Request(`https://pagebin.test/api/artifacts/${created.id}/citations`, {
+        method: "POST",
+        headers: { Authorization: "Bearer publish-secret", "Content-Type": "application/json" },
+        body: JSON.stringify({ page: 2, quote: "indemnity", label: "Clause 4" }),
+      }),
+      env as never,
+    );
+
+    expect(cite.status).toBe(201);
+
+    const expectOwnerOnly = async (): Promise<void> => {
+      expect((await fetchAs(env, created.url)).status).toBe(302);
+      expect((await fetchAs(env, created.url, { Cookie: cookie })).status).toBe(200);
+      expect((await fetchAs(env, raw)).status).toBe(404);
+      expect((await fetchAs(env, raw, { Cookie: cookie })).status).toBe(200);
+      expect((await fetchAs(env, viewerCitations)).status).toBe(401);
+
+      const citations = await fetchAs(env, viewerCitations, { Cookie: cookie });
+
+      expect(citations.status).toBe(200);
+      expect(((await citations.json()) as { citations: unknown[] }).citations).toHaveLength(1);
+    };
+
+    await expectOwnerOnly();
+
+    const entryOf = async (): Promise<DashboardIndexEntry | undefined> =>
+      (await readDashboardEntries(env)).find((entry) => entry.id === created.id);
+
+    expect(await entryOf()).toMatchObject({
+      kind: "pdf",
+      visibility: "owner",
+      archived: false,
+      attributes: { tags: ["legal", "q3"] },
+    });
+
+    const tagged = await patchArtifact(env, created.id, {
+      addTags: ["signed"],
+      removeTags: ["q3"],
+    });
+
+    expect(tagged.status).toBe(200);
+    expect(await tagged.json()).toMatchObject({
+      visibility: "owner",
+      attributes: { tags: ["legal", "signed"] },
+    });
+    await expectOwnerOnly();
+
+    expect((await dashboardPatch(env, created.id, "archive", { archived: true })).status).toBe(200);
+    expect((await dashboardTagsPatch(env, created.id, { addTags: ["closed"] })).status).toBe(200);
+    expect(await entryOf()).toMatchObject({
+      kind: "pdf",
+      visibility: "owner",
+      archived: true,
+      attributes: { tags: ["legal", "signed", "closed"] },
+    });
+    await expectOwnerOnly();
+
+    const html = await beginBundle(env, { "index.html": "<h1>draft</h1>" }, created.id);
+
+    expect((await html.commit()).status).toBe(200);
+    expect((await rollbackFixtureResponse(env, created.id, 1)).status).toBe(200);
+    expect((await patchArtifact(env, created.id, { removeTags: ["closed"] })).status).toBe(200);
+    expect(await readMetadataFixture(env, created.id)).toMatchObject({
+      visibility: "owner",
+      archived: true,
+      attributes: { tags: ["legal", "signed"] },
+    });
+    expect(await entryOf()).toMatchObject({ kind: "pdf", archived: true });
+    await expectOwnerOnly();
   });
 });

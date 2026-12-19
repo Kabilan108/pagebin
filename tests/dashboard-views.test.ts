@@ -8,6 +8,7 @@ import {
   dashboardTypeFilters,
   dashboardViews,
   matchesAllTags,
+  matchesTypeFilter,
   resolveTypeFilter,
   suggestTags,
   tagEditDelta,
@@ -16,7 +17,14 @@ import {
 const artifact = (
   kind: ContentKind,
   overrides: Partial<DashboardArtifact> = {},
-): DashboardArtifact => ({ kind, review: true, openCommentCount: 0, tags: [], ...overrides });
+): DashboardArtifact => ({
+  kind,
+  review: true,
+  openCommentCount: 0,
+  tags: [],
+  archived: false,
+  ...overrides,
+});
 
 const html = artifact("document");
 
@@ -34,16 +42,26 @@ const zip = artifact("file");
 
 const all = [html, htmlWithComments, pdfWithComments, image, video, audio, zip];
 
-function viewMembers(id: string): DashboardArtifact[] {
+const archivedHtml = artifact("document", { archived: true, openCommentCount: 3 });
+
+const archivedPdf = artifact("pdf", { archived: true, tags: ["contract"] });
+
+const archivedImage = artifact("image", { archived: true });
+
+const archivedZip = artifact("file", { archived: true });
+
+const archivedAll = [archivedHtml, archivedPdf, archivedImage, archivedZip];
+
+function viewMembers(id: string, pool = all): DashboardArtifact[] {
   const view = dashboardViews().find((candidate) => candidate.id === id);
 
   if (!view) throw new Error(`missing view ${id}`);
 
-  return all.filter((candidate) => view.match(candidate));
+  return pool.filter((candidate) => view.match(candidate));
 }
 
 describe("dashboard view registry", () => {
-  test("ships the four views with their layouts, documents first", () => {
+  test("ships the five views with their layouts, documents first and archived last", () => {
     expect(
       dashboardViews().map(({ id, layout, groupBy, icon }) => ({ id, layout, groupBy, icon })),
     ).toEqual([
@@ -51,7 +69,31 @@ describe("dashboard view registry", () => {
       { id: "review", layout: "doc-list", groupBy: "date", icon: "review" },
       { id: "media", layout: "media-grid", groupBy: "none", icon: "media" },
       { id: "files", layout: "file-list", groupBy: "none", icon: "file" },
+      { id: "archived", layout: "mixed-list", groupBy: "date", icon: "archive" },
     ]);
+  });
+
+  test("shows archived HTML, PDF, media, and files only in Archived", () => {
+    const pool = [...all, ...archivedAll];
+
+    expect(viewMembers("documents", pool)).toEqual([html, htmlWithComments, pdfWithComments]);
+    expect(viewMembers("review", pool)).toEqual([htmlWithComments]);
+    expect(viewMembers("media", pool)).toEqual([image, video, audio]);
+    expect(viewMembers("files", pool)).toEqual([zip]);
+    expect(viewMembers("archived", pool)).toEqual(archivedAll);
+  });
+
+  test("lets type: filters narrow Archived in place and switch away from active views", () => {
+    const views = dashboardViews();
+
+    expect(views.filter((view) => view.keepsTypeFilters).map((view) => view.id)).toEqual([
+      "archived",
+    ]);
+
+    const filters = dashboardTypeFilters();
+    const pdfs = archivedAll.filter((item) => matchesTypeFilter(filters, "pdf", item.kind));
+
+    expect(pdfs).toEqual([archivedPdf]);
   });
 
   test("puts PDFs in Documents, never in Files or Needs review", () => {
@@ -210,7 +252,9 @@ describe("dashboard script", () => {
     for (const view of embedded.dashboardViews()) {
       const source = dashboardViews().find((candidate) => candidate.id === view.id);
 
-      expect(all.map((item) => view.match(item))).toEqual(all.map((item) => source!.match(item)));
+      const pool = [...all, ...archivedAll];
+
+      expect(pool.map((item) => view.match(item))).toEqual(pool.map((item) => source!.match(item)));
     }
 
     expect(embedded.resolveTypeFilter(embedded.dashboardTypeFilters(), "docs")?.kinds).toEqual([
@@ -233,6 +277,28 @@ describe("dashboard script", () => {
       ),
     ).toEqual([{ tag: "work", count: 1 }]);
     expect(embedded.tagEditDelta(["a"], ["b"])).toEqual({ addTags: ["b"], removeTags: ["a"] });
+  });
+
+  test("wires Archived, visibility, and tag actions through one row menu", () => {
+    for (const id of [
+      "rowMenuLink",
+      "rowMenuLinkTimed",
+      "rowMenuOwnerOnly",
+      "rowMenuTags",
+      "rowMenuReissue",
+      "rowMenuArchive",
+      "rowMenuDelete",
+    ]) {
+      expect(markup).toContain(`id="${id}"`);
+    }
+
+    expect(script).toContain("$rowMenuTags, $rowMenuReissue, $rowMenuArchive, $rowMenuDelete");
+    expect(script).toContain("if (filter && !currentView().keepsTypeFilters) {");
+    expect(script).toContain('view.layout === "mixed-list"');
+    expect(script).not.toContain('state.view === "archived"');
+    expect(script).toMatch(
+      /\$rowMenuTags\.addEventListener\("click", \(\) => \{[\s\S]*?if \(!rowMenuMatchesLightbox\(menu\)\) return;[\s\S]*?openTagModal/,
+    );
   });
 
   test("scopes HTML-only behaviors to the document kind", () => {

@@ -4,7 +4,9 @@ import {
   cleanupExpiredLoginLinks,
   clearSessionCookie,
   isAllowedAdminGoogleIdentity,
+  LOGIN_FRAGMENT_SCRIPT,
   mintSessionCookie,
+  OAUTH_COMPLETE_SCRIPT,
   readSessionCookie,
   verifyGoogleIdToken,
   type AuthEnv,
@@ -903,6 +905,198 @@ describe("Google OIDC PKCE routes", () => {
     }
   });
 
+  test("restores a 4KB+ PDF citation fragment after Google sign-in without putting it in pb_oauth_state", async () => {
+    const { env } = createAuthEnv();
+    const { keyPair, publicJwk } = await generateRsaKeyPair();
+    const kid = "google-oidc-fragment-kid";
+    const viewerUrl = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/viewer-token/v/2";
+    const fragment = `#page=8&quote=${"net%20revenue%20grew%20".repeat(160)}&note=${"x".repeat(800)}`;
+
+    expect(fragment.length).toBeGreaterThan(4096);
+
+    const loginRes = await worker.fetch(
+      new Request(`https://admin.page-bin.com/auth/login?next=${encodeURIComponent(viewerUrl)}`),
+      env as never,
+    );
+
+    const loginHtml = await loginRes.text();
+
+    const loginHref = /id="googleBtn" href="([^"]+)"/
+      .exec(loginHtml)?.[1]
+      ?.replaceAll("&amp;", "&");
+
+    expect(loginHtml).toContain(`<script>${LOGIN_FRAGMENT_SCRIPT}</script>`);
+
+    // The login page's script parks the fragment in sessionStorage when Google is clicked.
+    const storage = new Map<string, string>();
+
+    const sessionStorage = {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => void storage.set(key, value),
+      removeItem: (key: string) => void storage.delete(key),
+    };
+
+    const clicks: (() => void)[] = [];
+
+    const google = {
+      href: new URL(loginHref!, "https://admin.page-bin.com").toString(),
+      addEventListener: (type: string, listener: () => void) => {
+        if (type === "click") clicks.push(listener);
+      },
+    };
+
+    new Function("location", "document", "sessionStorage", LOGIN_FRAGMENT_SCRIPT)(
+      { hash: fragment },
+      { getElementById: (id: string) => (id === "googleBtn" ? google : null) },
+      sessionStorage,
+    );
+    clicks.forEach((listener) => listener());
+
+    const googleHref = new URL(google.href);
+    const fragmentKey = googleHref.searchParams.get("fk")!;
+
+    expect(fragmentKey).toMatch(/^[0-9a-f]{16}$/);
+    expect(googleHref.searchParams.get("next")).toBe(viewerUrl);
+    expect(storage.get(`pb_next_fragment:${fragmentKey}`)).toBe(fragment);
+
+    const googleRes = await worker.fetch(new Request(google.href), env as never);
+    const stateSetCookie = getSetCookies(googleRes.headers)[0]!;
+
+    expect(stateSetCookie).toStartWith("pb_oauth_state=");
+    expect(stateSetCookie.length).toBeLessThan(1024);
+    expect(stateSetCookie).not.toContain("quote");
+
+    const googleUrl = new URL(googleRes.headers.get("Location")!);
+
+    const idToken = await signJwt(
+      keyPair.privateKey,
+      { alg: "RS256", kid },
+      {
+        sub: "google-owner-sub",
+        email: "owner@example.com",
+        email_verified: true,
+        iss: "https://accounts.google.com",
+        aud: TEST_CLIENT_ID,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        iat: Math.floor(Date.now() / 1000),
+        nonce: googleUrl.searchParams.get("nonce")!,
+      },
+    );
+
+    const originalFetch = globalThis.fetch;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const target = String(input);
+
+      if (target === "https://oauth2.googleapis.com/token") {
+        return Response.json({ id_token: idToken });
+      }
+
+      if (target === "https://www.googleapis.com/oauth2/v3/certs") {
+        return Response.json({ keys: [{ ...publicJwk, kid, alg: "RS256", use: "sig" }] });
+      }
+
+      throw new Error(`Unexpected fetch: ${target}`);
+    }) as typeof fetch;
+
+    let callback: Response;
+
+    try {
+      callback = await worker.fetch(
+        new Request(
+          `https://admin.page-bin.com/auth/callback?code=auth-code-fragment&state=${encodeURIComponent(googleUrl.searchParams.get("state")!)}`,
+          { headers: { Cookie: cookiePair(stateSetCookie) } },
+        ),
+        env as never,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(callback.status).toBe(200);
+    expect(callback.headers.get("Location")).toBeNull();
+
+    const cookies = getSetCookies(callback.headers);
+
+    expect(cookies.some((c) => c.startsWith("pb_oauth_state=;") && c.includes("Max-Age=0"))).toBe(
+      true,
+    );
+    expect(cookies.some((c) => c.startsWith("pb_session="))).toBe(true);
+
+    const digest = new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(OAUTH_COMPLETE_SCRIPT)),
+    );
+
+    expect(callback.headers.get("Content-Security-Policy")).toContain(
+      `script-src 'sha256-${btoa(String.fromCharCode(...digest))}'`,
+    );
+
+    const completeHtml = await callback.text();
+
+    expect(completeHtml).toContain(`<script>${OAUTH_COMPLETE_SCRIPT}</script>`);
+    expect(completeHtml).toContain(`<meta http-equiv="refresh" content="0;url=${viewerUrl}">`);
+
+    const link = /<a id="continue" href="([^"]+)" data-fk="([^"]+)">/.exec(completeHtml);
+
+    expect(link?.[1]).toBe(viewerUrl);
+    expect(link?.[2]).toBe(fragmentKey);
+
+    const runComplete = (stored: string | null): string[] => {
+      storage.clear();
+
+      if (stored !== null) storage.set(`pb_next_fragment:${fragmentKey}`, stored);
+
+      const destinations: string[] = [];
+
+      new Function("location", "document", "sessionStorage", OAUTH_COMPLETE_SCRIPT)(
+        { replace: (target: string) => destinations.push(target) },
+        {
+          getElementById: () => ({
+            getAttribute: () => link![1],
+            dataset: { fk: link![2] },
+          }),
+        },
+        sessionStorage,
+      );
+
+      return destinations;
+    };
+
+    expect(runComplete(fragment)).toEqual([`${viewerUrl}${fragment}`]);
+    expect(storage.size).toBe(0);
+    // Only a #fragment is appended, so a tampered entry can never change where sign-in lands.
+    expect(runComplete("//evil.example/phish")).toEqual([viewerUrl]);
+    expect(runComplete(null)).toEqual([viewerUrl]);
+  });
+
+  test("drops a #fragment and a malformed fragment key from pb_oauth_state", async () => {
+    const { env } = createAuthEnv();
+    const next = `https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/viewer-token#page=2&quote=${"q".repeat(5000)}`;
+
+    const googleRes = await worker.fetch(
+      new Request(
+        `https://admin.page-bin.com/auth/google?next=${encodeURIComponent(next)}&fk=not-a-key`,
+      ),
+      env as never,
+    );
+
+    const stateSetCookie = getSetCookies(googleRes.headers)[0]!;
+    const signed = decodeURIComponent(cookiePair(stateSetCookie).split("=")[1]!);
+
+    const payload = JSON.parse(
+      new TextDecoder().decode(
+        Uint8Array.from(
+          atob(signed.split(".")[0]!.replaceAll("-", "+").replaceAll("_", "/")),
+          (c) => c.charCodeAt(0),
+        ),
+      ),
+    );
+
+    expect(stateSetCookie.length).toBeLessThan(1024);
+    expect(payload.next).toBe("https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/viewer-token");
+    expect(payload.fk).toBeUndefined();
+  });
+
   test("returns 403 HTML without pb_session when Google identity is unauthorized or unverified", async () => {
     const { env } = createAuthEnv();
     const { keyPair, publicJwk } = await generateRsaKeyPair();
@@ -990,7 +1184,9 @@ describe("Google OIDC PKCE routes", () => {
     const { env: prodEnv } = createAuthEnv();
     const prodHtml = await loginHtml(prodEnv, "https://admin.page-bin.com");
 
-    expect(prodHtml).toContain('<a class="btn" href="/auth/google">Sign in with Google</a>');
+    expect(prodHtml).toContain(
+      '<a class="btn" id="googleBtn" href="/auth/google">Sign in with Google</a>',
+    );
     expect(prodHtml).toContain("Sign in with your authorized Google account to manage artifacts.");
 
     const { env: previewEnv } = createAuthEnv({ PAGEBIN_STAGE_ADMIN: "1" });

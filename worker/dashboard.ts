@@ -1158,6 +1158,16 @@ export function dashboardHtml(): string {
   .row-menu .danger:hover:not(:disabled),
   .row-menu .danger.confirming { background: var(--danger-soft); }
 
+  .access-stat {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    color: var(--text-2);
+    border-radius: 5px;
+  }
+  .access-stat.timed { color: var(--accent); }
   .shared-stat {
     display: inline-flex;
     align-items: center;
@@ -1169,7 +1179,8 @@ export function dashboardHtml(): string {
     transition: color 120ms ease, background 120ms ease;
   }
   .shared-stat:hover { color: var(--accent); background: var(--accent-soft); }
-  .shared-stat svg {
+  .shared-stat svg,
+  .access-stat svg {
     width: 13.5px;
     height: 13.5px;
     stroke: currentColor;
@@ -2253,6 +2264,9 @@ export function dashboardHtml(): string {
       <a class="lb-btn" id="lbDownload" download aria-label="Download original" title="Download original">
         <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg>
       </a>
+      <button type="button" class="lb-btn" id="lbMoreBtn" aria-label="More actions" title="Visibility, archive, and more" aria-expanded="false" aria-controls="rowMenu">
+        <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+      </button>
       <button type="button" class="lb-btn" id="lbClose" aria-label="Close preview" title="Close (Esc)">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
@@ -2286,8 +2300,25 @@ export function dashboardHtml(): string {
     </button>
     <div class="row-menu-sep" id="rowMenuSep"></div>
   </div>
+  <div id="rowMenuVisibilityGroup">
+    <div class="row-menu-label">Visibility</div>
+    <button type="button" id="rowMenuLink" data-visibility="link">
+      <span class="menu-label">Anyone with link</span>
+      <svg class="menu-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </button>
+    <button type="button" id="rowMenuLinkTimed" data-visibility="timed">
+      <span class="menu-label">Anyone with link for 7 days</span>
+      <svg class="menu-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </button>
+    <button type="button" id="rowMenuOwnerOnly" data-visibility="owner">
+      <span class="menu-label">Owner only</span>
+      <svg class="menu-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+    </button>
+    <div class="row-menu-sep"></div>
+  </div>
   <button type="button" id="rowMenuTags">Edit tags</button>
   <button type="button" id="rowMenuReissue" autofocus>Reissue link</button>
+  <button type="button" id="rowMenuArchive">Archive</button>
   <button type="button" class="danger" id="rowMenuDelete">Delete</button>
 </div>
 
@@ -2473,6 +2504,18 @@ export function dashboardHtml(): string {
       { tag: "circle", cx: "19", cy: "12", r: "1" }
     ]),
     terminal: () => iconSvg([{ d: "m4 6 6 6-6 6M13 18h7" }]),
+    lock: () => iconSvg([
+      { tag: "rect", x: "4", y: "11", width: "16", height: "10", rx: "2" },
+      { d: "M8 11V7a4 4 0 0 1 8 0v4" }
+    ]),
+    clock: () => iconSvg([
+      { tag: "circle", cx: "12", cy: "12", r: "9" },
+      { d: "M12 7v5l3 2" }
+    ]),
+    archive: () => iconSvg([
+      { tag: "rect", x: "3", y: "4", width: "18", height: "4", rx: "1" },
+      { d: "M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" }
+    ]),
     x: () => iconSvg([{ d: "M18 6 6 18M6 6l12 12" }]),
     play: () => iconSvg([{ tag: "polygon", points: "6,4 20,12 6,20" }]),
     audio: () => iconSvg([{ d: "M2 10v4m4-7v10m4-14v18m4-15v12m4-10v8m4-6v4" }])
@@ -2696,7 +2739,16 @@ ${viewHelpers}
   const $rowMenuTags = document.getElementById("rowMenuTags");
   const $rowMenuReissue = document.getElementById("rowMenuReissue");
   const $rowMenuDelete = document.getElementById("rowMenuDelete");
-  const $rowMenuButtons = [$rowMenuOwner, $rowMenuShared, $rowMenuOff, $rowMenuTags, $rowMenuReissue, $rowMenuDelete];
+  const $rowMenuLink = document.getElementById("rowMenuLink");
+  const $rowMenuLinkTimed = document.getElementById("rowMenuLinkTimed");
+  const $rowMenuOwnerOnly = document.getElementById("rowMenuOwnerOnly");
+  const $rowMenuArchive = document.getElementById("rowMenuArchive");
+  const $rowMenuButtons = [
+    $rowMenuOwner, $rowMenuShared, $rowMenuOff,
+    $rowMenuLink, $rowMenuLinkTimed, $rowMenuOwnerOnly,
+    $rowMenuTags, $rowMenuReissue, $rowMenuArchive, $rowMenuDelete
+  ];
+  const SHARE_TTL_SECONDS = 7 * 24 * 60 * 60;
   const $tagModal = document.getElementById("tagModal");
   const $tagModalTarget = document.getElementById("tagModalTarget");
   const $tagEditBox = document.getElementById("tagEditBox");
@@ -2712,6 +2764,7 @@ ${viewHelpers}
   const $lbMeta = document.getElementById("lbMeta");
   const $lbMedia = document.getElementById("lbMedia");
   const $lbClose = document.getElementById("lbClose");
+  const $lbMoreBtn = document.getElementById("lbMoreBtn");
   const $lbPrev = document.getElementById("lbPrev");
   const $lbNext = document.getElementById("lbNext");
   const $lbDownload = document.getElementById("lbDownload");
@@ -2820,8 +2873,33 @@ ${viewHelpers}
       title: attributes.title || a.filename,
       commentCount: a.commentCount ?? 0,
       openCommentCount: a.openCommentCount ?? 0,
-      addressedCommentCount: a.addressedCommentCount ?? 0
+      addressedCommentCount: a.addressedCommentCount ?? 0,
+      visibility: a.visibility === "owner" ? "owner" : "link",
+      shareExpiresAt: a.shareExpiresAt ?? null,
+      archived: a.archived === true
     };
+  }
+
+  function isShareExpired(a) {
+    return Boolean(a.shareExpiresAt && Date.parse(a.shareExpiresAt) <= Date.now());
+  }
+
+  function isOwnerOnly(a) {
+    return a.visibility === "owner" || isShareExpired(a);
+  }
+
+  function accessIndicator(a) {
+    if (isOwnerOnly(a)) {
+      const label = a.visibility === "owner"
+        ? (a.archived ? "Archived · owner only" : "Owner only · the link needs your sign-in")
+        : "Link access expired · owner only";
+      return el("span", { class: "access-stat", title: label, "aria-label": label, role: "img" }, ICONS.lock());
+    }
+    if (a.shareExpiresAt) {
+      const label = "Link access ends " + new Date(a.shareExpiresAt).toLocaleString();
+      return el("span", { class: "access-stat timed", title: label, "aria-label": label, role: "img" }, ICONS.clock());
+    }
+    return null;
   }
 
   function loginHref() {
@@ -3274,7 +3352,7 @@ ${viewHelpers}
     if (!v) return;
     if (k === "type") {
       const filter = resolveTypeFilter(TYPE_FILTERS, v);
-      if (filter) {
+      if (filter && !currentView().keepsTypeFilters) {
         state.view = filter.view;
         state.subTab = filter.subTab || "all";
       }
@@ -3599,6 +3677,36 @@ ${viewHelpers}
     await refreshAfterMutation(message);
   }
 
+  async function handleVisibility(a, target) {
+    const payload = target === "owner"
+      ? { visibility: "owner" }
+      : target === "timed"
+        ? { visibility: "link", shareTtlSeconds: SHARE_TTL_SECONDS }
+        : { visibility: "link" };
+    const { url, ...updated } = await mutateArtifact(a, "/visibility", "PATCH", "Unable to update visibility", payload);
+    Object.assign(a, normalizeArtifact({ ...a, ...updated, linkRecoverable: Boolean(url) || a.linkRecoverable }));
+    const message = {
+      owner: url ? "Owner only. The previous link no longer works" : "Owner only",
+      timed: "Anyone with the link for 7 days",
+      link: "Anyone with the link"
+    }[target];
+    await refreshAfterMutation(message);
+  }
+
+  async function handleArchive(a, archived) {
+    const { url, ...updated } = await mutateArtifact(a, "/archive", "PATCH", archived ? "Unable to archive artifact" : "Unable to unarchive artifact", { archived });
+    Object.assign(a, normalizeArtifact({ ...a, ...updated, linkRecoverable: Boolean(url) || a.linkRecoverable }));
+    const message = archived
+      ? (url ? "Archived. The previous link no longer works" : "Archived")
+      : "Unarchived. It stays owner only";
+    await refreshAfterMutation(message);
+  }
+
+  function currentVisibilityChoice(a) {
+    if (isOwnerOnly(a)) return "owner";
+    return a.shareExpiresAt ? "timed" : "link";
+  }
+
   function closeRowMenu() {
     if (activeRowMenu) $rowMenu.hidePopover();
   }
@@ -3642,6 +3750,31 @@ ${viewHelpers}
     $rowMenuOff.disabled = false;
     $rowMenuOff.title = "Disable comments on this document";
 
+    const visibility = currentVisibilityChoice(a);
+    for (const [btn, choice] of [[$rowMenuLink, "link"], [$rowMenuLinkTimed, "timed"], [$rowMenuOwnerOnly, "owner"]]) {
+      btn.classList.toggle("active", visibility === choice);
+      btn.setAttribute("aria-checked", String(visibility === choice));
+      btn.disabled = a.archived && choice !== "owner";
+    }
+    $rowMenuOwnerOnly.querySelector(".menu-label").textContent = "Owner only";
+    $rowMenuOwnerOnly.classList.remove("confirming-mode");
+    $rowMenuLink.title = a.archived ? "Unarchive to share by link" : "Anyone with the link can open it";
+    $rowMenuLinkTimed.title = a.archived
+      ? "Unarchive to share by link"
+      : "Anyone with the link can open it for 7 days, then only you";
+    $rowMenuOwnerOnly.title = a.visibility === "link"
+      ? "Reissues the link so current link holders lose access"
+      : "Only you can open it, after signing in";
+
+    $rowMenuArchive.textContent = a.archived ? "Unarchive" : "Archive";
+    $rowMenuArchive.classList.remove("confirming-mode");
+    $rowMenuArchive.title = a.archived
+      ? "Return it to its view; it stays owner only"
+      : a.visibility === "link"
+        ? "Hide it from the main views and revoke the link"
+        : "Hide it from the main views";
+    $rowMenuArchive.disabled = false;
+
     $rowMenuDelete.textContent = "Delete";
     $rowMenuDelete.classList.remove("confirming");
     $rowMenuTags.disabled = false;
@@ -3673,16 +3806,31 @@ ${viewHelpers}
     closeRowMenu();
     if (alreadyOpen) return;
 
-    activeRowMenu = { artifact: a, trigger, confirmDelete: false, confirmOwnerReissue: false };
+    activeRowMenu = {
+      artifact: a,
+      trigger,
+      confirmDelete: false,
+      confirmOwnerReissue: false,
+      confirmOwnerOnly: false,
+      confirmArchive: false
+    };
     syncRowMenuState(a);
     trigger.setAttribute("aria-expanded", "true");
     $rowMenu.showPopover({ source: trigger });
     positionRowMenu(trigger);
   }
 
+  function rowMenuMatchesLightbox(menu) {
+    return menu.trigger !== $lbMoreBtn || menu.artifact.id === state.lightboxId;
+  }
+
   async function runRowAction(action) {
     const menu = activeRowMenu;
     if (!menu || mutationPending) return;
+    if (!rowMenuMatchesLightbox(menu)) {
+      closeRowMenu();
+      return;
+    }
     $rowMenu.classList.add("busy");
     for (const btn of $rowMenuButtons) btn.disabled = true;
     try {
@@ -3690,6 +3838,9 @@ ${viewHelpers}
     } finally {
       $rowMenu.classList.remove("busy");
       if (activeRowMenu === menu) closeRowMenu();
+      if (state.lightboxId && !filteredArtifacts().some((a) => a.id === state.lightboxId)) {
+        closeLightbox();
+      }
     }
   }
 
@@ -3715,6 +3866,41 @@ ${viewHelpers}
     runRowAction((art) => handleReviewMode(art, target, false));
   }
 
+  function selectVisibility(target) {
+    if (!activeRowMenu) return;
+    const a = activeRowMenu.artifact;
+    if (currentVisibilityChoice(a) === target && target !== "timed") {
+      closeRowMenu();
+      return;
+    }
+    if (target === "owner" && a.visibility === "link" && !activeRowMenu.confirmOwnerOnly) {
+      activeRowMenu.confirmOwnerOnly = true;
+      $rowMenuOwnerOnly.querySelector(".menu-label").textContent = "Switch & revoke link";
+      $rowMenuOwnerOnly.classList.add("confirming-mode");
+      positionRowMenu(activeRowMenu.trigger);
+      return;
+    }
+    runRowAction((art) => handleVisibility(art, target));
+  }
+
+  $rowMenuLink.addEventListener("click", () => selectVisibility("link"));
+  $rowMenuLinkTimed.addEventListener("click", () => selectVisibility("timed"));
+  $rowMenuOwnerOnly.addEventListener("click", () => selectVisibility("owner"));
+  $rowMenuArchive.addEventListener("click", () => {
+    if (!activeRowMenu) return;
+    const a = activeRowMenu.artifact;
+    if (a.archived) {
+      runRowAction((art) => handleArchive(art, false));
+      return;
+    }
+    if (a.visibility === "link" && !activeRowMenu.confirmArchive) {
+      activeRowMenu.confirmArchive = true;
+      $rowMenuArchive.textContent = "Archive & revoke link";
+      $rowMenuArchive.classList.add("confirming-mode");
+      return;
+    }
+    runRowAction((art) => handleArchive(art, true));
+  });
   $rowMenuOwner.addEventListener("click", () => selectReviewMode("owner"));
   $rowMenuShared.addEventListener("click", () => selectReviewMode("shared"));
   $rowMenuOff.addEventListener("click", () => selectReviewMode("off"));
@@ -3722,6 +3908,7 @@ ${viewHelpers}
     const menu = activeRowMenu;
     if (!menu || mutationPending) return;
     closeRowMenu();
+    if (!rowMenuMatchesLightbox(menu)) return;
     openTagModal(menu.artifact, menu.trigger);
   });
   $rowMenuReissue.addEventListener("click", () => runRowAction(handleReissue));
@@ -4092,6 +4279,7 @@ ${viewHelpers}
         version.setAttribute("aria-expanded", String(Boolean(drawer)));
       }
     }) : null;
+    const access = accessIndicator(a);
     const reviewable = a.kind === "document" && a.review === true;
     const isSharedReview = reviewable && a.reviewMode === "shared";
     const sharedMark = isSharedReview ? viewerLink(
@@ -4170,7 +4358,7 @@ ${viewHelpers}
         el(
           "div",
           { class: "row-tools" },
-          sharedMark || comments || version ? el("div", { class: "row-status" }, sharedMark, comments, version) : null,
+          access || sharedMark || comments || version ? el("div", { class: "row-status" }, access, sharedMark, comments, version) : null,
           rowControls(a)
         )
       ),
@@ -4220,7 +4408,7 @@ ${viewHelpers}
           rowTime(a, "mobile"),
           harnessBadgeEl(harnessInfo(agent))
         ),
-        el("div", { class: "row-tools" }, rowControls(a))
+        el("div", { class: "row-tools" }, accessIndicator(a), rowControls(a))
       )
     );
   }
@@ -4783,7 +4971,11 @@ ${viewHelpers}
       return;
     }
 
-    const buildRow = view.layout === "file-list" ? buildFileRow : buildDocRow;
+    const buildRow = view.layout === "file-list"
+      ? buildFileRow
+      : view.layout === "mixed-list"
+        ? (a) => (a.category === "document" ? buildDocRow(a) : buildFileRow(a))
+        : buildDocRow;
 
     if (view.groupBy === "none") {
       const fragment = document.createDocumentFragment();
@@ -4791,6 +4983,7 @@ ${viewHelpers}
       $listRoot.replaceChildren(fragment);
       return;
     }
+
 
     const buckets = new Map();
     for (const a of items) {
@@ -4818,6 +5011,7 @@ ${viewHelpers}
     const items = filteredArtifacts();
     const target = items.find((a) => a.id === id);
     if (!target || target.category !== "media") return false;
+    closeRowMenu();
     if (!state.lightboxId) {
       lightboxTrigger = trigger ?? null;
       document.querySelector(".shell").inert = true;
@@ -5498,6 +5692,10 @@ ${viewHelpers}
   });
 
   $lbClose.addEventListener("click", closeLightbox);
+  $lbMoreBtn.addEventListener("click", () => {
+    const artifact = state.artifacts.find((a) => a.id === state.lightboxId);
+    if (artifact) toggleRowMenu(artifact, $lbMoreBtn);
+  });
   $lbPrev.addEventListener("click", () => stepLightbox(-1));
   $lbNext.addEventListener("click", () => stepLightbox(1));
   document.getElementById("lbCopyBtn").addEventListener("click", () => {
@@ -5507,6 +5705,15 @@ ${viewHelpers}
   document.getElementById("lbStage").addEventListener("click", (e) => {
     if (e.target.id === "lbStage") closeLightbox();
   });
+
+  function handleLightboxKeydown(e) {
+    if (activeRowMenu) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (!$lbMedia.contains(document.activeElement)) {
+      if (e.key === "ArrowLeft") stepLightbox(-1);
+      else if (e.key === "ArrowRight") stepLightbox(1);
+    }
+  }
 
   document.addEventListener("keydown", (e) => {
     if (tagEditor.open) {
@@ -5524,11 +5731,7 @@ ${viewHelpers}
       return;
     }
     if (state.lightboxId) {
-      if (e.key === "Escape") closeLightbox();
-      else if (!$lbMedia.contains(document.activeElement)) {
-        if (e.key === "ArrowLeft") stepLightbox(-1);
-        else if (e.key === "ArrowRight") stepLightbox(1);
-      }
+      handleLightboxKeydown(e);
       return;
     }
     if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {

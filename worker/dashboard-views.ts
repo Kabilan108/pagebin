@@ -8,9 +8,11 @@ export interface DashboardArtifact {
   review: boolean;
   openCommentCount: number;
   tags: string[];
+  archived: boolean;
 }
 
-export type DashboardViewLayout = "doc-list" | "media-grid" | "file-list";
+// "mixed-list" renders documents as document rows and everything else as file rows.
+export type DashboardViewLayout = "doc-list" | "media-grid" | "file-list" | "mixed-list";
 
 export interface DashboardSubTab {
   id: string;
@@ -21,19 +23,24 @@ export interface DashboardSubTab {
 export interface DashboardView {
   id: string;
   label: string;
-  icon: "doc" | "review" | "media" | "file";
+  icon: "doc" | "review" | "media" | "file" | "archive";
   layout: DashboardViewLayout;
   groupBy: "date" | "none";
   match: (artifact: DashboardArtifact) => boolean;
   subTabs?: DashboardSubTab[];
+  // A `type:` filter narrows this view in place instead of switching to the filter's own view.
+  keepsTypeFilters?: boolean;
 }
 
 // Adding a view, such as one backed by a tag, is adding one entry here. The first is the default.
+// Archived artifacts appear only in the Archived view.
 export function dashboardViews(): DashboardView[] {
   const isDocument = (kind: ContentKind): boolean => kind === "document" || kind === "pdf";
 
   const isMedia = (kind: ContentKind): boolean =>
     kind === "image" || kind === "video" || kind === "audio";
+
+  const isActive = (artifact: DashboardArtifact): boolean => artifact.archived !== true;
 
   return [
     {
@@ -42,7 +49,7 @@ export function dashboardViews(): DashboardView[] {
       icon: "doc",
       layout: "doc-list",
       groupBy: "date",
-      match: (artifact) => isDocument(artifact.kind),
+      match: (artifact) => isActive(artifact) && isDocument(artifact.kind),
     },
     {
       id: "review",
@@ -51,7 +58,10 @@ export function dashboardViews(): DashboardView[] {
       layout: "doc-list",
       groupBy: "date",
       match: (artifact) =>
-        artifact.kind === "document" && artifact.review && artifact.openCommentCount > 0,
+        isActive(artifact) &&
+        artifact.kind === "document" &&
+        artifact.review &&
+        artifact.openCommentCount > 0,
     },
     {
       id: "media",
@@ -59,7 +69,7 @@ export function dashboardViews(): DashboardView[] {
       icon: "media",
       layout: "media-grid",
       groupBy: "none",
-      match: (artifact) => isMedia(artifact.kind),
+      match: (artifact) => isActive(artifact) && isMedia(artifact.kind),
       subTabs: [
         { id: "all", label: "All", match: () => true },
         { id: "image", label: "Images", match: (artifact) => artifact.kind === "image" },
@@ -72,7 +82,16 @@ export function dashboardViews(): DashboardView[] {
       icon: "file",
       layout: "file-list",
       groupBy: "none",
-      match: (artifact) => artifact.kind === "file",
+      match: (artifact) => isActive(artifact) && artifact.kind === "file",
+    },
+    {
+      id: "archived",
+      label: "Archived",
+      icon: "archive",
+      layout: "mixed-list",
+      groupBy: "date",
+      match: (artifact) => artifact.archived === true,
+      keepsTypeFilters: true,
     },
   ];
 }

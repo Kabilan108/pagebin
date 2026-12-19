@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { mintSessionCookie, type AuthEnv } from "../worker/auth";
+import { LOGIN_FRAGMENT_SCRIPT, mintSessionCookie, type AuthEnv } from "../worker/auth";
 import worker from "../worker/index";
 import {
   PASSKEYS_CHALLENGE_PREFIX,
@@ -2371,19 +2371,21 @@ describe("worker WebAuthn passkeys end-to-end integration", () => {
 
     const cookie = await mintAdminCookieHeader(env);
 
-    // No passkeys registered -> button and inline script omitted, zero-script CSP preserved.
+    // No passkeys registered -> no passkey button or script; only the hash-pinned script that
+    // carries the #fragment into next may run.
     const withoutPasskeyRes = await worker.fetch(
       new Request("https://admin.page-bin.com/auth/login?next=%2F%3Fview%3Dmedia"),
       env as never,
     );
 
     expect(withoutPasskeyRes.status).toBe(200);
-    expect(withoutPasskeyRes.headers.get("Content-Security-Policy")).toBe(
-      "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    expect(withoutPasskeyRes.headers.get("Content-Security-Policy")).toMatch(
+      /^default-src 'none'; script-src 'sha256-[A-Za-z0-9+/]+=*'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'$/,
     );
     const withoutHtml = await withoutPasskeyRes.text();
     expect(withoutHtml).not.toContain("Sign in with Passkey");
-    expect(withoutHtml).not.toContain("<script>");
+    expect(withoutHtml.match(/<script>/g)).toHaveLength(1);
+    expect(withoutHtml).toContain(`<script>${LOGIN_FRAGMENT_SCRIPT}</script>`);
 
     // Register a passkey.
     const auth = await createVirtualAuthenticator(-7);

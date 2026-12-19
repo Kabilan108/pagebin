@@ -32,7 +32,16 @@ export interface ClientManifest {
   sha256: string;
 }
 
-export interface PublishResponse {
+export type ArtifactVisibility = "link" | "owner";
+
+// shareExpiresAt ends link access without deleting the artifact; expiresAt deletes it.
+export interface ArtifactSharing {
+  visibility: ArtifactVisibility;
+  shareExpiresAt: string | null;
+  archived: boolean;
+}
+
+export interface PublishResponse extends ArtifactSharing {
   rawUrl?: string;
   downloadUrl?: string;
   id: string;
@@ -56,7 +65,7 @@ export interface ReissueResponse {
 }
 
 // url, rawUrl, and downloadUrl are present only when the update reissued the viewer link.
-export interface UpdateResponse {
+export interface UpdateResponse extends ArtifactSharing {
   entrypoint?: string;
   id: string;
   url?: string;
@@ -80,11 +89,17 @@ export interface DeleteResponse {
   deleted: boolean;
 }
 
+export interface CapabilitiesResponse {
+  visibility: boolean;
+  shareTtl: boolean;
+  archive: boolean;
+}
+
 export interface ListResponse {
   artifacts: ListedArtifact[];
 }
 
-export interface ListedArtifact {
+export interface ListedArtifact extends ArtifactSharing {
   id: string;
   filename: string;
   createdAt: string;
@@ -131,6 +146,8 @@ export interface ArtifactReceipt {
   id: string;
   url: string | null;
   rawUrl: string | null;
+  // The revision at which url was issued or confirmed; absent on receipts from older CLIs.
+  urlRevision?: number;
   filePath: string;
   createdAt: string;
   updatedAt: string;
@@ -313,6 +330,19 @@ function isOptionalReviewMode(value: unknown): boolean {
   return value === undefined || isReviewMode(value);
 }
 
+// Older Workers omit sharing fields; withSharingDefaults fills them in.
+function hasOptionalSharing(value: Record<string, unknown>): boolean {
+  return (
+    (value.visibility === undefined ||
+      value.visibility === "link" ||
+      value.visibility === "owner") &&
+    (value.shareExpiresAt === undefined ||
+      value.shareExpiresAt === null ||
+      isDate(value.shareExpiresAt)) &&
+    (value.archived === undefined || typeof value.archived === "boolean")
+  );
+}
+
 function isAttributes(value: unknown): value is ArtifactAttributes {
   if (!isObject(value)) return false;
 
@@ -372,6 +402,7 @@ function isPublishResponse(value: unknown): value is PublishResponse {
     isRevision(value.version) &&
     isHash(value.contentSha256) &&
     isAttributes(value.attributes) &&
+    hasOptionalSharing(value) &&
     (value.rawUrl === undefined || isArtifactUrl(value.rawUrl, value.id, "raw")) &&
     (value.downloadUrl === undefined || isArtifactUrl(value.downloadUrl, value.id, "download"))
   );
@@ -403,6 +434,7 @@ function isUpdateResponse(value: unknown): value is UpdateResponse {
     isRevision(value.version) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&
     isAttributes(value.attributes) &&
+    hasOptionalSharing(value) &&
     (value.entrypoint === undefined ||
       (isString(value.entrypoint) && validPath(value.entrypoint))) &&
     (value.url === undefined || isArtifactUrl(value.url, value.id, "p")) &&
@@ -428,7 +460,8 @@ function isListedArtifact(value: unknown): value is ListedArtifact {
     isSize(value.size) &&
     isRevision(value.revision) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&
-    isAttributes(value.attributes)
+    isAttributes(value.attributes) &&
+    hasOptionalSharing(value)
   );
 }
 
@@ -501,6 +534,7 @@ function isArtifactReceipt(value: unknown): value is ArtifactReceipt {
     isDate(value.createdAt) &&
     isDate(value.updatedAt) &&
     isRevision(value.revision) &&
+    (value.urlRevision === undefined || isRevision(value.urlRevision)) &&
     (value.review === undefined || typeof value.review === "boolean") &&
     isOptionalReviewMode(value.reviewMode) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&
@@ -799,6 +833,15 @@ function withReviewDefaults<T extends { review: boolean; reviewMode: ReviewMode 
   return { ...value, review: value.review ?? true, reviewMode: value.reviewMode ?? "owner" };
 }
 
+function withSharingDefaults<T extends ArtifactSharing>(value: T): T {
+  return {
+    ...value,
+    visibility: value.visibility ?? "link",
+    shareExpiresAt: value.shareExpiresAt ?? null,
+    archived: value.archived ?? false,
+  };
+}
+
 function parseContract<T>(value: unknown, guard: (value: unknown) => value is T, name: string): T {
   if (!guard(value))
     throw new Error(`Invalid ${name}: response fields do not match the expected contract.`);
@@ -809,7 +852,7 @@ function parseContract<T>(value: unknown, guard: (value: unknown) => value is T,
 export function parsePublishResponse(value: unknown): PublishResponse {
   const parsed = parseContract(value, isPublishResponse, "publish response");
 
-  return withReviewDefaults(parsed);
+  return withSharingDefaults(withReviewDefaults(parsed));
 }
 
 export function parseReissueResponse(value: unknown): ReissueResponse {
@@ -819,7 +862,20 @@ export function parseReissueResponse(value: unknown): ReissueResponse {
 export function parseUpdateResponse(value: unknown): UpdateResponse {
   const parsed = parseContract(value, isUpdateResponse, "update response");
 
-  return withReviewDefaults(parsed);
+  return withSharingDefaults(withReviewDefaults(parsed));
+}
+
+function isCapabilitiesResponse(value: unknown): value is CapabilitiesResponse {
+  return (
+    isObject(value) &&
+    typeof value.visibility === "boolean" &&
+    typeof value.shareTtl === "boolean" &&
+    typeof value.archive === "boolean"
+  );
+}
+
+export function parseCapabilitiesResponse(value: unknown): CapabilitiesResponse {
+  return parseContract(value, isCapabilitiesResponse, "capabilities response");
 }
 
 export function parseDeleteResponse(value: unknown): DeleteResponse {
@@ -830,14 +886,16 @@ export function parseListResponse(value: unknown): ListResponse {
   const parsed = parseContract(value, isListResponse, "list response");
 
   return {
-    artifacts: parsed.artifacts.map(withReviewDefaults),
+    artifacts: parsed.artifacts.map((artifact) =>
+      withSharingDefaults(withReviewDefaults(artifact)),
+    ),
   };
 }
 
 export function parseArtifactDetailResponse(value: unknown): ArtifactDetailResponse {
   const parsed = parseContract(value, isArtifactDetailResponse, "artifact detail response");
 
-  return withReviewDefaults(parsed);
+  return withSharingDefaults(withReviewDefaults(parsed));
 }
 
 export function parseManifestResponse(value: unknown): ManifestResponse {

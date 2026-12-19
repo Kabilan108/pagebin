@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -16,6 +15,16 @@ import { join } from "node:path";
 import { ROOT, WRANGLER_BIN, agentOpPrefix } from "./cloudflare";
 import { PREVIEW_BUCKET, fixturesStateFile, isJsonObject } from "./fixtures/lib.ts";
 import { STAGE_CONFIG, STAGE_WORKER, checkStageConfig } from "./stage-config";
+import {
+  PAGEBIN_SHELL_KEYS,
+  type ParsedStageEnv,
+  type StageEnv,
+  type StageSecrets,
+  formatStageEnv,
+  generateStageSecrets,
+  parseStageEnv,
+  previewSecrets,
+} from "./stage-secrets";
 import { stageName, stageNameRefusal } from "./stage-name";
 
 const SEED_COMMAND = "bun run dev:seed --target preview";
@@ -31,8 +40,6 @@ const READY_TIMEOUT_MS = 90_000;
 const REDEPLOY_SETTLE_MS = 20_000;
 
 const WORKER_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
-
-const MIN_SESSION_SECRET_BYTES = 32;
 
 const PREVIEW_NOT_FOUND = 10025;
 
@@ -56,15 +63,6 @@ for everything else.
 
 The name defaults to the current branch, made DNS-safe; prod, production and main are refused.
 Env files live in \${XDG_STATE_HOME:-~/.local/state}/pagebin/stages/<name>.env.`;
-
-interface StageSecrets {
-  publishToken: string;
-  sessionSecret: string;
-}
-
-interface StageEnv extends StageSecrets {
-  endpoint: string;
-}
 
 interface CloudflareError {
   code: number;
@@ -108,7 +106,7 @@ function stageEnvPath(name: string): string {
   return join(stagesDir(), `${name}.env`);
 }
 
-function readStageEnv(name: string): StageEnv | null {
+function readStageEnv(name: string): ParsedStageEnv | null {
   let contents: string;
 
   try {
@@ -117,48 +115,17 @@ function readStageEnv(name: string): StageEnv | null {
     return null;
   }
 
-  const values = new Map<string, string>();
-
-  for (const line of contents.split("\n")) {
-    const match = /^([A-Z_]+)=(.*)$/.exec(line.trim());
-
-    if (match?.[1] && match[2] !== undefined) values.set(match[1], match[2]);
-  }
-
-  const endpoint = values.get("PAGEBIN_ENDPOINT") ?? "";
-  const publishToken = values.get("PAGEBIN_PUBLISH_TOKEN") ?? "";
-  const sessionSecret = values.get("PAGEBIN_SESSION_SECRET") ?? "";
-
-  if (!endpoint || !publishToken || Buffer.byteLength(sessionSecret) < MIN_SESSION_SECRET_BYTES) {
-    return null;
-  }
-
-  return { endpoint, publishToken, sessionSecret };
+  return parseStageEnv(contents);
 }
 
 function writeStageEnv(name: string, env: StageEnv): void {
   const path = stageEnvPath(name);
   const temporary = `${path}.${process.pid}.tmp`;
 
-  const lines = [
-    `# Written by \`bun run stage:up\`; points the checkout CLI at the "${name}" Worker Preview.`,
-    "# PAGEBIN_SESSION_SECRET is kept so re-running stage:up does not sign anyone out.",
-    `PAGEBIN_ENDPOINT=${env.endpoint}`,
-    `PAGEBIN_PUBLISH_TOKEN=${env.publishToken}`,
-    `PAGEBIN_SESSION_SECRET=${env.sessionSecret}`,
-  ];
-
   mkdirSync(stagesDir(), { recursive: true, mode: 0o700 });
-  writeFileSync(temporary, `${lines.join("\n")}\n`, { mode: 0o600 });
+  writeFileSync(temporary, formatStageEnv(name, env), { mode: 0o600 });
   chmodSync(temporary, 0o600);
   renameSync(temporary, path);
-}
-
-function generateSecrets(): StageSecrets {
-  return {
-    publishToken: `stage-${randomBytes(24).toString("base64url")}`,
-    sessionSecret: randomBytes(32).toString("base64url"),
-  };
 }
 
 function git(...args: string[]): string | null {
@@ -191,9 +158,6 @@ function resolveName(requested: string | undefined): string {
 
   return name;
 }
-
-// direnv can export production PageBin credentials; children see only the stage's own.
-const PAGEBIN_SHELL_KEYS = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN", "PAGEBIN_SESSION_SECRET"];
 
 function childEnv(dropped: string[], added: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...added };
@@ -439,14 +403,7 @@ async function deployPreview(name: string, secrets: StageSecrets): Promise<strin
   let urls: string[] = [];
 
   try {
-    writeFileSync(
-      secretsFile,
-      JSON.stringify({
-        PAGEBIN_PUBLISH_TOKEN: secrets.publishToken,
-        PAGEBIN_SESSION_SECRET: secrets.sessionSecret,
-      }),
-      { mode: 0o600 },
-    );
+    writeFileSync(secretsFile, JSON.stringify(previewSecrets(secrets)), { mode: 0o600 });
 
     code = await runInherited(
       [
@@ -572,13 +529,17 @@ async function up(requested: string | undefined): Promise<void> {
   await ensurePreviewBucket();
 
   const existing = readStageEnv(name);
-  const secrets = existing ?? generateSecrets();
+  const secrets: StageSecrets = existing?.env ?? generateStageSecrets();
 
   note(
     existing
       ? `reusing the publish token and session secret from ${stageEnvPath(name)}.`
-      : "generated a new publish token and session secret.",
+      : "generated a new publish token, session secret, and capability key.",
   );
+
+  if (existing?.addedCapabilityKey) {
+    note("generated a capability key for this older env file so link recovery works.");
+  }
 
   const settleMs = (await previewExists(name)) ? REDEPLOY_SETTLE_MS : 0;
   const endpoint = (await deployPreview(name, secrets))[0];

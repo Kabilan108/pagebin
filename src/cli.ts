@@ -2783,10 +2783,11 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
       confirmedUrl = suppliedUrl;
     } else if (urlCheck.state === "unknown") {
       preserveSuppliedOutputUrl = true;
+      clearFallbackUrl = !storedUrl;
       console.error(
         storedUrl
           ? `Warning: could not verify whether the supplied viewer URL is current (${urlCheck.reason}); kept the stored receipt URL unchanged, so verify which link is current.`
-          : `Warning: could not verify whether the supplied viewer URL is current (${urlCheck.reason}); saved it without confirming it is current.`,
+          : `Warning: could not verify whether the supplied viewer URL is current (${urlCheck.reason}); left the local receipt URL unset until it can be verified.`,
       );
     } else if (!storedUrl) {
       clearFallbackUrl = true;
@@ -4507,10 +4508,12 @@ async function updateReceiptAfterContent(
       fallbackUrl,
     );
 
-    if (urlMergeOptions.clearFallbackUrl && !urlState.url) {
-      options.url = null;
-    } else if (urlState.url && !urlMergeOptions.preserveSuppliedOutputUrl) {
-      options.url = urlState.url;
+    if (!urlMergeOptions.preserveSuppliedOutputUrl) {
+      if (urlMergeOptions.clearFallbackUrl && !urlState.url) {
+        options.url = null;
+      } else if (urlState.url) {
+        options.url = urlState.url;
+      }
     }
 
     // Another invocation (a running watcher, an archive) may have stored a newer content revision

@@ -3902,6 +3902,70 @@ describe("delayed URL rotation", () => {
       server.stop(true);
     }
   });
+
+  test("keeps a null receipt URL unset on 503 so a later retry validates and records urlRevision", async () => {
+    const filePath = await writeTempFile("cli-null-receipt-503.html", "<!doctype html><p>v5</p>");
+    let versionCalls = 0;
+    let rev = 5;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        if (new URL(request.url).pathname.includes("/version/")) {
+          versionCalls += 1;
+
+          return versionCalls === 1
+            ? new Response("Service unavailable", { status: 503 })
+            : Response.json({ id: "artifact-id-1234", revision: rev });
+        }
+
+        return Response.json(updateResponseBody({ revision: rev }));
+      },
+    });
+
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: null,
+      revision: 2,
+    });
+
+    try {
+      const freshUrl = `${server.url.origin}/p/artifact-id-1234/fresh-token`;
+
+      const first = await runPagebin(
+        ["update", freshUrl, filePath, "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(first.exitCode).toBe(0);
+      expect(first.stdout.trim()).toBe(freshUrl);
+      expect(first.stderr).toContain("HTTP 503");
+
+      const afterFirst = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(afterFirst.url).toBeNull();
+      expect(afterFirst.urlRevision).toBeUndefined();
+
+      rev = 6;
+
+      const retry = await runPagebin(
+        ["update", freshUrl, filePath, "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(retry.exitCode).toBe(0);
+      expect(retry.stdout.trim()).toBe(freshUrl);
+      expect(versionCalls).toBe(2);
+
+      const afterRetry = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(afterRetry).toMatchObject({ url: freshUrl, urlRevision: 6, revision: 6 });
+      expect(
+        mergeReceiptUrl(afterRetry, `${server.url.origin}/p/artifact-id-1234/older`, 3, null),
+      ).toMatchObject({ url: freshUrl, urlRevision: 6 });
+    } finally {
+      server.stop(true);
+    }
+  });
 });
 
 describe("sharing help", () => {

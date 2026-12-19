@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 
 import packageJson from "../package.json" with { type: "json" };
 import {
+  mergeReceiptUrl,
   normalizeEndpoint,
   parseArgs,
   parseTtlSeconds,
@@ -287,6 +288,7 @@ describe("parseArgs", () => {
         json: false,
         receiptLookup: false,
         url: "https://pagebin.test/p/abc1234567890123/view-token",
+        urlSupplied: true,
       },
     });
   });
@@ -3505,7 +3507,10 @@ describe("receipt URL freshness", () => {
 
     const server = Bun.serve({
       port: 0,
-      fetch: () => Response.json(updateResponseBody({ revision: 3 })),
+      fetch: (request) =>
+        new URL(request.url).pathname.includes("/version/")
+          ? new Response("Not found", { status: 404 })
+          : Response.json(updateResponseBody({ revision: 3 })),
     });
 
     const statePath = await seedReceipt(server.url.origin, filePath, {
@@ -3540,7 +3545,10 @@ describe("receipt URL freshness", () => {
 
     const server = Bun.serve({
       port: 0,
-      fetch: () => Response.json(updateResponseBody({ revision: 4 })),
+      fetch: (request) =>
+        new URL(request.url).pathname.includes("/version/")
+          ? new Response("Not found", { status: 404 })
+          : Response.json(updateResponseBody({ revision: 4 })),
     });
 
     const statePath = await seedReceipt(server.url.origin, filePath, {
@@ -3567,6 +3575,150 @@ describe("receipt URL freshness", () => {
 
       expect(receipt).toMatchObject({
         url: `${server.url.origin}/p/artifact-id-1234/archived-token`,
+        revision: 5,
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("receipt URL merge", () => {
+  const origin = "https://page-bin.com";
+
+  const stored = {
+    url: `${origin}/p/artifact-id-1234/old-token`,
+    rawUrl: `${origin}/raw/artifact-id-1234/old-token`,
+    urlRevision: 1,
+  };
+
+  test("takes a URL issued at an older content revision than the stored one", () => {
+    expect(mergeReceiptUrl(stored, `${origin}/p/artifact-id-1234/archived-token`, 3, null)).toEqual(
+      {
+        url: `${origin}/p/artifact-id-1234/archived-token`,
+        rawUrl: `${origin}/raw/artifact-id-1234/archived-token`,
+        urlRevision: 3,
+      },
+    );
+  });
+
+  test("keeps the stored URL when a response omits one or carries an older one", () => {
+    const rotated = { ...stored, urlRevision: 5 };
+
+    expect(mergeReceiptUrl(rotated, null, 6, `${origin}/p/artifact-id-1234/memory`)).toEqual(
+      rotated,
+    );
+    expect(mergeReceiptUrl(rotated, `${origin}/p/artifact-id-1234/older`, 4, null)).toEqual(
+      rotated,
+    );
+  });
+});
+
+describe("delayed URL rotation", () => {
+  test("an archive response keeps its rotated URL after a watcher stored a later revision", async () => {
+    const filePath = await writeTempFile("cli-delayed-archive.html", "<!doctype html><p>w</p>");
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const { pathname, origin } = new URL(request.url);
+
+        if (pathname === "/api/capabilities") return capabilitiesResponse();
+
+        return Response.json(
+          updateResponseBody({
+            revision: 3,
+            url: `${origin}/p/artifact-id-1234/archived-token`,
+            visibility: "owner",
+            archived: true,
+          }),
+        );
+      },
+    });
+
+    // The watcher's upload landed at revision 4 before the archive response, so the receipt
+    // already holds revision 4 with the URL that the archive revokes.
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: `${server.url.origin}/p/artifact-id-1234/revoked-token`,
+      revision: 4,
+      urlRevision: 1,
+      contentSha256: "b".repeat(64),
+    });
+
+    try {
+      const result = await runPagebin(
+        ["update", "artifact-id-1234", "--archive", "--endpoint", server.url.origin],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe(`${server.url.origin}/p/artifact-id-1234/archived-token`);
+
+      const receipt = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(receipt).toMatchObject({
+        url: `${server.url.origin}/p/artifact-id-1234/archived-token`,
+        rawUrl: `${server.url.origin}/raw/artifact-id-1234/archived-token`,
+        urlRevision: 3,
+        revision: 4,
+        contentSha256: "b".repeat(64),
+      });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("update <rotated-url> <file> keeps the supplied URL over a stale receipt", async () => {
+    const filePath = await writeTempFile("cli-supplied-url.html", "<!doctype html><p>v5</p>");
+    const versionChecks: string[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        const version = /^\/api\/artifacts\/artifact-id-1234\/version\/([^/]+)$/.exec(pathname);
+
+        if (version) {
+          versionChecks.push(`${version[1]} ${request.headers.get("authorization")}`);
+
+          return version[1] === "rotated-token"
+            ? Response.json({ id: "artifact-id-1234", revision: 5 })
+            : new Response("Not found", { status: 404 });
+        }
+
+        return Response.json(updateResponseBody({ revision: 5 }));
+      },
+    });
+
+    // The link was reissued from the dashboard, so this machine's receipt still holds the old one.
+    const statePath = await seedReceipt(server.url.origin, filePath, {
+      url: `${server.url.origin}/p/artifact-id-1234/stale-token`,
+      revision: 2,
+      urlRevision: 1,
+    });
+
+    try {
+      const result = await runPagebin(
+        [
+          "update",
+          `${server.url.origin}/raw/artifact-id-1234/rotated-token`,
+          filePath,
+          "--endpoint",
+          server.url.origin,
+        ],
+        { PAGEBIN_PUBLISH_TOKEN: "publish-token", PAGEBIN_STATE_PATH: statePath },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.trim()).toBe(`${server.url.origin}/p/artifact-id-1234/rotated-token`);
+      expect(versionChecks).toEqual(["rotated-token Bearer publish-token"]);
+
+      const receipt = JSON.parse(await readFile(statePath, "utf8")).artifacts[0];
+
+      expect(receipt).toMatchObject({
+        url: `${server.url.origin}/p/artifact-id-1234/rotated-token`,
+        rawUrl: `${server.url.origin}/raw/artifact-id-1234/rotated-token`,
+        urlRevision: 5,
         revision: 5,
       });
     } finally {
@@ -5620,7 +5772,7 @@ function capabilitiesResponse(): Response {
   return Response.json({ visibility: true, shareTtl: true, archive: true });
 }
 
-function updateResponseBody(overrides: Record<string, string | number | null> = {}) {
+function updateResponseBody(overrides: Record<string, string | number | boolean | null> = {}) {
   return {
     id: "artifact-id-1234",
     filename: "plan.html",
@@ -5646,7 +5798,12 @@ async function tempStatePath(): Promise<string> {
 async function seedReceipt(
   endpoint: string,
   filePath: string,
-  overrides: { url?: string; revision?: number } = {},
+  overrides: {
+    url?: string;
+    revision?: number;
+    urlRevision?: number;
+    contentSha256?: string;
+  } = {},
 ): Promise<string> {
   const statePath = await tempStatePath();
   const url = overrides.url ?? `${endpoint}/p/artifact-id-1234/view-token`;
@@ -5665,9 +5822,10 @@ async function seedReceipt(
           createdAt: "2026-10-06T00:00:00.000Z",
           updatedAt: "2026-10-06T00:00:00.000Z",
           revision: overrides.revision ?? 1,
+          ...(overrides.urlRevision !== undefined ? { urlRevision: overrides.urlRevision } : {}),
           review: true,
           reviewMode: "owner",
-          contentSha256: null,
+          contentSha256: overrides.contentSha256 ?? null,
           attributes: {},
         },
       ],

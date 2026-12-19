@@ -155,6 +155,8 @@ export interface ArtifactReceipt {
   id: string;
   url: string | null;
   rawUrl: string | null;
+  // The revision at which url was issued or confirmed; absent on receipts from older CLIs.
+  urlRevision?: number;
   filePath: string;
   createdAt: string;
   updatedAt: string;
@@ -560,6 +562,7 @@ function isArtifactReceipt(value: unknown): value is ArtifactReceipt {
     isDate(value.createdAt) &&
     isDate(value.updatedAt) &&
     isRevision(value.revision) &&
+    (value.urlRevision === undefined || isRevision(value.urlRevision)) &&
     (value.review === undefined || typeof value.review === "boolean") &&
     isOptionalReviewMode(value.reviewMode) &&
     (value.contentSha256 === null || isHash(value.contentSha256)) &&

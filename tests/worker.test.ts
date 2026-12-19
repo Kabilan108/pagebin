@@ -3690,6 +3690,43 @@ describe("owner-only frame grants and access changes", () => {
     });
     expect(hidden.state).toEqual({ reloads: 1, fetches: 0 });
   });
+
+  test("times grant renewal from page load whatever the client clock says", async () => {
+    const env = ownerEnv();
+    const published = await publishFixture(env, { visibility: "owner" });
+
+    const html = await (
+      await fetchAs(env, published.url, { Cookie: await ownerCookie(env) })
+    ).text();
+
+    const reloadAfterMs = FRAME_GRANT_TTL_SECONDS * 1000 - 120_000;
+
+    for (const skewMs of [30 * 60_000, -3 * 60_000]) {
+      await withClockOffset(skewMs, async () => {
+        const poll = runViewerPoll(html, { revision: 1, ownerOnly: true });
+        const reloadTimer = poll.timers.find((timer) => timer.delay > 60_000);
+
+        expect(reloadTimer).toBeDefined();
+        expect(Math.abs(reloadTimer!.delay - reloadAfterMs)).toBeLessThan(5000);
+
+        await poll.firePoll();
+        expect(poll.state).toEqual({ reloads: 0, fetches: 1 });
+
+        poll.document.hidden = true;
+
+        await withClockOffset(reloadAfterMs - 60_000, async () => {
+          poll.document.hidden = false;
+          await poll.listeners.get("visibilitychange")!();
+        });
+        expect(poll.state).toEqual({ reloads: 0, fetches: 2 });
+
+        await withClockOffset(reloadAfterMs + 1000, async () => {
+          await poll.listeners.get("visibilitychange")!();
+        });
+        expect(poll.state).toEqual({ reloads: 1, fetches: 2 });
+      });
+    }
+  });
 });
 
 describe("dashboard sharing controls", () => {
@@ -3711,6 +3748,121 @@ describe("dashboard sharing controls", () => {
     expect(choice({ visibility: "link", shareExpiresAt: future })).toBe("timed");
     expect(choice({ visibility: "link", shareExpiresAt: null })).toBe("link");
     expect(choice({ visibility: "owner", shareExpiresAt: null })).toBe("owner");
+  });
+
+  test("never leaves the lightbox row menu pointing at a different artifact", async () => {
+    const html = dashboardHtml();
+
+    const source = [
+      "closeRowMenu",
+      "toggleRowMenu",
+      "rowMenuMatchesLightbox",
+      "runRowAction",
+      "openLightbox",
+      "closeLightbox",
+      "stepLightbox",
+      "handleLightboxKeydown",
+    ]
+      .map((name) => {
+        const match = new RegExp(
+          `(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}`,
+        ).exec(html)?.[0];
+
+        expect(match).toBeDefined();
+
+        return match;
+      })
+      .join("\n");
+
+    const beforeToggle = /\$rowMenu\.addEventListener\("beforetoggle"[\s\S]*?\n {2}\}\);/.exec(
+      html,
+    )?.[0];
+
+    expect(beforeToggle).toBeDefined();
+
+    const listeners = new Map<string, (event: { newState: string }) => void>();
+
+    const rowMenu = {
+      addEventListener: (type: string, listener: (event: { newState: string }) => void) =>
+        listeners.set(type, listener),
+      hidePopover: () => listeners.get("beforetoggle")?.({ newState: "closed" }),
+      showPopover: () => {},
+      classList: { add: () => {}, remove: () => {} },
+    };
+
+    const lbMoreBtn = { setAttribute: () => {} };
+
+    const artifacts = [
+      { id: "artifact-a", category: "media", kind: "image", title: "A" },
+      { id: "artifact-b", category: "media", kind: "image", title: "B" },
+    ];
+
+    const harness = new Function(
+      "$rowMenu",
+      "$lbMoreBtn",
+      "artifacts",
+      `
+      const state = { lightboxId: null };
+      let activeRowMenu = null;
+      let mutationPending = false;
+      let lightboxTrigger = null;
+      const $rowMenuButtons = [];
+      const $lbMedia = { querySelector: () => null, contains: () => false, replaceChildren: () => {} };
+      const $lbTitle = {}, $lbMeta = {}, $lbPrev = {}, $lbNext = {};
+      const $lbDownload = { setAttribute: () => {} };
+      const $lightbox = { classList: { add: () => {}, remove: () => {} }, contains: () => true };
+      const $lbClose = { focus: () => {} }, $mobileFab = {};
+      const document = { querySelector: () => ({}), activeElement: null };
+      const filteredArtifacts = () => artifacts;
+      const syncRowMenuState = () => {}, positionRowMenu = () => {}, syncUrl = () => {};
+      const pumpVideoProbes = () => {}, releaseVideoElement = () => {};
+      const formatBytes = () => "", formatDDMMYY = () => "", mediaUrl = () => "";
+      const mediaCardCache = new Map(), mediaCardKey = () => "";
+      const hasStoredThumbnail = () => false, thumbnailUrl = () => "", el = () => ({});
+      const artifactPath = () => "";
+      const mutated = [];
+      const runMutation = async (fn) => fn();
+      ${beforeToggle}
+      ${source}
+      return {
+        state,
+        mutated,
+        menuArtifact: () => activeRowMenu?.artifact.id ?? null,
+        openMenu: () => toggleRowMenu(artifacts.find((a) => a.id === state.lightboxId), $lbMoreBtn),
+        openLightbox,
+        stepLightbox,
+        key: (key) => handleLightboxKeydown({ key }),
+        archive: () => runRowAction(async (a) => mutated.push(a.id)),
+      };
+      `,
+    )(rowMenu, lbMoreBtn, artifacts);
+
+    harness.openLightbox("artifact-a");
+    harness.openMenu();
+    expect(harness.menuArtifact()).toBe("artifact-a");
+
+    // ArrowRight while the menu is open leaves the lightbox on A.
+    harness.key("ArrowRight");
+    expect(harness.state.lightboxId).toBe("artifact-a");
+    expect(harness.menuArtifact()).toBe("artifact-a");
+
+    // Any other navigation (the next button) closes the menu before B shows.
+    harness.stepLightbox(1);
+    expect(harness.state.lightboxId).toBe("artifact-b");
+    expect(harness.menuArtifact()).toBeNull();
+    await harness.archive();
+    expect(harness.mutated).toEqual([]);
+
+    harness.openMenu();
+    await harness.archive();
+    expect(harness.mutated).toEqual(["artifact-b"]);
+
+    // A menu that somehow outlives a lightbox switch refuses to act on the hidden artifact.
+    harness.openMenu();
+    harness.state.lightboxId = "artifact-a";
+    await harness.archive();
+    expect(harness.mutated).toEqual(["artifact-b"]);
+    expect(harness.menuArtifact()).toBeNull();
   });
 
   test("offers visibility and archive actions from the media lightbox", () => {
@@ -3750,22 +3902,30 @@ describe("sign-in keeps the viewer URL fragment", () => {
     expect(await response.text()).toContain(`<script>${LOGIN_FRAGMENT_SCRIPT}</script>`);
   });
 
-  test("appends location.hash to the Google and passkey next targets", () => {
+  test("parks location.hash for Google and appends it to the passkey next target", () => {
     const next = "https://page-bin.com/p/AAAAAAAAAAAAAAAAAAAAAA/token/v/1";
+    const clicks: (() => void)[] = [];
+    const storage = new Map<string, string>();
 
     const google = {
       href: `https://admin.page-bin.com/auth/google?next=${encodeURIComponent(next)}`,
+      addEventListener: (_type: string, listener: () => void) => clicks.push(listener),
     };
 
     const passkey = { dataset: { next } };
     const hash = "#page=3&quote=net%20revenue";
 
-    new Function("location", "document", LOGIN_FRAGMENT_SCRIPT)(
+    new Function("location", "document", "sessionStorage", LOGIN_FRAGMENT_SCRIPT)(
       { hash },
       { getElementById: (id: string) => (id === "googleBtn" ? google : passkey) },
+      { setItem: (key: string, value: string) => storage.set(key, value) },
     );
+    clicks.forEach((listener) => listener());
 
-    expect(new URL(google.href).searchParams.get("next")).toBe(`${next}${hash}`);
+    const url = new URL(google.href);
+
+    expect(url.searchParams.get("next")).toBe(next);
+    expect(storage.get(`pb_next_fragment:${url.searchParams.get("fk")}`)).toBe(hash);
     expect(passkey.dataset.next).toBe(`${next}${hash}`);
     expect(sanitizeNextPath(`${next}${hash}`, ownerEnv() as never)).toBe(`${next}${hash}`);
   });

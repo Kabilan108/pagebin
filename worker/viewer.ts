@@ -63,6 +63,14 @@ interface ViewerAccessState {
 // Reload this long before a frame grant expires, so delayed asset loads still carry a valid grant.
 const GRANT_RELOAD_MARGIN_MS = 120_000;
 
+// The viewer gets a duration rather than the server's expiry timestamp and measures it from page
+// load, so a client clock that is ahead or behind the server never reloads early or late.
+function grantReloadAfterMs(grantExpiresAt: number | null): number | null {
+  if (grantExpiresAt === null) return null;
+
+  return Math.max(0, grantExpiresAt - Date.now() - GRANT_RELOAD_MARGIN_MS);
+}
+
 const VIEWER_VIEWPORT = "width=device-width, initial-scale=1, interactive-widget=resizes-content";
 
 const FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="/favicon.svg">';
@@ -352,17 +360,18 @@ const pagebinMinDelayMs = 2000;
 const pagebinMaxDelayMs = 60000;
 const pagebinVersion = ${escapeScriptText(JSON.stringify(revision))};
 const pagebinOwnerOnly = ${escapeScriptText(JSON.stringify(access.ownerOnly))};
-const pagebinGrantReloadAt = ${escapeScriptText(JSON.stringify(access.grantExpiresAt === null ? null : access.grantExpiresAt - GRANT_RELOAD_MARGIN_MS))};
+const pagebinGrantReloadAfterMs = ${escapeScriptText(JSON.stringify(grantReloadAfterMs(access.grantExpiresAt)))};
+const pagebinLoadedAt = Date.now();
 let pagebinDelayMs = pagebinMinDelayMs;
 let pagebinTimer;
 let pagebinPolling = false;
 function pagebinGrantStale() {
-  return pagebinGrantReloadAt !== null && Date.now() >= pagebinGrantReloadAt;
+  return pagebinGrantReloadAfterMs !== null && Date.now() - pagebinLoadedAt >= pagebinGrantReloadAfterMs;
 }
-if (pagebinGrantReloadAt !== null) {
+if (pagebinGrantReloadAfterMs !== null) {
   setTimeout(() => {
     if (!document.hidden) location.reload();
-  }, Math.max(0, pagebinGrantReloadAt - Date.now()));
+  }, pagebinGrantReloadAfterMs);
 }
 function pagebinSchedule() {
   clearTimeout(pagebinTimer);

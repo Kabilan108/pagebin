@@ -160,6 +160,8 @@ interface UpdateOptions {
   inferMetadata: boolean;
   attributes: ArtifactAttributes;
   receiptLookup: boolean;
+  // url came from the command line rather than a receipt or a running watcher.
+  urlSupplied?: boolean;
   review?: boolean | undefined;
   reviewMode?: ReviewMode | undefined;
   reissue?: boolean;
@@ -1005,6 +1007,7 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
     id: target.id,
     json,
     url: target.url,
+    ...(target.url ? { urlSupplied: true } : {}),
     inferMetadata,
     attributes,
     receiptLookup: false,
@@ -2331,6 +2334,7 @@ async function publishArtifact(options: PublishOptions, output = true): Promise<
         id: payload.id,
         url: payload.url,
         rawUrl: toRawUrl(payload.url),
+        urlRevision: payload.revision ?? 1,
         ...(useBundle ? { bundle: true, assets: options.assets ?? [] } : {}),
         filePath: absoluteFilePath,
         createdAt: new Date().toISOString(),
@@ -2651,6 +2655,9 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
   const existing = await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id);
   const assets = resolvedOptions.assets ?? existing?.assets ?? [];
 
+  const suppliedUrl =
+    resolvedOptions.urlSupplied && resolvedOptions.url ? toViewerUrl(resolvedOptions.url) : null;
+
   if (!resolvedOptions.url && existing?.url) resolvedOptions.url = existing.url;
 
   const useBundle = Boolean(
@@ -2754,7 +2761,22 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
 
   if (payload.url) resolvedOptions.url = payload.url;
 
-  await updateReceiptAfterContent(resolvedOptions, payload, attributes);
+  const storedUrl = suppliedUrl
+    ? (await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id))?.url
+    : null;
+
+  // Only a stored receipt URL that differs from the supplied one needs the Worker to pick between
+  // them; without a receipt the supplied URL is the only candidate.
+  const confirmedUrl =
+    !payload.url &&
+    suppliedUrl &&
+    storedUrl &&
+    storedUrl !== suppliedUrl &&
+    (await viewerUrlIsCurrent(resolvedOptions.endpoint, resolvedOptions.id, suppliedUrl, token))
+      ? suppliedUrl
+      : null;
+
+  await updateReceiptAfterContent(resolvedOptions, payload, attributes, confirmedUrl);
   assertSharingApplied(updateSharingFields(resolvedOptions), payload);
 
   if (output && payload.url && !options.json) {
@@ -3059,12 +3081,15 @@ async function watchArtifact(options: WatchOptions): Promise<void> {
         id: options.id,
         json: options.json,
         url: options.url,
+        urlSupplied: options.url !== null,
         inferMetadata: false,
         attributes: {},
         receiptLookup: false,
         ttlSeconds: undefined,
       };
       const payload = await updateArtifact(updateOptions, false);
+
+      updateOptions.urlSupplied = false;
 
       emitWatchEvent(options.json, "updated", { ...payload, url: updateOptions.url });
     }
@@ -4361,10 +4386,72 @@ async function upsertReceipt(receipt: ArtifactReceipt, claim?: PublishClaim): Pr
   });
 }
 
+// A token checked against the Worker, so a stale receipt never overrides a link the user supplied
+// after a reissue elsewhere. Owner-only artifacts answer 200 here because the request carries the
+// publish token.
+async function viewerUrlIsCurrent(
+  endpoint: string,
+  id: string,
+  viewerUrl: string,
+  token: string,
+): Promise<boolean> {
+  const capability = new URL(viewerUrl).pathname.split("/")[3];
+
+  if (!capability) return false;
+
+  let response: Response;
+
+  try {
+    response = await fetch(
+      `${endpoint}/api/artifacts/${encodeURIComponent(id)}/version/${encodeURIComponent(capability)}`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+  } catch {
+    return false;
+  }
+
+  await response.body?.cancel();
+
+  return response.ok;
+}
+
+interface ReceiptUrl {
+  url: string | null;
+  rawUrl: string | null;
+  urlRevision?: number;
+}
+
+// The URL and the content merge independently: a delayed response from an archive or reissue still
+// carries the newest URL even after a watcher stored a later content revision, and a response
+// without a URL keeps the stored one.
+export function mergeReceiptUrl(
+  existing: ReceiptUrl | undefined,
+  issuedUrl: string | null,
+  revision: number,
+  fallbackUrl: string | null,
+): ReceiptUrl {
+  if (issuedUrl && (!existing || revision >= (existing.urlRevision ?? 0))) {
+    return { url: issuedUrl, rawUrl: toRawUrl(issuedUrl), urlRevision: revision };
+  }
+
+  if (existing?.url) {
+    return {
+      url: existing.url,
+      rawUrl: existing.rawUrl,
+      ...(existing.urlRevision !== undefined ? { urlRevision: existing.urlRevision } : {}),
+    };
+  }
+
+  const url = fallbackUrl ? toViewerUrl(fallbackUrl) : null;
+
+  return { url, rawUrl: url ? toRawUrl(url) : null };
+}
+
 async function updateReceiptAfterContent(
   options: UpdateOptions,
   payload: UpdateResponse,
   attributes: ArtifactAttributes,
+  confirmedUrl: string | null,
 ): Promise<void> {
   await mutateReceiptStore((store) => {
     const existing = store.artifacts.find(
@@ -4375,24 +4462,29 @@ async function updateReceiptAfterContent(
       return;
     }
 
-    // Another invocation (an archive, a reissue) may have stored a newer state while this one,
-    // such as a running watcher, held an older URL in memory.
+    const urlState = mergeReceiptUrl(
+      existing,
+      payload.url ?? confirmedUrl,
+      payload.revision,
+      options.url,
+    );
+
+    if (urlState.url) options.url = urlState.url;
+
+    // Another invocation (a running watcher, an archive) may have stored a newer content revision
+    // while this response was in flight.
     if (existing && existing.revision > payload.revision) {
-      if (existing.url) options.url = existing.url;
+      Object.assign(existing, urlState);
 
       return;
     }
 
     const now = new Date().toISOString();
-    const url = payload.url ?? existing?.url ?? options.url ?? null;
-
-    if (url) options.url = url;
 
     const receipt: ArtifactReceipt = {
       endpoint: options.endpoint,
       id: options.id,
-      url,
-      rawUrl: url ? toRawUrl(url) : null,
+      ...urlState,
       filePath: options.filePath ? resolve(options.filePath) : (existing?.filePath ?? ""),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -4426,10 +4518,9 @@ async function updateReceiptUrl(
     );
 
     if (receipt) {
-      receipt.url = url;
-      receipt.rawUrl = toRawUrl(url);
+      Object.assign(receipt, mergeReceiptUrl(receipt, url, revision, null));
       receipt.updatedAt = new Date().toISOString();
-      receipt.revision = revision ?? receipt.revision;
+      receipt.revision = Math.max(receipt.revision, revision);
     }
   });
 }

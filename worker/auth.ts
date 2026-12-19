@@ -38,6 +38,7 @@ interface OAuthStatePayload {
   nonce: string;
   codeVerifier: string;
   next: string;
+  fk?: string;
   exp: number;
 }
 
@@ -99,19 +100,27 @@ const LOGIN_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 // Browsers keep the #fragment of an owner-only viewer URL (such as a PDF citation) across the
-// redirect to sign-in, but the server never sees it, so this script carries it into next.
+// redirect to sign-in, but the server never sees it. Passkey sign-in appends it to next on the
+// page. Google sign-in parks it in sessionStorage under a short key and sends only the key, so a
+// long citation never bloats pb_oauth_state past the browser cookie limit.
 export const LOGIN_FRAGMENT_SCRIPT = [
   "(() => {",
   "  const hash = location.hash;",
   "  if (hash.length < 2) return;",
   '  const google = document.getElementById("googleBtn");',
   "  if (google) {",
-  "    const url = new URL(google.href);",
-  '    const next = url.searchParams.get("next");',
-  '    if (next && !next.includes("#")) {',
-  '      url.searchParams.set("next", next + hash);',
+  '    google.addEventListener("click", () => {',
+  "      const bytes = crypto.getRandomValues(new Uint8Array(8));",
+  '      const key = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");',
+  "      try {",
+  '        sessionStorage.setItem("pb_next_fragment:" + key, hash);',
+  "      } catch {",
+  "        return;",
+  "      }",
+  "      const url = new URL(google.href);",
+  '      url.searchParams.set("fk", key);',
   "      google.href = url.toString();",
-  "    }",
+  "    });",
   "  }",
   '  const passkey = document.getElementById("passkeyBtn");',
   '  if (passkey && passkey.dataset.next && !passkey.dataset.next.includes("#")) {',
@@ -121,9 +130,32 @@ export const LOGIN_FRAGMENT_SCRIPT = [
 ].join("\n");
 
 // SHA-256 of LOGIN_FRAGMENT_SCRIPT, so the page without passkeys allows only that script.
-const LOGIN_FRAGMENT_SCRIPT_HASH = "sha256-VeaD/a+8IuNFyT5muMs+FWZduoQNQd6N27PP3cfEXtM=";
+const LOGIN_FRAGMENT_SCRIPT_HASH = "sha256-Amq7FmlsCoHLBeDeSXlHgy2CNzFYX9vsuj+vl0VrLNQ=";
 
 const LOGIN_PAGE_FRAGMENT_CSP = `default-src 'none'; script-src '${LOGIN_FRAGMENT_SCRIPT_HASH}'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`;
+
+// Runs on the admin origin after Google sign-in: appends the fragment parked by
+// LOGIN_FRAGMENT_SCRIPT to the server-validated next, so only the #fragment comes from the client.
+export const OAUTH_COMPLETE_SCRIPT = [
+  "(() => {",
+  '  const link = document.getElementById("continue");',
+  '  const next = link.getAttribute("href");',
+  '  let fragment = "";',
+  "  try {",
+  '    const key = "pb_next_fragment:" + link.dataset.fk;',
+  "    const stored = sessionStorage.getItem(key);",
+  "    sessionStorage.removeItem(key);",
+  '    if (stored && stored.startsWith("#")) fragment = stored;',
+  "  } catch {}",
+  "  location.replace(next + fragment);",
+  "})();",
+].join("\n");
+
+const OAUTH_COMPLETE_SCRIPT_HASH = "sha256-uD3QoguXk7t6DuBl7v5TW4/JSv1GDHEBryCt6DUhEao=";
+
+const OAUTH_COMPLETE_CSP = `default-src 'none'; script-src '${OAUTH_COMPLETE_SCRIPT_HASH}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+
+const FRAGMENT_KEY_PATTERN = /^[0-9a-f]{16}$/;
 
 const LOGIN_PAGE_PASSKEY_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
@@ -503,7 +535,8 @@ async function handleAuthGoogle(request: Request, env: AuthEnv, url: URL): Promi
   const nonce = randomBase64Url(32);
   const codeVerifier = randomBase64Url(32);
   const codeChallenge = await sha256Base64Url(codeVerifier);
-  const next = sanitizeNextPath(url.searchParams.get("next"), env);
+  const next = withoutFragment(sanitizeNextPath(url.searchParams.get("next"), env));
+  const fragmentKey = url.searchParams.get("fk");
   const now = Math.floor(Date.now() / 1000);
 
   const statePayload: OAuthStatePayload = {
@@ -511,6 +544,9 @@ async function handleAuthGoogle(request: Request, env: AuthEnv, url: URL): Promi
     nonce,
     codeVerifier,
     next,
+    ...(next !== "/" && fragmentKey && FRAGMENT_KEY_PATTERN.test(fragmentKey)
+      ? { fk: fragmentKey }
+      : {}),
     exp: now + OAUTH_STATE_TTL_SECONDS,
   };
 
@@ -638,12 +674,54 @@ async function handleAuthCallback(request: Request, env: AuthEnv, url: URL): Pro
     ...(claims.email ? { email: claims.email } : {}),
   });
 
-  const next = sanitizeNextPath(statePayload.next, env);
+  const next = withoutFragment(sanitizeNextPath(statePayload.next, env));
+
+  if (statePayload.fk) {
+    const page = renderOAuthCompletePage(next, statePayload.fk);
+    page.headers.append("Set-Cookie", clearState);
+    page.headers.append("Set-Cookie", sessionCookie);
+
+    return page;
+  }
+
   const headers = authSecureHeaders({ Location: next });
   headers.append("Set-Cookie", clearState);
   headers.append("Set-Cookie", sessionCookie);
 
   return new Response(null, { status: 302, headers });
+}
+
+function withoutFragment(next: string): string {
+  const hashIndex = next.indexOf("#");
+
+  return hashIndex === -1 ? next : next.slice(0, hashIndex);
+}
+
+function renderOAuthCompletePage(next: string, fragmentKey: string): Response {
+  const safeNext = escapeHtml(next);
+
+  const body = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<noscript><meta http-equiv="refresh" content="0;url=${safeNext}"></noscript>
+<title>Signing in · PageBin</title>
+<style>:root{color-scheme:dark}body{margin:0;padding:24px;background:#000;color:#a1a1aa;font:14px/1.5 ui-sans-serif,system-ui,sans-serif}a{color:#60a5fa}</style>
+</head>
+<body>
+<p>Signed in. <a id="continue" href="${safeNext}" data-fk="${escapeHtml(fragmentKey)}">Continue</a></p>
+<script>${OAUTH_COMPLETE_SCRIPT}</script>
+</body>
+</html>`;
+
+  return new Response(body, {
+    status: 200,
+    headers: authSecureHeaders({
+      "Content-Security-Policy": OAUTH_COMPLETE_CSP,
+      "Content-Type": "text/html; charset=utf-8",
+    }),
+  });
 }
 
 function handleAuthLogout(request: Request, env: AuthEnv): Response {
@@ -1545,6 +1623,8 @@ function parseOAuthStatePayload(value: unknown): OAuthStatePayload | null {
     typeof value.codeVerifier !== "string" ||
     !value.codeVerifier ||
     typeof value.next !== "string" ||
+    (value.fk !== undefined &&
+      (typeof value.fk !== "string" || !FRAGMENT_KEY_PATTERN.test(value.fk))) ||
     typeof value.exp !== "number" ||
     !Number.isFinite(value.exp)
   ) {
@@ -1556,6 +1636,7 @@ function parseOAuthStatePayload(value: unknown): OAuthStatePayload | null {
     nonce: value.nonce,
     codeVerifier: value.codeVerifier,
     next: value.next,
+    ...(value.fk !== undefined ? { fk: value.fk } : {}),
     exp: value.exp,
   };
 }

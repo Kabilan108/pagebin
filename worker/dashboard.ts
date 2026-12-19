@@ -3629,9 +3629,17 @@ export function dashboardHtml(): string {
     positionRowMenu(trigger);
   }
 
+  function rowMenuMatchesLightbox(menu) {
+    return menu.trigger !== $lbMoreBtn || menu.artifact.id === state.lightboxId;
+  }
+
   async function runRowAction(action) {
     const menu = activeRowMenu;
     if (!menu || mutationPending) return;
+    if (!rowMenuMatchesLightbox(menu)) {
+      closeRowMenu();
+      return;
+    }
     $rowMenu.classList.add("busy");
     for (const btn of $rowMenuButtons) btn.disabled = true;
     try {
@@ -4595,6 +4603,7 @@ export function dashboardHtml(): string {
     const items = filteredArtifacts();
     const target = items.find((a) => a.id === id);
     if (!target || target.category !== "media") return false;
+    closeRowMenu();
     if (!state.lightboxId) {
       lightboxTrigger = trigger ?? null;
       document.querySelector(".shell").inert = true;
@@ -5289,6 +5298,15 @@ export function dashboardHtml(): string {
     if (e.target.id === "lbStage") closeLightbox();
   });
 
+  function handleLightboxKeydown(e) {
+    if (activeRowMenu) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (!$lbMedia.contains(document.activeElement)) {
+      if (e.key === "ArrowLeft") stepLightbox(-1);
+      else if (e.key === "ArrowRight") stepLightbox(1);
+    }
+  }
+
   document.addEventListener("keydown", (e) => {
     if (accountState.open) {
       if (e.key === "Escape") {
@@ -5298,12 +5316,7 @@ export function dashboardHtml(): string {
       return;
     }
     if (state.lightboxId) {
-      if (activeRowMenu && e.key === "Escape") return;
-      if (e.key === "Escape") closeLightbox();
-      else if (!$lbMedia.contains(document.activeElement)) {
-        if (e.key === "ArrowLeft") stepLightbox(-1);
-        else if (e.key === "ArrowRight") stepLightbox(1);
-      }
+      handleLightboxKeydown(e);
       return;
     }
     if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {

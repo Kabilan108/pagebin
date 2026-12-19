@@ -37,9 +37,15 @@ The default CLI config (`~/.config/pagebin/env`) and the globally installed `pag
 - `nix/package.nix` interpolates runtime dependency versions from `package.json` into fetchzip URLs but pins their sha256 hashes. Bumping argparse, highlight.js, js-yaml or marked breaks `nix-validate` until the hash is updated; run `nix build .#pagebin` before pushing a dependency bump.
 - CLI tests use `Bun.serve({ port: 0 })`. When every server test reports `EADDRINUSE`, the sandbox is denying local socket binding: retry with localhost binding permission before suspecting a port conflict.
 
+## CLI releases
+
+When you land a user-facing CLI feature or fix, use `pagebin-release-deploy` to publish and verify one release for the completed work. For a stack, the lead owns the release after the last PR merges. Skip releases for Worker-only changes, internal refactors, tests and docs. Honor requests to stop at a PR or hold the release.
+
+If the user wants to use the new CLI locally or asks for an install or update, also install and verify it through the existing package manager. Reuse a published release if it already includes the requested changes.
+
 ## Cloudflare and production
 
-- Every merge to `main` deploys the Worker to production through Cloudflare Workers Builds. Publishing a CLI release (version bump, tag, `release.yml`) is separate; the `pagebin-release-deploy` skill covers both.
+- Every merge to `main` deploys the Worker through Cloudflare Workers Builds. Use `pagebin-release-deploy` for manual deployments and production verification.
 - `bun run cf -- <wrangler args>` runs the project wrangler under `agent-op`, which resolves the 1Password references in `.env.cloudflare`. That file holds `op://` references only. Commands that change remote Cloudflare state (`deploy`, `r2 ... --remote`, secrets) run only on explicit request; `stage:*` (Staging) is the exception.
 
 ## Staging

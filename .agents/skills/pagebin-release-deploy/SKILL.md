@@ -1,11 +1,11 @@
 ---
 name: pagebin-release-deploy
-description: Deploy the PageBin Cloudflare Worker or publish a PageBin CLI release safely. Use when asked to deploy PageBin, cut a release, tag or publish a version, verify production after deployment, or determine whether Worker and CLI release state are aligned.
+description: Use when finishing user-facing PageBin CLI changes, publishing or installing a release, deploying the Worker, verifying production, or checking whether the Worker and CLI are in sync.
 ---
 
 # PageBin release and deploy
 
-Treat Worker deployment and CLI release as separate operations. Do only the operation the user requested and report explicitly what remains local, unpushed, untagged, or unpublished.
+Follow the CLI release policy in the repository's `AGENTS.md`. Manual Worker deployments require an explicit request.
 
 ## Preflight
 
@@ -32,17 +32,19 @@ Capture the Cloudflare Worker version ID. Verify production with read-only check
 - A missing API route returns a plain-text 404.
 - If the change affects the authenticated dashboard, sign in at `https://admin.page-bin.com` (Google, passkey, or a one-time link from `pagebin auth login-link`) without exposing the link or capability URLs.
 
-Do not treat a successful Worker upload as a CLI release.
-
 ## Publish a CLI release
 
-1. Confirm the intended semantic version and that it does not already exist remotely.
-2. Update `package.json`, the lockfile if needed, and `CHANGELOG.md` together.
-3. Re-run the complete verification gates after version changes.
-4. Commit the release, create the annotated tag, and push only when explicitly authorized.
-5. Publish the GitHub release and its expected build artifacts/checksums using the repository's current release workflow.
-6. Verify the remote tag, release, and downloadable artifact rather than inferring success from a local tag.
+1. Review changes on `main` since the last release. Choose the next semantic version and check that neither the tag nor the GitHub release already exists.
+2. Update `package.json`, `CHANGELOG.md` and the lockfile if needed. Run the repository checks and build, then land the version bump on `main`.
+3. Track the `release.yml` run for that exact commit by run ID. After checks pass, the workflow creates the tag and GitHub release for the unpublished version. Leave both to CI.
+4. Verify that `v<version>` points to the release commit. Download `pagebin-linux-x64` and its `.sha256` file, verify the checksum, then run the downloaded binary with `--version` and compare it with the tag.
+
+## Install the CLI
+
+On hosts managed by `~/dotfiles`, follow that repo's instructions to update only the `pagebin` flake input and activate the target host's configuration. Check that the locked revision matches the release tag. A later commit on `main` can still print the same version because the CLI reads it from `package.json`.
+
+Check which `pagebin` the user's shell resolves, run `pagebin --version`, and exercise the requested change. Use a local or staging target for checks that write data.
 
 ## Report
 
-Return the commit, Worker version ID or CLI version, live checks performed, and whether the branch, tag, or release was pushed. Never include credentials, deployment-token values, publish tokens, or artifact capability URLs.
+Report the commit, release URL and version or Worker version ID, and checks performed. For CLI work, say whether the local installation changed and which version you verified. Never include credentials, deployment-token values, publish tokens, or artifact capability URLs.

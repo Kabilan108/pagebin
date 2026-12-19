@@ -4,11 +4,15 @@ import { createConnection, createServer, type Server } from "node:net";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
+import { generateCapabilityKey, isCapabilityKey } from "./stage-secrets";
+
 const ROOT = resolve(import.meta.dir, "..");
 
 const DEV_DIR = join(ROOT, ".dev");
 
 const LOCAL_ENV_PATH = join(DEV_DIR, "local.env");
+
+const CAPABILITY_KEY_PATH = join(DEV_DIR, "capability.key");
 
 const LOCK_PATH = join(DEV_DIR, "dev.lock");
 
@@ -189,6 +193,23 @@ function writeLocalEnv(origin: string, publishToken: string): void {
   chmodSync(LOCAL_ENV_PATH, 0o600);
 }
 
+// Persisted per checkout so artifacts stored in .wrangler/state stay recoverable across restarts.
+function loadOrCreateCapabilityKey(): string {
+  try {
+    const stored = readFileSync(CAPABILITY_KEY_PATH, "utf8").trim();
+
+    if (isCapabilityKey(stored)) return stored;
+  } catch {
+    // First run in this checkout.
+  }
+
+  const key = generateCapabilityKey();
+  writeFileSync(CAPABILITY_KEY_PATH, `${key}\n`, { mode: 0o600 });
+  chmodSync(CAPABILITY_KEY_PATH, 0o600);
+
+  return key;
+}
+
 function releaseCheckout(): void {
   if (readLock()?.pid === process.pid) {
     rmSync(LOCK_PATH, { force: true });
@@ -265,6 +286,7 @@ async function main(): Promise<void> {
   claimCheckout(origin);
   process.on("exit", releaseCheckout);
   writeLocalEnv(cliEndpoint, publishToken);
+  const capabilityKey = loadOrCreateCapabilityKey();
 
   let loopbackForward: Server | null = null;
 
@@ -281,6 +303,7 @@ async function main(): Promise<void> {
   const vars = [
     `PAGEBIN_PUBLISH_TOKEN:${publishToken}`,
     `PAGEBIN_SESSION_SECRET:${sessionSecret}`,
+    `PAGEBIN_CAPABILITY_KEY:${capabilityKey}`,
     `PAGEBIN_PUBLIC_ORIGIN:${origin}`,
   ];
 

@@ -119,6 +119,8 @@ interface BundleUploadOptions {
   shareTtlSeconds?: number | null | undefined;
   archived?: boolean | undefined;
   attributes: ArtifactAttributes;
+  addTags?: string[];
+  removeTags?: string[];
 }
 
 export async function sendBundle(

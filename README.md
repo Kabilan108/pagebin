@@ -18,7 +18,7 @@ export PAGEBIN_ENDPOINT="https://api.page-bin.com"
 export PAGEBIN_PUBLISH_TOKEN="..."
 
 pagebin publish ./plan.html --verify --json
-pagebin publish ./report.md --type report
+pagebin publish ./report.md --tag report,q3
 pagebin publish ./scratch.html --ttl 7d
 pagebin publish ./clean.html --review off
 pagebin publish ./draft.html --review shared
@@ -33,6 +33,8 @@ pagebin update <artifact_id_or_viewer_url> --review owner --reissue
 pagebin update <artifact_id_or_viewer_url> --visibility owner
 pagebin update <artifact_id_or_viewer_url> --visibility link --share-ttl 7d
 pagebin update <artifact_id_or_viewer_url> --archive
+pagebin update <artifact_id_or_viewer_url> --add-tag q3 --remove-tag draft
+pagebin update <artifact_id_or_viewer_url> --tag signed --visibility owner
 pagebin update <artifact_id_or_viewer_url> ./plan.html --ttl 7d
 pagebin verify <artifact_id_or_viewer_url> ./plan.html --json
 pagebin verify ./plan.html <artifact_id_or_viewer_url> --json
@@ -135,12 +137,22 @@ Publish and update infer:
 - title from frontmatter, `<title>`, or the first top-level heading;
 - project and repository from the Git root and origin;
 - source host, repository-relative path, branch, and commit;
-- artifact type from the filename/path;
 - agent from Codex, Claude Code, or OpenCode environment hints.
 
-Override with `--title`, `--project`, `--repo`, `--source-host`, `--source-path`, `--git-branch`, `--git-commit`, `--type`, or `--agent`. `--agent` is the only authoritative agent override; there is no environment-variable override. Use `--no-infer` to send only explicit fields.
+Publish also infers one tag from the filename/path: `implementation-log`, `review`, `explainer`, `report` (also for "audit"), or `plan`. Update never infers tags, so it cannot overwrite tags you changed.
 
-`--type` is case-insensitive. It accepts `log`, `impl-log`, `implementation_log`, and `implementation` as aliases for `implementation-log`, plus `audit` and `benchmark` as aliases for `report`. Unknown values warn on stderr and use `other`.
+Override with `--title`, `--project`, `--repo`, `--source-host`, `--source-path`, `--git-branch`, `--git-commit`, `--tag`, or `--agent`. `--agent` is the only authoritative agent override; there is no environment-variable override. Use `--no-infer` to send only explicit fields.
+
+### Tags
+
+Tags are freeform labels such as `work`, `q3-report` or `client_a`. PageBin trims and lowercases them, keeps the first occurrence of a duplicate, and rejects anything else: each tag is 1-32 characters of `a-z`, `0-9`, `-` and `_`, starting with a letter or digit, and an artifact holds at most 20.
+
+- `publish --tag NAME` sets tags. Repeat the flag or pass a comma-separated list (`--tag work,q3`). Explicit tags replace the inferred filename tag.
+- `update --tag NAME` replaces every tag, `--add-tag NAME` and `--remove-tag NAME` edit the stored list (they combine), and `--clear-tags` removes them all. `--tag` and `--clear-tags` cannot be combined with each other or with `--add-tag`/`--remove-tag`. Tag options work with or without a file, and combine with `--visibility`, `--share-ttl`, `--archive`, and `--unarchive` in the same request. Tag edits never rotate the viewer URL or change who can open the artifact.
+- `PATCH /api/artifacts/:id` accepts `tags` (replace) or `addTags`/`removeTags`. Publish and upload sessions accept `tags` inside `attributes`.
+- The dashboard edits tags from a row's menu through `PATCH /api/dashboard/artifacts/:id/tags`, sending `{"addTags": [...], "removeTags": [...]}` deltas so concurrent edits merge cleanly. The endpoint also accepts `{"tags": [...]}` for explicit full replacement, which overwrites the stored list.
+
+Tags replaced the single `--type` attribute. Workers fold a stored or legacy-sent `artifactType` into tags on read and publish, and `bun scripts/migrate-tags.ts` rewrites stored metadata once (see its `--help`).
 
 ### Local receipts
 
@@ -158,13 +170,15 @@ JSON output includes `schemaVersion: 1`. Publish, update, show, and list JSON in
 
 The dashboard supports:
 
-- recent artifacts grouped by project;
-- title, filename, project, and host search;
+- Documents (HTML and PDF, with a PDF badge), Needs review (HTML only), Media gallery, and Files views, declared in `worker/dashboard-views.ts`;
+- title, filename, project, host, and tag search;
+- `type:` filters by format (`docs`, `html`, `pdf`, `media`, `image`, `video`, `audio`, `files`) and `tag:` filters by tag, repeatable to require several;
 - project and host filters;
+- tag chips on rows (click one to filter) and an Edit tags action in the row menu;
 - expiration, revision, and provenance display;
 - Open and Copy link through encrypted capability recovery, including owner-only and archived artifacts;
 - visibility (anyone with link, anyone with link for 7 days, owner only), archive and unarchive, reissue, and delete actions;
-- an Archived view; archived artifacts are left out of Documents, Needs review, Media gallery, and Files.
+- an Archived view; archived artifacts are left out of Documents, Needs review, Media gallery, and Files. A `type:` filter narrows the Archived view instead of switching to the format's own view.
 
 Legacy artifacts remain viewable but cannot be opened from the dashboard until reissued. Reissue revokes the previous URL.
 

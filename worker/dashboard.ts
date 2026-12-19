@@ -1,4 +1,15 @@
+import { TAG_LIMITS, TAG_PATTERN } from "../shared/tags";
+import {
+  countTags,
+  dashboardTypeFilters,
+  dashboardViews,
+  matchesAllTags,
+  resolveTypeFilter,
+  suggestTags,
+  tagEditDelta,
+} from "./dashboard-views";
 import { harnessBrand } from "./icons";
+import { embeddedFunctions } from "./review-frame";
 
 const harnesses = [
   { match: "claude" },
@@ -9,6 +20,22 @@ const harnesses = [
   { match: "ampcode" },
   { match: "opencode" },
 ].map((rule) => ({ ...rule, ...harnessBrand(rule.match) }));
+
+const viewHelpers = embeddedFunctions([
+  ["dashboardViews", dashboardViews],
+  ["dashboardTypeFilters", dashboardTypeFilters],
+  ["resolveTypeFilter", resolveTypeFilter],
+  ["matchesAllTags", matchesAllTags],
+  ["countTags", countTags],
+  ["suggestTags", suggestTags],
+  ["tagEditDelta", tagEditDelta],
+]);
+
+const tagRules = {
+  pattern: TAG_PATTERN.source,
+  maxLength: TAG_LIMITS.maxLength,
+  maxTags: TAG_LIMITS.maxTags,
+};
 
 export function dashboardHtml(): string {
   return String.raw`<!doctype html>
@@ -846,9 +873,51 @@ export function dashboardHtml(): string {
     gap: 8px;
   }
 
-  .row-type {
+  .row-format {
+    color: var(--danger);
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    padding: 1px 4px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 1.3;
+    white-space: nowrap;
+    align-self: center;
+  }
+
+  .row-tags {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .tag-chip {
+    font: inherit;
+    font-size: 11.5px;
+    line-height: 1;
+    padding: 3px 7px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-2);
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .tag-chip:hover { color: var(--accent); border-color: var(--accent); }
+
+  .tag-chip.active {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .tag-more {
     color: var(--text-3);
-    font-size: 12px;
+    font-size: 11.5px;
     white-space: nowrap;
   }
 
@@ -1509,6 +1578,85 @@ export function dashboardHtml(): string {
     padding: 20px;
   }
 
+  .tag-dialog { width: min(100%, 440px); }
+
+  /* The body scrolls between a fixed header and footer, so Save stays reachable on short screens. */
+  .tag-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+
+  .tag-body > * { flex-shrink: 0; }
+
+  .tag-target {
+    color: var(--text-2);
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tag-edit-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-height: 38px;
+    padding: 6px 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+    background: var(--bg);
+    cursor: text;
+  }
+
+  .tag-edit-box:focus-within { border-color: var(--accent); }
+
+  .tag-edit-box input {
+    flex: 1;
+    min-width: 90px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+  }
+
+  .tag-suggest-head {
+    color: var(--text-3);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: 6px;
+  }
+
+  .tag-suggest-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tag-suggest-count {
+    color: var(--text-3);
+    margin-left: 5px;
+  }
+
+  .tag-actions {
+    flex-shrink: 0;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 12px 16px 16px;
+    border-top: 1px solid var(--line);
+  }
+
   .keys-dialog {
     width: min(100%, 580px);
     max-height: calc(100dvh - 40px);
@@ -2079,7 +2227,7 @@ export function dashboardHtml(): string {
         <div class="search-box" id="searchBox">
           <svg class="search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>
           <div id="tokenChips" style="display:contents"></div>
-          <input id="searchInput" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="acMenu" autocomplete="off" spellcheck="false" placeholder="Search or filter: project:, host:, type:, agent:, posted:DD-MM-YY" aria-label="Search artifacts">
+          <input id="searchInput" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="acMenu" autocomplete="off" spellcheck="false" placeholder="Search or filter: project:, host:, type:, tag:, agent:, posted:DD-MM-YY" aria-label="Search artifacts">
           <button type="button" class="search-clear" id="searchClear">Clear</button>
           <span class="kbd-hint" aria-hidden="true">/</span>
         </div>
@@ -2168,6 +2316,7 @@ export function dashboardHtml(): string {
     </button>
     <div class="row-menu-sep"></div>
   </div>
+  <button type="button" id="rowMenuTags">Edit tags</button>
   <button type="button" id="rowMenuReissue" autofocus>Reissue link</button>
   <button type="button" id="rowMenuArchive">Archive</button>
   <button type="button" class="danger" id="rowMenuDelete">Delete</button>
@@ -2260,6 +2409,33 @@ export function dashboardHtml(): string {
           <div class="keys-list" id="passkeysList"></div>
         </div>
       </div>
+    </div>
+  </div>
+</div>
+
+<div class="keys-modal" id="tagModal" hidden role="dialog" aria-modal="true" aria-labelledby="tagModalTitle">
+  <div class="keys-dialog tag-dialog">
+    <div class="keys-head">
+      <h2 class="keys-title" id="tagModalTitle">Edit tags</h2>
+      <button type="button" class="keys-close" id="tagModalClose" aria-label="Close tag editor" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="tag-body">
+      <div class="tag-target" id="tagModalTarget"></div>
+      <div class="tag-edit-box" id="tagEditBox">
+        <div id="tagChipList" style="display:contents"></div>
+        <input type="text" id="tagInput" autocomplete="off" spellcheck="false" placeholder="Add a tag, Enter to add" aria-label="Add a tag">
+      </div>
+      <div id="tagSuggestWrap" hidden>
+        <div class="tag-suggest-head">Existing tags</div>
+        <div class="tag-suggest-list" id="tagSuggestList"></div>
+      </div>
+      <div class="keys-error" id="tagModalError" hidden role="alert"></div>
+    </div>
+    <div class="tag-actions">
+      <button type="button" class="keys-btn" id="tagCancel">Cancel</button>
+      <button type="button" class="keys-btn primary" id="tagSave">Save</button>
     </div>
   </div>
 </div>
@@ -2394,6 +2570,13 @@ export function dashboardHtml(): string {
 
   const HARNESSES = ${JSON.stringify(harnesses)};
 
+${viewHelpers}
+  const VIEWS = dashboardViews();
+  const DEFAULT_VIEW = VIEWS[0];
+  const TYPE_FILTERS = dashboardTypeFilters();
+  const TAG_RULES = ${JSON.stringify(tagRules)};
+  const TAG_REGEX = new RegExp(TAG_RULES.pattern);
+
   function harnessInfo(agent) {
     if (!agent) return null;
     const key = agent.toLowerCase();
@@ -2515,8 +2698,8 @@ export function dashboardHtml(): string {
   // State
   const state = {
     artifacts: [],
-    view: "documents", // documents | review | media | files
-    mediaSub: "all",   // all | image | video
+    view: "documents", // a VIEWS id
+    subTab: "all",     // a subTabs id of the current view
     projSearch: "",
     tokens: [],        // [{ key, value }]
     freeText: "",
@@ -2553,6 +2736,7 @@ export function dashboardHtml(): string {
   const $rowMenuOwner = document.getElementById("rowMenuOwner");
   const $rowMenuShared = document.getElementById("rowMenuShared");
   const $rowMenuOff = document.getElementById("rowMenuOff");
+  const $rowMenuTags = document.getElementById("rowMenuTags");
   const $rowMenuReissue = document.getElementById("rowMenuReissue");
   const $rowMenuDelete = document.getElementById("rowMenuDelete");
   const $rowMenuLink = document.getElementById("rowMenuLink");
@@ -2562,9 +2746,18 @@ export function dashboardHtml(): string {
   const $rowMenuButtons = [
     $rowMenuOwner, $rowMenuShared, $rowMenuOff,
     $rowMenuLink, $rowMenuLinkTimed, $rowMenuOwnerOnly,
-    $rowMenuReissue, $rowMenuArchive, $rowMenuDelete
+    $rowMenuTags, $rowMenuReissue, $rowMenuArchive, $rowMenuDelete
   ];
   const SHARE_TTL_SECONDS = 7 * 24 * 60 * 60;
+  const $tagModal = document.getElementById("tagModal");
+  const $tagModalTarget = document.getElementById("tagModalTarget");
+  const $tagEditBox = document.getElementById("tagEditBox");
+  const $tagChipList = document.getElementById("tagChipList");
+  const $tagInput = document.getElementById("tagInput");
+  const $tagSuggestWrap = document.getElementById("tagSuggestWrap");
+  const $tagSuggestList = document.getElementById("tagSuggestList");
+  const $tagModalError = document.getElementById("tagModalError");
+  const $tagSave = document.getElementById("tagSave");
   let activeRowMenu = null;
   const $lightbox = document.getElementById("lightbox");
   const $lbTitle = document.getElementById("lbTitle");
@@ -2654,14 +2847,14 @@ export function dashboardHtml(): string {
   }
 
   function isArtifactLive(a) {
-    return a.category === "document" && Boolean(a.watchLeaseUntil && Date.parse(a.watchLeaseUntil) > Date.now());
+    return a.kind === "document" && Boolean(a.watchLeaseUntil && Date.parse(a.watchLeaseUntil) > Date.now());
   }
 
   function normalizeArtifact(a) {
     const attributes = a.attributes ?? {};
     const category = ["image", "video", "audio"].includes(a.kind)
       ? "media"
-      : a.kind === "document" ? "document" : "file";
+      : a.kind === "document" || a.kind === "pdf" ? "document" : "file";
     const repoLabel = normalizeRepo(attributes.repo);
     const repoProject = repoLabel.split("/").pop();
     const rawProject = (attributes.project || "").trim().toLowerCase();
@@ -2674,6 +2867,7 @@ export function dashboardHtml(): string {
       ...a,
       attributes,
       category,
+      tags: Array.isArray(attributes.tags) ? attributes.tags : [],
       repoLabel,
       project,
       title: attributes.title || a.filename,
@@ -2730,6 +2924,7 @@ export function dashboardHtml(): string {
     closeRowMenu();
     closeLightbox();
     closeAccountModal();
+    closeTagModal();
     renderSessionExpired();
   }
 
@@ -2742,7 +2937,11 @@ export function dashboardHtml(): string {
       throw error;
     }
     const data = await response.json().catch(() => null);
-    if (!response.ok || !data) throw new Error(data?.error || failureMessage);
+    if (!response.ok || !data) {
+      const error = new Error(data?.error || failureMessage);
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
 
@@ -2856,8 +3055,8 @@ export function dashboardHtml(): string {
 
   function syncUrl() {
     const params = new URLSearchParams();
-    if (state.view !== "documents") params.set("view", state.view);
-    if (state.view === "media" && state.lightboxId) params.set("item", state.lightboxId);
+    if (state.view !== DEFAULT_VIEW.id) params.set("view", state.view);
+    if (currentView().layout === "media-grid" && state.lightboxId) params.set("item", state.lightboxId);
     const qs = params.toString();
     history.replaceState(null, "", location.pathname + (qs ? "?" + qs : ""));
   }
@@ -2872,14 +3071,12 @@ export function dashboardHtml(): string {
     }
   }
 
+  function currentView() {
+    return VIEWS.find((v) => v.id === state.view) || DEFAULT_VIEW;
+  }
+
   function inCurrentView(a) {
-    if (state.view === "archived") return a.archived;
-    if (a.archived) return false;
-    if (state.view === "documents") return a.category === "document";
-    if (state.view === "review") return a.category === "document" && a.review && a.openCommentCount > 0;
-    if (state.view === "media") return a.category === "media";
-    if (state.view === "files") return a.category === "file";
-    return true;
+    return currentView().match(a);
   }
 
   function getToken(key) {
@@ -2976,9 +3173,11 @@ export function dashboardHtml(): string {
     return named;
   }
 
-  function matchesTokensAndText(a, mediaSub = state.mediaSub) {
-    if (!inCurrentView(a)) return false;
-    if (state.view === "media" && mediaSub !== "all" && a.kind !== mediaSub) return false;
+  function matchesTokensAndText(a, subTab = state.subTab) {
+    const view = currentView();
+    if (!view.match(a)) return false;
+    const tab = view.subTabs?.find((t) => t.id === subTab);
+    if (tab && !tab.match(a)) return false;
 
     for (const tok of state.tokens) {
       const k = tok.key;
@@ -2993,11 +3192,9 @@ export function dashboardHtml(): string {
         const raw = (a.attributes.agent || "").toLowerCase();
         if (raw !== v && (!hi || hi.key !== v)) return false;
       } else if (k === "type") {
-        if (v === "docs" || v === "document") { if (a.category !== "document") return false; }
-        else if (v === "media") { if (a.category !== "media") return false; }
-        else if (v === "files" || v === "file") { if (a.category !== "file") return false; }
-        else if (v === "image" || v === "video" || v === "audio") { if (a.kind !== v) return false; }
-        else if ((a.attributes.artifactType || "").toLowerCase() !== v) return false;
+        if (!resolveTypeFilter(TYPE_FILTERS, v)?.kinds.includes(a.kind)) return false;
+      } else if (k === "tag") {
+        if (!matchesAllTags([v], a.tags)) return false;
       } else if (k === "posted") {
         if (!matchesPosted(a.createdAt, tok.value)) return false;
       }
@@ -3007,7 +3204,7 @@ export function dashboardHtml(): string {
     if (q) {
       const words = q
         .split(/\s+/)
-        .filter((word) => !/^(project|host|type|agent|posted):$/i.test(word));
+        .filter((word) => !/^(project|host|type|tag|agent|posted):$/i.test(word));
       if (words.length) {
         const hay = [
           a.title,
@@ -3017,7 +3214,7 @@ export function dashboardHtml(): string {
           a.attributes.sourceHost,
           a.attributes.gitBranch,
           a.attributes.agent,
-          a.attributes.artifactType
+          ...a.tags
         ].filter(Boolean).join(" ").toLowerCase();
         for (const word of words) {
           if (!hay.includes(word)) return false;
@@ -3035,23 +3232,8 @@ export function dashboardHtml(): string {
 
   // Sidebar rendering
   function renderSidebar() {
-    const active = state.artifacts.filter((a) => !a.archived);
-    const docsCount = active.filter((a) => a.category === "document").length;
-    const reviewCount = active.filter((a) => a.category === "document" && a.review && a.openCommentCount > 0).length;
-    const mediaCount = active.filter((a) => a.category === "media").length;
-    const filesCount = active.filter((a) => a.category === "file").length;
-    const archivedCount = state.artifacts.length - active.length;
-
-    const views = [
-      { id: "documents", label: "Documents", count: docsCount, icon: ICONS.doc },
-      { id: "review", label: "Needs review", count: reviewCount, icon: ICONS.review },
-      { id: "media", label: "Media gallery", count: mediaCount, icon: ICONS.media },
-      { id: "files", label: "Files", count: filesCount, icon: ICONS.file },
-      { id: "archived", label: "Archived", count: archivedCount, icon: ICONS.archive }
-    ];
-
     $viewsList.replaceChildren(
-      ...views.map((v) =>
+      ...VIEWS.map((v) =>
         el(
           "button",
           {
@@ -3060,15 +3242,15 @@ export function dashboardHtml(): string {
             "aria-current": state.view === v.id ? "page" : null,
             onclick: () => {
               state.view = v.id;
-              state.mediaSub = "all";
+              state.subTab = "all";
               syncUrl();
               setDrawer(false);
               renderAll();
             }
           },
-          v.icon(),
+          ICONS[v.icon](),
           el("span", { class: "nav-label", text: v.label }),
-          el("span", { class: "nav-count", text: String(v.count) })
+          el("span", { class: "nav-count", text: String(state.artifacts.filter((a) => v.match(a)).length) })
         )
       )
     );
@@ -3160,21 +3342,23 @@ export function dashboardHtml(): string {
     $searchClear.classList.toggle("visible", state.tokens.length > 0 || state.freeText.length > 0);
   }
 
+  function isRepeatableToken(key) {
+    return key === "posted" || key === "tag";
+  }
+
   function addToken(key, value, synthetic) {
     const k = key.toLowerCase();
-    const v = value.trim();
+    const v = k === "tag" ? value.trim().toLowerCase() : value.trim();
     if (!v) return;
     if (k === "type") {
-      const lv = v.toLowerCase();
-      if (lv === "media") { state.view = "media"; state.mediaSub = "all"; }
-      else if (lv === "image") { state.view = "media"; state.mediaSub = "image"; }
-      else if (lv === "video") { state.view = "media"; state.mediaSub = "video"; }
-      else if (lv === "audio") { state.view = "media"; state.mediaSub = "all"; }
-      else if (lv === "files" || lv === "file") { state.view = "files"; }
-      else if (lv === "docs" || lv === "document") { state.view = "documents"; }
+      const filter = resolveTypeFilter(TYPE_FILTERS, v);
+      if (filter && !currentView().keepsTypeFilters) {
+        state.view = filter.view;
+        state.subTab = filter.subTab || "all";
+      }
     }
     state.tokens = state.tokens.filter((t) =>
-      t.key !== k || (k === "posted" && t.value.toLowerCase() !== v.toLowerCase())
+      t.key !== k || (isRepeatableToken(k) && t.value.toLowerCase() !== v.toLowerCase())
     );
     const tok = { key: k, value: v };
     if (k === "project" && typeof synthetic === "boolean") tok.synthetic = synthetic;
@@ -3192,7 +3376,8 @@ export function dashboardHtml(): string {
     const prefixes = [
       { key: "project:", desc: "Filter by project or repo" },
       { key: "host:", desc: "Filter by source machine" },
-      { key: "type:", desc: "Kind or document type", sample: "docs, media, files, plan, report" },
+      { key: "type:", desc: "Format", sample: "docs, html, pdf, media, image, video, audio, files" },
+      { key: "tag:", desc: "Filter by tag; repeat to require several" },
       { key: "agent:", desc: "Filter by publishing harness", sample: "claude-code, codex, antigravity, grok, amp, opencode" },
       { key: "posted:", desc: "Date or range (DD-MM-YY)", sample: "04-12-26, >=01-12-26" }
     ];
@@ -3249,26 +3434,31 @@ export function dashboardHtml(): string {
     }
 
     if (pKey === "type" || pKey === "t") {
-      const counts = new Map();
-      counts.set("docs", state.artifacts.filter((a) => a.category === "document").length);
-      counts.set("media", state.artifacts.filter((a) => a.category === "media").length);
-      counts.set("image", state.artifacts.filter((a) => a.kind === "image").length);
-      counts.set("video", state.artifacts.filter((a) => a.kind === "video").length);
-      counts.set("audio", state.artifacts.filter((a) => a.kind === "audio").length);
-      counts.set("files", state.artifacts.filter((a) => a.category === "file").length);
-      for (const dt of ["plan", "report", "review", "explainer", "implementation-log", "other"]) {
-        const c = state.artifacts.filter((a) => a.attributes.artifactType === dt).length;
-        if (c > 0) counts.set(dt, c);
-      }
-      const list = [...counts.entries()].filter(([name]) => !lowVal || name.includes(lowVal));
+      const list = TYPE_FILTERS.filter((f) => !lowVal || f.name.includes(lowVal));
       return {
         header: "type:",
-        items: list.map(([name, count]) => ({
+        items: list.map((f) => ({
           kind: "value",
           prefix: "type:",
-          label: name,
+          label: f.name,
+          hint: f.description,
+          count: state.artifacts.filter((a) => f.kinds.includes(a.kind)).length,
+          apply: () => addToken("type", f.name)
+        }))
+      };
+    }
+
+    if (pKey === "tag") {
+      const selected = new Set(state.tokens.filter((t) => t.key === "tag").map((t) => t.value.toLowerCase()));
+      const list = suggestTags(countTags(state.artifacts.filter(inCurrentView)), lowVal, [...selected], 12);
+      return {
+        header: "tag:",
+        items: list.map(({ tag, count }) => ({
+          kind: "value",
+          prefix: "tag:",
+          label: tag,
           count,
-          apply: () => addToken("type", name)
+          apply: () => addToken("tag", tag)
         }))
       };
     }
@@ -3534,7 +3724,7 @@ export function dashboardHtml(): string {
   }
 
   function syncRowMenuState(a) {
-    const isDoc = a.category === "document";
+    const isDoc = a.kind === "document";
     $rowMenuReviewGroup.hidden = !isDoc;
     const mode = currentReviewChoice(a);
     const strict = a.sandbox === "strict";
@@ -3587,6 +3777,7 @@ export function dashboardHtml(): string {
 
     $rowMenuDelete.textContent = "Delete";
     $rowMenuDelete.classList.remove("confirming");
+    $rowMenuTags.disabled = false;
     $rowMenuReissue.disabled = false;
     $rowMenuDelete.disabled = false;
   }
@@ -3713,6 +3904,13 @@ export function dashboardHtml(): string {
   $rowMenuOwner.addEventListener("click", () => selectReviewMode("owner"));
   $rowMenuShared.addEventListener("click", () => selectReviewMode("shared"));
   $rowMenuOff.addEventListener("click", () => selectReviewMode("off"));
+  $rowMenuTags.addEventListener("click", () => {
+    const menu = activeRowMenu;
+    if (!menu || mutationPending) return;
+    closeRowMenu();
+    if (!rowMenuMatchesLightbox(menu)) return;
+    openTagModal(menu.artifact, menu.trigger);
+  });
   $rowMenuReissue.addEventListener("click", () => runRowAction(handleReissue));
   $rowMenuDelete.addEventListener("click", () => {
     if (!activeRowMenu) return;
@@ -3726,6 +3924,189 @@ export function dashboardHtml(): string {
   });
   document.addEventListener("scroll", closeRowMenu, { capture: true, passive: true });
   window.addEventListener("resize", closeRowMenu);
+
+  // Tag editor
+  const tagEditor = { open: false, artifact: null, initialTags: [], tags: [], trigger: null, saving: false };
+
+  function setTagModalError(message) {
+    $tagModalError.textContent = message;
+    $tagModalError.hidden = !message;
+    if (message) $tagModalError.scrollIntoView?.({ block: "nearest" });
+  }
+
+  // Mirrors shared/tags.ts so mistakes show before saving; the Worker stays authoritative.
+  function checkTag(raw) {
+    const tag = raw.trim().toLowerCase();
+    if (tag.length > TAG_RULES.maxLength) {
+      return { error: 'Tag "' + tag + '" is longer than ' + TAG_RULES.maxLength + " characters." };
+    }
+    if (!TAG_REGEX.test(tag)) {
+      return { error: 'Tag "' + tag + '" may contain only a-z, 0-9, "-" and "_", and must start with a letter or digit.' };
+    }
+    return { tag };
+  }
+
+  function addEditorTags(raw) {
+    for (const part of raw.split(",")) {
+      if (!part.trim()) continue;
+      const checked = checkTag(part);
+      if (checked.error) {
+        setTagModalError(checked.error);
+        return false;
+      }
+      if (tagEditor.tags.includes(checked.tag)) continue;
+      if (tagEditor.tags.length >= TAG_RULES.maxTags) {
+        setTagModalError("An artifact can have at most " + TAG_RULES.maxTags + " tags.");
+        return false;
+      }
+      tagEditor.tags.push(checked.tag);
+    }
+    setTagModalError("");
+    return true;
+  }
+
+  function commitTagInput() {
+    if (!addEditorTags($tagInput.value)) return false;
+    $tagInput.value = "";
+    renderTagEditor();
+    return true;
+  }
+
+  function renderTagEditor() {
+    $tagChipList.replaceChildren(
+      ...tagEditor.tags.map((tag) =>
+        el(
+          "span",
+          { class: "token-chip" },
+          el("span", { class: "token-val", text: tag }),
+          el(
+            "button",
+            {
+              type: "button",
+              class: "token-rm",
+              "aria-label": "Remove tag " + tag,
+              onclick: (e) => {
+                e.stopPropagation();
+                tagEditor.tags = tagEditor.tags.filter((t) => t !== tag);
+                renderTagEditor();
+                $tagInput.focus();
+              }
+            },
+            ICONS.x()
+          )
+        )
+      )
+    );
+    const query = $tagInput.value.trim().toLowerCase();
+    const suggestions = suggestTags(countTags(state.artifacts), query, tagEditor.tags, 12);
+    $tagSuggestList.replaceChildren(
+      ...suggestions.map(({ tag, count }) =>
+        el(
+          "button",
+          {
+            type: "button",
+            class: "tag-chip",
+            onclick: () => {
+              $tagInput.value = "";
+              addEditorTags(tag);
+              renderTagEditor();
+              $tagInput.focus();
+            }
+          },
+          el("span", { text: tag }),
+          el("span", { class: "tag-suggest-count", text: String(count) })
+        )
+      )
+    );
+    $tagSuggestWrap.hidden = suggestions.length === 0;
+    $tagSave.disabled = tagEditor.saving;
+    $tagSave.textContent = tagEditor.saving ? "Saving…" : "Save";
+  }
+
+  function openTagModal(a, trigger) {
+    if (state.sessionExpired) return;
+    tagEditor.open = true;
+    tagEditor.artifact = a;
+    tagEditor.initialTags = [...a.tags];
+    tagEditor.tags = [...a.tags];
+    tagEditor.trigger = trigger || document.activeElement;
+    tagEditor.saving = false;
+    $tagModalTarget.textContent = a.title;
+    $tagModalTarget.title = a.title;
+    $tagInput.value = "";
+    setTagModalError("");
+    $tagModal.hidden = false;
+    renderTagEditor();
+    $tagInput.focus();
+  }
+
+  function closeTagModal() {
+    if (!tagEditor.open) return;
+    tagEditor.open = false;
+    tagEditor.artifact = null;
+    $tagModal.hidden = true;
+    const trigger = tagEditor.trigger;
+    tagEditor.trigger = null;
+    if (!state.sessionExpired && trigger?.isConnected) trigger.focus();
+  }
+
+  async function saveTags() {
+    const a = tagEditor.artifact;
+    if (!a || tagEditor.saving || mutationPending) return;
+    if ($tagInput.value.trim() && !commitTagInput()) return;
+    const delta = tagEditDelta(tagEditor.initialTags, tagEditor.tags);
+    if (delta.addTags.length === 0 && delta.removeTags.length === 0) {
+      closeTagModal();
+      return;
+    }
+    tagEditor.saving = true;
+    mutationPending = true;
+    renderTagEditor();
+    try {
+      const { url, ...updated } = await mutateArtifact(a, "/tags", "PATCH", "Unable to update tags", delta);
+      Object.assign(a, normalizeArtifact({ ...a, ...updated }));
+      tagEditor.saving = false;
+      closeTagModal();
+      await refreshAfterMutation("Tags updated");
+    } catch (error) {
+      if (tagEditor.open) {
+        setTagModalError(
+          error.status === 409
+            ? "This artifact kept changing while saving. Your edits are still here; press Save to try again."
+            : error.message || "Unable to update tags"
+        );
+      }
+    } finally {
+      mutationPending = false;
+      tagEditor.saving = false;
+      if (tagEditor.open) renderTagEditor();
+    }
+  }
+
+  $tagInput.addEventListener("input", () => {
+    setTagModalError("");
+    renderTagEditor();
+  });
+  $tagInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if ($tagInput.value.trim()) commitTagInput();
+      else saveTags();
+    } else if (e.key === ",") {
+      e.preventDefault();
+      commitTagInput();
+    } else if (e.key === "Backspace" && $tagInput.value === "" && tagEditor.tags.length > 0) {
+      tagEditor.tags.pop();
+      renderTagEditor();
+    }
+  });
+  $tagEditBox.addEventListener("click", () => $tagInput.focus());
+  $tagSave.addEventListener("click", saveTags);
+  document.getElementById("tagCancel").addEventListener("click", closeTagModal);
+  document.getElementById("tagModalClose").addEventListener("click", closeTagModal);
+  $tagModal.addEventListener("click", (e) => {
+    if (e.target === $tagModal) closeTagModal();
+  });
 
   function rowTime(a, layout) {
     return el("time", {
@@ -3750,6 +4131,41 @@ export function dashboardHtml(): string {
         }
       },
       el("span", { class: "meta-label", text: a.project })
+    );
+  }
+
+  const ROW_TAG_LIMIT = 3;
+
+  function activeTags() {
+    return new Set(state.tokens.filter((t) => t.key === "tag").map((t) => t.value.toLowerCase()));
+  }
+
+  function toggleTagToken(tag) {
+    const before = state.tokens.length;
+    state.tokens = state.tokens.filter((t) => t.key !== "tag" || t.value.toLowerCase() !== tag);
+    if (state.tokens.length === before) state.tokens.push({ key: "tag", value: tag });
+    renderAll();
+  }
+
+  function rowTags(a, layout) {
+    if (!a.tags.length) return null;
+    const active = activeTags();
+    const shown = a.tags.slice(0, ROW_TAG_LIMIT);
+    const hidden = a.tags.slice(ROW_TAG_LIMIT);
+    return el(
+      "span",
+      { class: "row-tags " + layout + "-row-meta" },
+      ...shown.map((tag) =>
+        el("button", {
+          type: "button",
+          class: "tag-chip" + (active.has(tag) ? " active" : ""),
+          title: active.has(tag) ? "Remove tag:" + tag + " filter" : "Filter by tag:" + tag,
+          "aria-pressed": String(active.has(tag)),
+          text: tag,
+          onclick: () => toggleTagToken(tag)
+        })
+      ),
+      hidden.length ? el("span", { class: "tag-more", title: hidden.join(", "), text: "+" + hidden.length }) : null
     );
   }
 
@@ -3838,10 +4254,9 @@ export function dashboardHtml(): string {
   function buildDocRow(a) {
     const title = a.title || a.filename;
     const titleTooltip = a.filename && a.filename !== title ? title + " (" + a.filename + ")" : title;
-    const { agent, artifactType, gitBranch, sourceHost } = a.attributes;
+    const { agent, gitBranch, sourceHost } = a.attributes;
     const harness = harnessInfo(agent);
     const live = isArtifactLive(a);
-    const hasType = artifactType && artifactType !== "other";
     const hasMulti = a.versions?.length > 1;
     let drawer = hasMulti && state.openVersions.has(a.id) ? buildVersionDrawer(a) : null;
     const version = hasMulti ? el("button", {
@@ -3865,7 +4280,8 @@ export function dashboardHtml(): string {
       }
     }) : null;
     const access = accessIndicator(a);
-    const isSharedReview = a.review === true && a.reviewMode === "shared";
+    const reviewable = a.kind === "document" && a.review === true;
+    const isSharedReview = reviewable && a.reviewMode === "shared";
     const sharedMark = isSharedReview ? viewerLink(
       a,
       {
@@ -3879,7 +4295,7 @@ export function dashboardHtml(): string {
     const commentLabel = (isSharedReview ? "Shared comments · " : "") + (hasOpenComments
       ? a.openCommentCount + " open, " + a.addressedCommentCount + " addressed"
       : a.commentCount > 0 ? a.commentCount + " addressed comments" : "Comments enabled (0)");
-    const comments = a.review === true ? viewerLink(
+    const comments = reviewable ? viewerLink(
       a,
       {
         class: "comment-stat" + (hasOpenComments ? " has-open" : ""),
@@ -3909,7 +4325,8 @@ export function dashboardHtml(): string {
           "div",
           { class: "row-title-line" },
           viewerLink(a, { class: "row-title", text: title, title: titleTooltip }),
-          hasType ? el("span", { class: "row-type desktop-row-meta", text: artifactType }) : null
+          a.kind === "pdf" ? el("span", { class: "row-format", title: "PDF document", text: "PDF" }) : null,
+          rowTags(a, "desktop")
         ),
         el(
           "div",
@@ -3935,7 +4352,7 @@ export function dashboardHtml(): string {
             ICONS.host(),
             el("span", { class: "meta-label", text: sourceHost })
           ) : null,
-          hasType ? el("span", { class: "row-type mobile-row-meta", text: artifactType }) : null,
+          rowTags(a, "mobile"),
           rowTime(a, "mobile")
         ),
         el(
@@ -3973,7 +4390,8 @@ export function dashboardHtml(): string {
         { class: "row-layout" },
         fileIcon(filename),
         el("div", { class: "row-title-line" },
-          viewerLink(a, { class: "row-title", text: filename, title: filename })
+          viewerLink(a, { class: "row-title", text: filename, title: filename }),
+          rowTags(a, "desktop")
         ),
         el(
           "div",
@@ -3986,6 +4404,7 @@ export function dashboardHtml(): string {
             ICONS.host(),
             el("span", { class: "meta-label", text: sourceHost })
           ) : null,
+          rowTags(a, "mobile"),
           rowTime(a, "mobile"),
           harnessBadgeEl(harnessInfo(agent))
         ),
@@ -3994,37 +4413,32 @@ export function dashboardHtml(): string {
     );
   }
 
-  function renderMediaTabs() {
-    if (state.view !== "media") {
+  function renderSubTabs() {
+    const view = currentView();
+    if (!view.subTabs) {
       $mediaTabs.hidden = true;
       return;
     }
     $mediaTabs.hidden = false;
+    $mediaTabs.setAttribute("aria-label", view.label + " filter");
     const base = state.artifacts.filter((a) => matchesTokensAndText(a, "all"));
-    const imgCount = base.filter((a) => a.kind === "image").length;
-    const vidCount = base.filter((a) => a.kind === "video").length;
-    const tabs = [
-      { id: "all", label: "All", count: base.length },
-      { id: "image", label: "Images", count: imgCount },
-      { id: "video", label: "Videos", count: vidCount }
-    ];
     $mediaTabs.replaceChildren(
-      ...tabs.map((t) =>
+      ...view.subTabs.map((t) =>
         el(
           "button",
           {
             type: "button",
             role: "tab",
-            "aria-selected": String(state.mediaSub === t.id),
-            class: "media-tab" + (state.mediaSub === t.id ? " active" : ""),
+            "aria-selected": String(state.subTab === t.id),
+            class: "media-tab" + (state.subTab === t.id ? " active" : ""),
             onclick: () => {
-              state.mediaSub = t.id;
+              state.subTab = t.id;
               renderList();
-              renderMediaTabs();
+              renderSubTabs();
             }
           },
           t.label,
-          el("span", { class: "n", text: String(t.count) })
+          el("span", { class: "n", text: String(base.filter((a) => t.match(a)).length) })
         )
       )
     );
@@ -4291,7 +4705,7 @@ export function dashboardHtml(): string {
   }
 
   function pumpVideoProbes() {
-    if (state.lightboxId || state.view !== "media") return;
+    if (state.lightboxId || currentView().layout !== "media-grid") return;
     while (activeVideoProbes < MAX_VIDEO_PROBES && videoProbeQueue.length > 0) {
       const nextIdx = videoObserver
         ? videoProbeQueue.findIndex((item) => visibleVideoKeys.has(item.key))
@@ -4502,7 +4916,7 @@ export function dashboardHtml(): string {
   function clearFilters() {
     state.tokens = [];
     state.freeText = "";
-    state.mediaSub = "all";
+    state.subTab = "all";
     $searchInput.value = "";
     closeAc();
   }
@@ -4514,18 +4928,12 @@ export function dashboardHtml(): string {
       return;
     }
     const items = filteredArtifacts();
-    const titles = {
-      documents: "Documents",
-      review: "Needs review",
-      media: "Media gallery",
-      files: "Files",
-      archived: "Archived"
-    };
-    $viewTitle.textContent = titles[state.view];
+    const view = currentView();
+    $viewTitle.textContent = view.label;
     $viewCount.textContent = String(items.length);
 
     if (!items.length) {
-      const hasFilters = state.tokens.length > 0 || state.freeText.trim().length > 0 || state.mediaSub !== "all";
+      const hasFilters = state.tokens.length > 0 || state.freeText.trim().length > 0 || state.subTab !== "all";
       $listRoot.replaceChildren(
         el(
           "div",
@@ -4544,7 +4952,7 @@ export function dashboardHtml(): string {
       return;
     }
 
-    if (state.view === "media") {
+    if (view.layout === "media-grid") {
       const cards = items.map((a, idx) => getOrCreateMediaCard(a, idx));
       const existingGrid = $listRoot.firstElementChild?.classList.contains("media-grid")
         ? $listRoot.firstElementChild
@@ -4563,19 +4971,19 @@ export function dashboardHtml(): string {
       return;
     }
 
-    if (state.view === "files") {
+    const buildRow = view.layout === "file-list"
+      ? buildFileRow
+      : view.layout === "mixed-list"
+        ? (a) => (a.category === "document" ? buildDocRow(a) : buildFileRow(a))
+        : buildDocRow;
+
+    if (view.groupBy === "none") {
       const fragment = document.createDocumentFragment();
-      for (const a of items) fragment.append(buildFileRow(a));
+      for (const a of items) fragment.append(buildRow(a));
       $listRoot.replaceChildren(fragment);
       return;
     }
 
-    if (state.view === "archived") {
-      const fragment = document.createDocumentFragment();
-      for (const a of items) fragment.append(a.category === "document" ? buildDocRow(a) : buildFileRow(a));
-      $listRoot.replaceChildren(fragment);
-      return;
-    }
 
     const buckets = new Map();
     for (const a of items) {
@@ -4594,7 +5002,7 @@ export function dashboardHtml(): string {
           el("span", { class: "bucket-count", text: String(group.length) })
         )
       );
-      for (const a of group) frag.appendChild(buildDocRow(a));
+      for (const a of group) frag.appendChild(buildRow(a));
     }
     $listRoot.replaceChildren(frag);
   }
@@ -4660,14 +5068,14 @@ export function dashboardHtml(): string {
   function renderAll() {
     renderSidebar();
     renderTokenChips();
-    renderMediaTabs();
+    renderSubTabs();
     renderMobileFilters();
     renderList();
   }
 
   // Event bindings
   document.getElementById("brandBtn").addEventListener("click", () => {
-    state.view = "documents";
+    state.view = DEFAULT_VIEW.id;
     state.projSearch = "";
     $projFilter.value = "";
     clearFilters();
@@ -5227,7 +5635,7 @@ export function dashboardHtml(): string {
     $searchClear.classList.toggle("visible", state.tokens.length > 0 || state.freeText.length > 0);
     openAc();
     renderList();
-    renderMediaTabs();
+    renderSubTabs();
   });
 
   $searchInput.addEventListener("keydown", (e) => {
@@ -5261,7 +5669,7 @@ export function dashboardHtml(): string {
       }
     }
     if (e.key === "Enter") {
-      const m = /^(project|host|type|agent|posted):\s*(.+)$/i.exec($searchInput.value.trim());
+      const m = /^(project|host|type|tag|agent|posted):\s*(.+)$/i.exec($searchInput.value.trim());
       if (m) {
         e.preventDefault();
         addToken(m[1], m[2]);
@@ -5308,6 +5716,13 @@ export function dashboardHtml(): string {
   }
 
   document.addEventListener("keydown", (e) => {
+    if (tagEditor.open) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeTagModal();
+      }
+      return;
+    }
     if (accountState.open) {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -5334,13 +5749,13 @@ export function dashboardHtml(): string {
   async function init() {
     const params = new URLSearchParams(location.search);
     const viewParam = params.get("view");
-    if (viewParam && ["documents", "review", "media", "files", "archived"].includes(viewParam)) {
+    if (viewParam && VIEWS.some((v) => v.id === viewParam)) {
       state.view = viewParam;
     }
     await loadArtifacts();
 
     const itemParam = params.get("item");
-    if (!state.sessionExpired && state.view === "media" && itemParam) {
+    if (!state.sessionExpired && currentView().layout === "media-grid" && itemParam) {
       if (!openLightbox(itemParam)) syncUrl();
     }
 

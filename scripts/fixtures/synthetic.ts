@@ -187,7 +187,7 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
         "",
       ].join("\n"),
     ),
-    ["--title", "Synthetic: Mermaid diagrams", "--type", "explainer"],
+    ["--title", "Synthetic: Mermaid diagrams", "--tag", "explainer"],
   );
 
   artifacts.push({ id: mermaid.id, note: "Markdown with Mermaid diagrams and a documented fence" });
@@ -200,7 +200,7 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
   const rollback = await publish(rollbackFile, [
     "--title",
     "Synthetic: rolled-back report",
-    "--type",
+    "--tag",
     "report",
   ]);
 
@@ -230,7 +230,7 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
         ].join("\n"),
       ),
     ),
-    ["--title", "Synthetic: shared review threads", "--type", "review", "--review", "shared"],
+    ["--title", "Synthetic: shared review threads", "--tag", "review,team", "--review", "shared"],
   );
 
   const batching = await reviewApi(threads, "POST", "/comments", AUTHOR_KEYS.ada, {
@@ -320,8 +320,6 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
       "off",
       "--title",
       "Synthetic: strict multi-file site",
-      "--type",
-      "other",
     ],
   );
 
@@ -332,7 +330,7 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
       "expired.html",
       page("Synthetic: expired plan", "<p>This plan expired shortly after it was published.</p>"),
     ),
-    ["--ttl", "15s", "--title", "Synthetic: expired plan", "--type", "plan"],
+    ["--ttl", "15s", "--title", "Synthetic: expired plan", "--tag", "plan"],
   );
 
   await reviewApi(expired, "POST", "/comments", AUTHOR_KEYS.ada, {

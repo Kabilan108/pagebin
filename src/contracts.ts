@@ -7,6 +7,7 @@ import {
   isValidPageNumber,
   normalizeCitationRect,
 } from "../shared/citations";
+import type { ArtifactAttributes } from "../shared/attributes";
 import { type ContentFile, validPath, FILE_COUNT_LIMIT } from "../shared/content";
 import {
   type DecisionControl,
@@ -22,6 +23,8 @@ import {
   REVIEW_LIMITS,
 } from "../shared/review";
 import { isAbsolute } from "node:path";
+
+export type { ArtifactAttributes };
 
 export interface ClientManifest {
   entrypoint: string;
@@ -110,18 +113,6 @@ export interface ListedArtifact extends ArtifactSharing {
   attributes: ArtifactAttributes;
 }
 
-export interface ArtifactAttributes {
-  title?: string;
-  project?: string;
-  repo?: string;
-  sourceHost?: string;
-  gitBranch?: string;
-  gitCommit?: string;
-  sourcePath?: string;
-  artifactType?: ArtifactType;
-  agent?: string;
-}
-
 export interface ArtifactDetailResponse extends ListedArtifact {
   manifest?: ClientManifest;
   updatedAt: string;
@@ -186,14 +177,6 @@ export interface ReceiptStore {
 }
 
 export type SandboxMode = "standard" | "strict";
-
-export type ArtifactType =
-  | "plan"
-  | "report"
-  | "review"
-  | "explainer"
-  | "implementation-log"
-  | "other";
 
 export interface ManifestResponse {
   manifest: ClientManifest;
@@ -360,17 +343,6 @@ function hasOptionalSharing(value: Record<string, unknown>): boolean {
   );
 }
 
-function isArtifactType(value: unknown): value is ArtifactType {
-  return (
-    value === "plan" ||
-    value === "report" ||
-    value === "review" ||
-    value === "explainer" ||
-    value === "implementation-log" ||
-    value === "other"
-  );
-}
-
 function isAttributes(value: unknown): value is ArtifactAttributes {
   if (!isObject(value)) return false;
 
@@ -387,7 +359,7 @@ function isAttributes(value: unknown): value is ArtifactAttributes {
 
   return (
     stringKeys.every((key) => value[key] === undefined || isString(value[key])) &&
-    (value.artifactType === undefined || isArtifactType(value.artifactType))
+    (value.tags === undefined || (Array.isArray(value.tags) && value.tags.every(isString)))
   );
 }
 

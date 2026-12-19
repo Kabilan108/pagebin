@@ -43,7 +43,8 @@ const METADATA_KEYS = new Set([
 // Capability fields: the AES-GCM sealed viewer token. Dropped outright.
 const METADATA_CAPABILITY_KEYS = new Set(["encryptedToken"]);
 
-// "status" is a legacy attribute that normalizeMetadata discards on read.
+// "status" is a legacy attribute that normalizeMetadata discards on read; "artifactType" is the
+// pre-tags attribute it folds into "tags".
 const ATTRIBUTE_KEYS = new Set([
   "title",
   "project",
@@ -53,6 +54,7 @@ const ATTRIBUTE_KEYS = new Set([
   "gitCommit",
   "sourcePath",
   "artifactType",
+  "tags",
   "agent",
   "status",
 ]);

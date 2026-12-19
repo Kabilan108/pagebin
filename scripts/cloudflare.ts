@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-export const ROOT = resolve(import.meta.dir, "..");
+// import.meta.url rather than Bun's import.meta.dir: scripts/migrate-tags.ts imports this under Node.
+export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 export const CLOUDFLARE_ENV_FILE = join(ROOT, ".env.cloudflare");
 

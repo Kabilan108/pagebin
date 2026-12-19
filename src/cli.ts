@@ -18,7 +18,6 @@ import {
   type PublishClaim,
   type ReceiptStore,
   type SandboxMode,
-  type ArtifactType,
   type ClientManifest,
   type ListedArtifact,
   parsePublishResponse,
@@ -56,6 +55,7 @@ import {
 } from "../shared/citations";
 import { prepareBundle, sendBundle, verifyBundle, type LocalBundle } from "./file-upload";
 import { FILE_LIMIT, filePathUrl } from "../shared/content";
+import { type TagEdit, applyTagEdit, normalizeTags, splitTagList } from "../shared/tags";
 import {
   REVIEW_LIMITS,
   formatReviewMarkdown,
@@ -94,24 +94,6 @@ const WATCH_LEASE_TTL_SECONDS = 90;
 const WATCH_LEASE_REFRESH_MS = 45_000;
 
 const WATCH_LEASE_REQUEST_TIMEOUT_MS = 2_000;
-
-const ARTIFACT_TYPES = [
-  "plan",
-  "report",
-  "review",
-  "explainer",
-  "implementation-log",
-  "other",
-] as const satisfies readonly ArtifactType[];
-
-const ARTIFACT_TYPE_ALIASES = new Map<string, ArtifactType>([
-  ["log", "implementation-log"],
-  ["impl-log", "implementation-log"],
-  ["implementation_log", "implementation-log"],
-  ["implementation", "implementation-log"],
-  ["audit", "report"],
-  ["benchmark", "report"],
-]);
 
 const CONFIG_KEYS = ["PAGEBIN_ENDPOINT", "PAGEBIN_PUBLISH_TOKEN"] as const;
 
@@ -169,6 +151,7 @@ interface UpdateOptions {
   visibility?: ArtifactVisibility | undefined;
   shareTtlSeconds?: number | null | undefined;
   archived?: boolean | undefined;
+  tagEdit?: TagEdit | undefined;
 }
 
 interface SharingRequest {
@@ -334,11 +317,10 @@ const ATTRIBUTE_FLAGS = {
   "--git-branch": "gitBranch",
   "--git-commit": "gitCommit",
   "--source-path": "sourcePath",
-  "--type": "artifactType",
   "--agent": "agent",
-} as const satisfies Record<string, keyof ArtifactAttributes>;
+} as const satisfies Record<string, Exclude<keyof ArtifactAttributes, "tags">>;
 
-const ATTRIBUTE_FLAG_KEYS = new Map<string, keyof ArtifactAttributes>(
+const ATTRIBUTE_FLAG_KEYS = new Map<string, Exclude<keyof ArtifactAttributes, "tags">>(
   Object.entries(ATTRIBUTE_FLAGS),
 );
 
@@ -858,6 +840,10 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
   let reissue = false;
   const sharing: SharingRequest = {};
   const attributes: ArtifactAttributes = {};
+  let setTags: string[] | null = null;
+  const addTags: string[] = [];
+  const removeTags: string[] = [];
+  let clearTags = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
@@ -896,6 +882,26 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
       }
 
       sharing.archived = archived;
+      continue;
+    }
+
+    if (arg === "--tag") {
+      setTags = [...(setTags ?? []), ...readTagFlag(args[++index], arg)];
+      continue;
+    }
+
+    if (arg === "--add-tag") {
+      addTags.push(...readTagFlag(args[++index], arg));
+      continue;
+    }
+
+    if (arg === "--remove-tag") {
+      removeTags.push(...readTagFlag(args[++index], arg));
+      continue;
+    }
+
+    if (arg === "--clear-tags") {
+      clearTags = true;
       continue;
     }
 
@@ -947,6 +953,7 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
 
   let targetValue = values[0];
   let filePath = values[1] ?? null;
+  const tagEdit = parseUpdateTagEdit(setTags, addTags, removeTags, clearTags);
 
   assertSharingRequest(sharing);
 
@@ -957,6 +964,7 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
     ...(reviewSetting?.reviewMode ? { reviewMode: reviewSetting.reviewMode } : {}),
     ...(reissue ? { reissue } : {}),
     ...sharing,
+    ...(tagEdit ? { tagEdit } : {}),
   };
 
   if (filePath) {
@@ -979,9 +987,16 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
     };
   }
 
-  if (!filePath && ttlSeconds === undefined && !reviewSetting && !reissue && !hasSharing) {
+  if (
+    !filePath &&
+    ttlSeconds === undefined &&
+    !reviewSetting &&
+    !reissue &&
+    !hasSharing &&
+    !tagEdit
+  ) {
     throw new CliError(
-      "update requires a file path, --ttl, --review, --reissue, --visibility, --share-ttl, --archive, --unarchive, or a combination.",
+      "update requires a file path, --ttl, --review, --reissue, --visibility, --share-ttl, --archive, --unarchive, a tag option, or a combination.",
     );
   }
 
@@ -1014,6 +1029,44 @@ function parseUpdateOptions(args: string[], env: NodeJS.ProcessEnv): UpdateOptio
     ...reviewOptions,
     ttlSeconds,
   };
+}
+
+// --tag and --clear-tags replace the whole list; --add-tag and --remove-tag edit the stored one.
+function parseUpdateTagEdit(
+  set: string[] | null,
+  add: string[],
+  remove: string[],
+  clear: boolean,
+): TagEdit | undefined {
+  const editing = add.length > 0 || remove.length > 0;
+
+  if (set && clear) {
+    throw new CliError("--tag and --clear-tags cannot be combined.");
+  }
+
+  if ((set || clear) && editing) {
+    throw new CliError(
+      `${set ? "--tag" : "--clear-tags"} replaces every tag; it cannot be combined with --add-tag or --remove-tag.`,
+    );
+  }
+
+  const edit: TagEdit | undefined = set
+    ? { set }
+    : clear
+      ? { set: [] }
+      : editing
+        ? { add, remove }
+        : undefined;
+
+  if (!edit) return undefined;
+
+  const checked = applyTagEdit([], edit);
+
+  if (!checked.ok) throw new CliError(checked.error);
+
+  return "set" in edit
+    ? { set: checked.tags }
+    : { add: checkedTags(add), remove: checkedTags(remove) };
 }
 
 function parseWatchOptions(args: string[], env: NodeJS.ProcessEnv): WatchOptions {
@@ -2086,45 +2139,43 @@ function parseArtifactAttributeOption(
 ): number | null {
   const arg = args[index];
 
+  if (arg === "--tag") {
+    attributes.tags = checkedTags([
+      ...(attributes.tags ?? []),
+      ...readTagFlag(args[index + 1], arg),
+    ]);
+
+    return index + 1;
+  }
+
   const key = arg ? ATTRIBUTE_FLAG_KEYS.get(arg) : undefined;
 
   if (!key || !arg) {
     return null;
   }
 
-  const value = requireValue(args[index + 1], arg);
-
-  if (key === "artifactType") {
-    attributes.artifactType = normalizeArtifactType(value);
-  } else {
-    attributes[key] = value;
-  }
+  attributes[key] = requireValue(args[index + 1], arg);
 
   return index + 1;
 }
 
-function isArtifactType(value: string): value is ArtifactType {
-  return ARTIFACT_TYPES.some((type) => type === value);
+// Tag flags take one name or a comma-separated list: --tag work --tag q3 equals --tag work,q3.
+function readTagFlag(value: string | undefined, flag: string): string[] {
+  const tags = splitTagList(requireValue(value, flag));
+
+  if (tags.length === 0) {
+    throw new CliError(`${flag} requires at least one tag name.`);
+  }
+
+  return tags;
 }
 
-function normalizeArtifactType(value: string): ArtifactType {
-  const normalized = value.toLowerCase();
+function checkedTags(values: string[]): string[] {
+  const result = normalizeTags(values);
 
-  if (isArtifactType(normalized)) {
-    return normalized;
-  }
+  if (!result.ok) throw new CliError(result.error);
 
-  const alias = ARTIFACT_TYPE_ALIASES.get(normalized);
-
-  if (alias) {
-    return alias;
-  }
-
-  console.error(
-    `Unknown --type value "${value}"; accepted types are ${ARTIFACT_TYPES.join(", ")}. Using other.`,
-  );
-
-  return "other";
+  return result.tags;
 }
 
 function parseVisibility(value: string): ArtifactVisibility {
@@ -2262,6 +2313,7 @@ async function publishArtifact(options: PublishOptions, output = true): Promise<
     options.filePath,
     options.attributes,
     options.inferMetadata,
+    true,
   );
 
   const absoluteFilePath = resolve(options.filePath);
@@ -2644,13 +2696,25 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
       ? await ownerCommentCount(resolvedOptions.endpoint, resolvedOptions.id, token)
       : 0;
 
-  const attributes = resolvedOptions.filePath
+  const resolvedAttributes = resolvedOptions.filePath
     ? await resolveArtifactAttributes(
         resolvedOptions.filePath,
         resolvedOptions.attributes,
         resolvedOptions.inferMetadata,
+        false,
       )
     : resolvedOptions.attributes;
+
+  const tagEdit = resolvedOptions.tagEdit;
+
+  const attributes =
+    resolvedOptions.filePath && tagEdit && "set" in tagEdit
+      ? { ...resolvedAttributes, tags: tagEdit.set }
+      : resolvedAttributes;
+
+  // The Worker applies add/remove edits to the stored tags in the same conditional write as the
+  // content, so a tag change made meanwhile is never overwritten by a stale list.
+  const tagDelta = tagEdit && "add" in tagEdit ? tagDeltaBody(tagEdit) : {};
 
   const existing = await findReceiptForArtifact(resolvedOptions.endpoint, resolvedOptions.id);
   const assets = resolvedOptions.assets ?? existing?.assets ?? [];
@@ -2681,6 +2745,7 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
       ...(resolvedOptions.review !== undefined ? { review: resolvedOptions.review } : {}),
       ...(resolvedOptions.reviewMode ? { reviewMode: resolvedOptions.reviewMode } : {}),
       ...(resolvedOptions.reissue ? { reissue: true } : {}),
+      ...tagDelta,
       ttlSeconds: resolvedOptions.ttlSeconds,
       ...updateSharingFields(resolvedOptions),
     });
@@ -2702,6 +2767,10 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
     }
 
     setArtifactAttributes(upload.form, attributes);
+
+    for (const [key, tags] of Object.entries(tagDelta)) {
+      upload.form.set(key, JSON.stringify(tags));
+    }
 
     if (resolvedOptions.ttlSeconds !== undefined) {
       upload.form.set(
@@ -2750,6 +2819,7 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
           ...(resolvedOptions.reviewMode ? { reviewMode: resolvedOptions.reviewMode } : {}),
           ...(resolvedOptions.reissue ? { reissue: true } : {}),
           ...updateSharingFields(resolvedOptions),
+          ...tagEditBody(resolvedOptions.tagEdit),
         }),
       },
     );
@@ -2855,6 +2925,28 @@ async function updateArtifact(options: UpdateOptions, output = true): Promise<Up
   console.log(resolvedOptions.url ?? payload.id);
 
   return payload;
+}
+
+function tagEditBody(
+  edit: TagEdit | undefined,
+): { tags: string[] } | { addTags?: string[]; removeTags?: string[] } {
+  if (!edit) return {};
+
+  if ("set" in edit) return { tags: edit.set };
+
+  return tagDeltaBody(edit);
+}
+
+interface TagDeltaBody {
+  addTags?: string[];
+  removeTags?: string[];
+}
+
+function tagDeltaBody(edit: { add: string[]; remove: string[] }): TagDeltaBody {
+  return {
+    ...(edit.add.length > 0 ? { addTags: edit.add } : {}),
+    ...(edit.remove.length > 0 ? { removeTags: edit.remove } : {}),
+  };
 }
 
 const SHARED_REVIEW_NOTICE =
@@ -3228,10 +3320,12 @@ function setArtifactAttributes(form: FormData, attributes: ArtifactAttributes): 
   }
 }
 
+// Tags are inferred only on publish: an update must not overwrite tags the owner has since edited.
 async function resolveArtifactAttributes(
   filePath: string,
   overrides: ArtifactAttributes,
   inferMetadata: boolean,
+  inferTags: boolean,
 ): Promise<ArtifactAttributes> {
   if (!inferMetadata) {
     return overrides;
@@ -3239,10 +3333,11 @@ async function resolveArtifactAttributes(
 
   const absolutePath = resolve(filePath);
   const repositoryRoot = runGit(dirname(absolutePath), ["rev-parse", "--show-toplevel"]);
+  const inferredTags = inferTags ? inferArtifactTags(absolutePath) : [];
 
   const inferred: ArtifactAttributes = {
     sourceHost: hostname(),
-    artifactType: inferArtifactType(absolutePath),
+    ...(inferredTags.length > 0 ? { tags: inferredTags } : {}),
   };
 
   const title = await inferArtifactTitle(absolutePath);
@@ -3327,30 +3422,31 @@ async function inferArtifactTitle(filePath: string): Promise<string | undefined>
     : undefined;
 }
 
-function inferArtifactType(filePath: string): ArtifactType {
+// Explicit --tag values replace these, the same way --title replaces an inferred title.
+function inferArtifactTags(filePath: string): string[] {
   const value = filePath.toLowerCase();
 
   if (value.includes("implementation-log") || value.includes("implementation_log")) {
-    return "implementation-log";
+    return ["implementation-log"];
   }
 
   if (value.includes("review")) {
-    return "review";
+    return ["review"];
   }
 
   if (value.includes("explainer") || value.includes("explanation")) {
-    return "explainer";
+    return ["explainer"];
   }
 
   if (value.includes("report") || value.includes("audit")) {
-    return "report";
+    return ["report"];
   }
 
   if (value.includes("plan")) {
-    return "plan";
+    return ["plan"];
   }
 
-  return "other";
+  return [];
 }
 
 export function sanitizeRepositoryRemote(value: string): string {
@@ -4954,11 +5050,20 @@ const METADATA_HELP = `Metadata options (publish, update with a file, watch <fil
   --git-branch NAME    Branch. Inferred from git.
   --git-commit SHA     Commit. Inferred from git.
   --source-path PATH   Source path relative to the repository. Inferred from git.
-  --type TYPE          plan, report, review, explainer, implementation-log, or other. Aliases: log,
-                       impl-log, implementation_log, implementation (implementation-log); audit,
-                       benchmark (report).
+  --tag NAME           Tags. Repeat or pass a comma-separated list; names are lowercase a-z, 0-9,
+                       "-" and "_". Publish and watch infer one tag from the filename (plan, report,
+                       review, explainer, implementation-log); --tag replaces it. On update, --tag
+                       replaces every stored tag (see Tags).
   --agent NAME         Coding agent that wrote it. Inferred from the agent environment.
   --no-infer           Turns off inference; only the flags you pass are stored.`;
+
+const TAG_HELP = `Tags (update; no file needed):
+  --tag NAME           Replaces every tag with the given ones. Repeat or pass a comma-separated list.
+  --add-tag NAME       Adds tags and keeps the rest.
+  --remove-tag NAME    Removes tags and keeps the rest; combines with --add-tag.
+  --clear-tags         Removes every tag.
+  The Worker applies --add-tag and --remove-tag to the stored list, so a tag added elsewhere in the
+  meantime survives. An update leaves tags alone unless one of these is given.`;
 
 const ACCESS_HELP = `Access options:
   --visibility link    Default. Anyone holding the viewer URL can open the artifact.
@@ -5026,6 +5131,7 @@ Examples:
   pagebin publish /abs/index.html --assets /abs/pictures --verify --json
   pagebin publish /abs/notes.md --visibility owner
   pagebin publish /abs/preview.html --share-ttl 3d
+  pagebin publish /abs/notes.md --tag research,q3 --visibility owner
 `;
     case "list":
       return `pagebin list
@@ -5062,7 +5168,7 @@ Example:
     case "update":
       return `pagebin update
 
-Replaces content, or changes expiry, review, visibility, or archive settings. The viewer URL stays
+Replaces content, or changes expiry, review, tags, visibility, or archive settings. The viewer URL stays
 the same unless the update revokes link access: --reissue, switching a link artifact to owner,
 or archiving a link artifact all mint a new URL and save it in the local receipt.
 
@@ -5094,6 +5200,8 @@ Options:
   --endpoint URL       Worker endpoint. Inferred from viewer_url when omitted.
   -h, --help           Show this help.
 
+${TAG_HELP}
+
 ${METADATA_HELP}
 
 ${ASSET_HELP}
@@ -5104,6 +5212,7 @@ Examples:
   pagebin update /abs/report.html --visibility owner
   pagebin update AbCdEfGhIjKlMnOp --visibility link --share-ttl 7d
   pagebin update AbCdEfGhIjKlMnOp --archive
+  pagebin update AbCdEfGhIjKlMnOp --add-tag q3 --remove-tag draft --visibility owner
 `;
     case "watch":
       return `pagebin watch
@@ -5325,7 +5434,7 @@ never publish credentials or secrets.
 
 Usage:
   pagebin publish <file> [--ttl 7d] [--sandbox standard|strict] [--review owner|shared|off] [--no-review] [--visibility link|owner] [--share-ttl 7d] [--verify] [--force-new] [--assets DIR] [metadata options] [--json]
-  pagebin update <file|artifact_id|viewer_url> [file] [--ttl 7d|never] [--review MODE] [--reissue] [--visibility link|owner] [--share-ttl 7d|never] [--archive|--unarchive] [--assets DIR] [--json]
+  pagebin update <file|artifact_id|viewer_url> [file] [--ttl 7d|never] [--review MODE] [--reissue] [tag options] [--visibility link|owner] [--share-ttl 7d|never] [--archive|--unarchive] [--assets DIR] [--json]
   pagebin watch <file> [artifact_id|viewer_url] [--visibility link|owner] [--share-ttl 7d] [--json]
   pagebin verify <artifact_id|viewer_url> <file> [--json]
   pagebin versions <target> [--json]
@@ -5357,6 +5466,12 @@ Lifetime and access:
   --share-ttl 7d       Link access ends after this long; the artifact stays, owner only.
   --archive            (update) Moves it to the dashboard's Archived view and makes it owner only.
   Switching a link artifact to owner, or archiving it, mints a new URL and revokes the old one.
+
+Tags:
+  --tag NAME           (publish, watch) Replaces the inferred tag. (update) Replaces every tag.
+  --add-tag NAME       (update) Adds tags and keeps the rest. --remove-tag NAME removes them.
+  --clear-tags         (update) Removes every tag.
+  The dashboard filters by tag:NAME and type:docs|html|pdf|media|image|video|audio|files.
 
 Publishing:
   --force-new          (publish) Creates a second artifact even though the file has a receipt.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.0 - 2026-12-22
+
+- Removed `--as` from `pagebin review reply` and `pagebin review resolve`. The publisher API rejects `authorName` on both routes. Existing and new publisher replies appear as **Agent** with a blue bot avatar. Browser reviewers keep their chosen names. Use `--author Agent` to filter by name.
+- Click the quote, comment, or resolution preview to expand a resolved thread. Use **Collapse** to close it again.
+- The comment editor stays on screen as it grows or the document scrolls. Each comment's actions now sit above its replies.
+
 ## 0.16.0 - 2026-12-18
 
 - Replaced `--type` / `artifactType` with freeform tags: `--tag` on `pagebin publish`, and `--tag`, `--add-tag`, `--remove-tag`, `--clear-tags` on `pagebin update`. The dashboard edits tags through `PATCH /api/dashboard/artifacts/:id/tags` and an Edit tags dialog, and reads a new `_index/dashboard-v2.json` index. `scripts/migrate-tags.ts` backfills tags into existing metadata.

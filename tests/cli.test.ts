@@ -3835,6 +3835,8 @@ describe("sharing options", () => {
     try {
       await waitFor(() => firstForm !== null);
       await waitFor(async () => (await readFile(statePath, "utf8")).includes("rotated-token"));
+      // The receipt is saved before stdout is written. The first lease request follows both.
+      await waitFor(() => requests.includes("POST /api/artifacts/artifact-id-1234/watch-lease"));
     } finally {
       proc.kill("SIGTERM");
       await proc.exited;

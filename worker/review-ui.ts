@@ -214,6 +214,7 @@ body:has(.pb-composer:not([hidden]),.pb-popover:not([hidden])) .pb-fab{display:n
 .pb-author .you{font-weight:500;color:var(--pb-faint)}
 .pb-avatar{--a:var(--pb-muted);flex-shrink:0;width:18px;height:18px;border-radius:50%;display:inline-grid;place-items:center;font:650 8.5px/1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.02em;color:var(--a);background:color-mix(in srgb,var(--a) 16%,var(--pb-panel));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--a) 40%,transparent)}
 .pb-avatar.publisher{color:var(--pb-panel);background:var(--pb-accent);box-shadow:none}
+.pb-avatar.publisher svg{width:100%;height:100%;stroke:currentColor;stroke-linecap:round}
 .pb-replies{display:flex;flex-direction:column;gap:9px;padding:2px 0 2px 10px;border-left:2px solid var(--pb-line)}
 .pb-reply{display:flex;flex-direction:column;gap:3px}
 .pb-reply .rhead{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--pb-faint);min-height:20px;flex-wrap:wrap}
@@ -682,6 +683,7 @@ const VIEWER_SCRIPT = `
   const ICON_DETACHED = '<svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/><path d="M4 4l16 16"/></svg>';
   const ICON_ROUTE = '<svg viewBox="0 0 24 24"><path d="M10 4 8 20M16 4l-2 16M4 9h16M3 15h16"/></svg>';
   const ICON_GENERAL = '<svg viewBox="0 0 24 24"><path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5M10 13h6M10 17h4"/></svg>';
+  const ICON_AGENT = '<svg viewBox="0 0 20 20"><path d="M9.5 5.8l2 3.2" stroke-width="2.8"/><path d="M14 3.5l2 3.2" stroke-width="2.2"/></svg>';
 
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
   const repliesLabel = (n) => (n === 1 ? "1 reply" : n + " replies");
@@ -1058,9 +1060,13 @@ const VIEWER_SCRIPT = `
     const dot = document.createElement("span");
     dot.className = "pb-avatar";
     dot.setAttribute("aria-hidden", "true");
-    dot.textContent = initials(author.name);
-    if (author.kind === "publisher") dot.classList.add("publisher");
-    else dot.style.setProperty("--a", "var(--pb-a" + (colors.get(reviewerKey(author)) ?? 0) + ")");
+    if (author.kind === "publisher") {
+      dot.classList.add("publisher");
+      dot.innerHTML = ICON_AGENT;
+    } else {
+      dot.textContent = initials(author.name);
+      dot.style.setProperty("--a", "var(--pb-a" + (colors.get(reviewerKey(author)) ?? 0) + ")");
+    }
     return dot;
   }
 

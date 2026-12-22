@@ -59,13 +59,13 @@ html,body{height:100%;height:100dvh;overflow:hidden;overscroll-behavior:none;bac
 .pb-affordance:hover{background:var(--pb-accent)}
 .pb-review .pb-affordance:focus-visible{outline-offset:3px}
 @keyframes pbrise{from{opacity:0;translate:0 4px}to{opacity:1}}
-.pb-composer{position:fixed;z-index:20;width:min(380px,calc(100vw - 24px));background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:10px;box-shadow:var(--pb-shadow);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;color:var(--pb-text);display:flex;flex-direction:column;animation:pbrise .18s ease-out}
+.pb-composer{position:fixed;bottom:var(--pb-float-bottom,auto);max-height:var(--pb-float-room,none);z-index:20;width:min(380px,calc(100vw - 24px));background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:10px;box-shadow:var(--pb-shadow);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;color:var(--pb-text);display:flex;flex-direction:column;animation:pbrise .18s ease-out}
 .pb-quote{margin:12px 14px 0;padding:2px 0 2px 10px;border-left:2px solid var(--pb-accent);color:var(--pb-muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 .pb-quote::before{content:'\\201C'}.pb-quote::after{content:'\\201D'}
 .pb-composer textarea,.pb-card textarea{margin:14px 14px 0;padding:0;border:none;border-radius:0;background:none;color:var(--pb-text);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;resize:none;min-height:2.9em;max-height:40vh;field-sizing:content}
 .pb-composer textarea::placeholder{color:var(--pb-faint)}
 .pb-composer textarea:focus,.pb-card textarea:focus{outline:none}
-.pb-composer-foot,.pb-card-editfoot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 14px 12px}
+.pb-composer-foot,.pb-card-editfoot{flex-shrink:0;display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 14px 12px}
 .pb-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--pb-faint);font-size:11px;white-space:nowrap}
 .pb-hint kbd{font:inherit;color:var(--pb-muted)}
 .pb-btn{font:500 12px/1 ui-sans-serif,system-ui,sans-serif;padding:7px 10px;border-radius:5px;border:1px solid var(--pb-line-strong);background:var(--pb-elevated);color:var(--pb-muted);cursor:pointer}
@@ -161,7 +161,7 @@ button.pb-quote:disabled{cursor:default;color:var(--pb-muted)}
 .pb-card .edit{display:flex;flex-direction:column;gap:8px}
 .pb-card textarea{margin:0}
 .pb-card-editfoot{padding:0}
-.pb-popover{position:fixed;z-index:20;width:min(360px,calc(100vw - 24px));max-height:min(420px,60vh);overflow-y:auto;overscroll-behavior:contain;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:10px;box-shadow:var(--pb-shadow);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;color:var(--pb-text);animation:pbrise .18s ease-out}
+.pb-popover{position:fixed;bottom:var(--pb-float-bottom,auto);z-index:20;width:min(360px,calc(100vw - 24px));max-height:min(420px,60vh,var(--pb-float-room,100vh));overflow-y:auto;overscroll-behavior:contain;background:var(--pb-panel);border:1px solid var(--pb-line);border-radius:10px;box-shadow:var(--pb-shadow);font:13px/1.45 ui-sans-serif,system-ui,sans-serif;color:var(--pb-text);animation:pbrise .18s ease-out}
 .pb-popover .pb-card{border:none;border-radius:10px;padding:12px 14px 8px}
 .pb-popover .pb-card:focus-visible{outline:none}
 .pb-panel-foot{border-top:1px solid var(--pb-line);padding:10px 12px;display:flex;align-items:center;gap:8px;flex-shrink:0}
@@ -229,7 +229,7 @@ body:has(.pb-composer:not([hidden]),.pb-popover:not([hidden])) .pb-fab{display:n
 .pb-card .pb-form textarea,.pb-general textarea{resize:none;min-height:2.6em;max-height:30vh;field-sizing:content}
 .pb-form .pb-name:focus,.pb-card .pb-form textarea:focus,.pb-card .pb-form input:focus,.pb-general textarea:focus{outline:none;border-color:var(--pb-accent)}
 .pb-form textarea::placeholder,.pb-form input::placeholder{color:var(--pb-muted)}
-.pb-composer .pb-name{margin:12px 14px 0;width:auto}
+.pb-composer .pb-name{flex-shrink:0;margin:12px 14px 0;width:auto}
 .pb-form .ffoot{display:flex;align-items:center;justify-content:flex-end;gap:6px}
 .pb-form .ffoot .pb-btn{padding:5px 10px}
 .pb-general{margin:10px 12px 0;padding:10px 12px;background:var(--pb-card);border:1px solid var(--pb-line-strong);border-radius:8px;flex-shrink:0}
@@ -318,7 +318,7 @@ ${nameInput("pb-composer-name")}
 </div>
 <div class="pb-popover pb-review" id="pb-popover" hidden role="dialog" aria-label="Comment"></div>
 <template id="pb-tpl-decision"><article class="pb-drow" role="listitem" tabindex="-1"><button class="q" type="button" title="Jump to this decision"></button><div class="answer"></div><div class="dnote" hidden></div><div class="meta"><span class="pb-chip"></span><span class="state saving"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="keep" type="button" title="Confirm the recommended answer">Keep recommendation</button><button class="pb-ib" data-act="jump-decision" type="button" title="Jump to this decision" aria-label="Jump to this decision">${arrow}</button></span></div></article></template>
-<template id="pb-tpl-card"><article class="pb-card" role="listitem" tabindex="-1"><div class="pb-by" hidden></div><div class="pb-tag" hidden></div><button class="pb-quote" type="button" title="Jump to this text"></button><div class="body"></div><div class="edit" hidden><textarea rows="2" maxlength="${limit}" aria-label="Edit comment"></textarea><div class="pb-card-editfoot">${modHint}<button class="pb-btn quiet" data-act="edit-cancel" type="button">Cancel</button><button class="pb-btn primary" data-act="edit-save" type="button">Save</button></div></div><div class="pb-resnote" hidden></div><div class="pb-replies" hidden></div><div class="meta"><span class="pb-open-label">Open</span><span class="when"></span><span class="state"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="expand" type="button" hidden>Show</button><button class="pb-ib" data-act="reply" type="button" title="Reply to this comment" aria-label="Reply to this comment" hidden>${REPLY_ICON}</button><button class="pb-ib" data-act="reopen" type="button" title="Reopen comment" aria-label="Reopen comment" hidden>${REOPEN_ICON}</button><button class="pb-ib text" data-act="retry" type="button" title="Save this comment again" hidden>Retry</button><button class="pb-ib text danger" data-act="discard" type="button" title="Drop this unsaved comment" hidden>Discard</button><button class="pb-ib" data-act="jump" type="button" title="Jump to anchor" aria-label="Jump to anchor">${arrow}</button><button class="pb-ib" data-act="edit" type="button" title="Edit comment" aria-label="Edit comment">${EDIT_ICON}</button><button class="pb-ib danger" data-act="delete" type="button" title="Delete comment" aria-label="Delete comment">${DELETE_ICON}</button></span></div><div class="pb-slot"></div></article></template>
+<template id="pb-tpl-card"><article class="pb-card" role="listitem" tabindex="-1"><div class="pb-by" hidden></div><div class="pb-tag" hidden></div><button class="pb-quote" type="button" title="Jump to this text"></button><div class="body"></div><div class="edit" hidden><textarea rows="2" maxlength="${limit}" aria-label="Edit comment"></textarea><div class="pb-card-editfoot">${modHint}<button class="pb-btn quiet" data-act="edit-cancel" type="button">Cancel</button><button class="pb-btn primary" data-act="edit-save" type="button">Save</button></div></div><div class="pb-resnote" hidden></div><div class="meta"><span class="pb-open-label">Open</span><span class="when"></span><span class="state"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="expand" type="button" hidden>Show</button><button class="pb-ib" data-act="reply" type="button" title="Reply to this comment" aria-label="Reply to this comment" hidden>${REPLY_ICON}</button><button class="pb-ib" data-act="reopen" type="button" title="Reopen comment" aria-label="Reopen comment" hidden>${REOPEN_ICON}</button><button class="pb-ib text" data-act="retry" type="button" title="Save this comment again" hidden>Retry</button><button class="pb-ib text danger" data-act="discard" type="button" title="Drop this unsaved comment" hidden>Discard</button><button class="pb-ib" data-act="jump" type="button" title="Jump to anchor" aria-label="Jump to anchor">${arrow}</button><button class="pb-ib" data-act="edit" type="button" title="Edit comment" aria-label="Edit comment">${EDIT_ICON}</button><button class="pb-ib danger" data-act="delete" type="button" title="Delete comment" aria-label="Delete comment">${DELETE_ICON}</button></span></div><div class="pb-replies" hidden></div><div class="pb-slot"></div></article></template>
 <script type="application/json" id="pb-review-config">${reviewConfigJson(config)}</script>
 <script>${reviewViewerScript()}</script>`;
 }
@@ -593,6 +593,8 @@ const VIEWER_SCRIPT = `
   const UNDO_MS = 6000;
   const DECISION_SAVE_DELAY_MS = 400;
   const PANEL_MIN = 340;
+  const FLOAT_MIN_ROOM = 220;
+  const FLOAT_MAX_WANTED = 420;
   const POLL_OPEN_MS = 12000;
   const POLL_CLOSED_MS = 30000;
   const PALETTE_SIZE = 8;
@@ -1241,6 +1243,14 @@ const VIEWER_SCRIPT = `
   }
 
   // ---- composer ----
+  let composerBelow = null;
+
+  // Follows the draft's text as the document scrolls. It stays on one side of the text while it
+  // fits there, and waits at the edge of the screen when the text scrolls out of view.
+  function placeComposer() {
+    composerBelow = positionFloating(composer, state.draft, composerBelow);
+  }
+
   function openComposer(sel, body) {
     closePopover();
     state.draft = sel;
@@ -1252,28 +1262,48 @@ const VIEWER_SCRIPT = `
     composerName.value = "";
     syncForm(composer);
     composer.hidden = false;
-    positionFloating(composer, sel);
+    composerBelow = null;
+    placeComposer();
     (needsName() ? composerName : composerText).focus();
   }
 
-  // Places a floating card under the anchored text, or above it when there is no room below.
-  function positionFloating(el, sel) {
+  // Places a floating card under the anchored text, or above it when there is more room there.
+  // The card keeps its edge nearest the text and is capped to the room on that side, so it can
+  // grow while the reader types without leaving the screen. Returns whether it went below;
+  // passing that back as wasBelow keeps the side until its room runs out.
+  function positionFloating(el, sel, wasBelow = null) {
     if (mobile()) {
       el.style.left = el.style.top = "";
-      return;
+      el.style.removeProperty("--pb-float-bottom");
+      el.style.removeProperty("--pb-float-room");
+      return null;
     }
     const box = frame.getBoundingClientRect();
     const w = el.offsetWidth;
-    const h = el.offsetHeight;
+    const minTop = 44;
+    const maxBottom = window.innerHeight - 12;
     let left = Math.max(12, box.right - w - 16);
-    let top = Math.max(44, box.bottom - h - 16);
+    let top = minTop;
+    let bottom = Math.min(box.bottom - 16, maxBottom);
+    let below = false;
     if (sel.rect) {
       left = Math.min(Math.max(box.left + sel.rect.left, 12), window.innerWidth - w - 12);
       top = box.top + sel.rect.bottom + 10;
-      if (top + h > window.innerHeight - 12) top = Math.max(44, box.top + sel.rect.top - h - 10);
+      bottom = box.top + sel.rect.top - 10;
+      const wanted = Math.min(Math.max(el.scrollHeight, FLOAT_MIN_ROOM), FLOAT_MAX_WANTED);
+      const roomBelow = maxBottom - top;
+      const roomAbove = bottom - minTop;
+      const keepsSide = wasBelow !== null && (wasBelow ? roomBelow : roomAbove) >= FLOAT_MIN_ROOM;
+      below = keepsSide ? wasBelow : roomBelow >= Math.min(wanted, roomAbove);
     }
+    // Text that fills the screen leaves no room on either side, so the card overlaps it.
+    top = Math.max(minTop, Math.min(top, maxBottom - FLOAT_MIN_ROOM));
+    bottom = Math.min(maxBottom, Math.max(bottom, minTop + FLOAT_MIN_ROOM));
     el.style.left = left + "px";
-    el.style.top = top + "px";
+    el.style.top = below ? top + "px" : "";
+    el.style.setProperty("--pb-float-bottom", below ? "auto" : window.innerHeight - bottom + "px");
+    el.style.setProperty("--pb-float-room", (below ? maxBottom - top : bottom - minTop) + "px");
+    return below;
   }
 
   function closeComposer(discard) {
@@ -2319,13 +2349,7 @@ const VIEWER_SCRIPT = `
       case "pb:selection": {
         if (!state.frameIsEntry) break;
         const sel = parseSelection(msg);
-        if (!composer.hidden) {
-          if (sel && state.draft && sel.anchor.quote === state.draft.anchor.quote) {
-            state.draft = { ...state.draft, rect: sel.rect, end: sel.end };
-            positionFloating(composer, state.draft);
-          }
-          break;
-        }
+        if (!composer.hidden) break;
         if (sel) dismissPopover();
         state.selection = sel;
         if (sel) placeAffordance(sel);
@@ -2376,6 +2400,13 @@ const VIEWER_SCRIPT = `
         const ids = Array.isArray(msg.ids) && msg.ids.length ? msg.ids.filter(isString) : isString(msg.id) ? [msg.id] : [];
         if (ids.length && msg.rect) openPopover(ids, msg.rect, msg.end || null);
         else dismissPopover();
+        break;
+      }
+      case "pb:draft-rect": {
+        if (!state.frameIsEntry || !state.draft || !msg.rect) break;
+        state.draft.rect = msg.rect;
+        state.draft.end = msg.end || null;
+        placeComposer();
         break;
       }
       case "pb:active-rect": {
@@ -2680,7 +2711,7 @@ const VIEWER_SCRIPT = `
   });
 
   window.addEventListener("resize", () => {
-    if (state.draft) positionFloating(composer, state.draft);
+    if (state.draft) placeComposer();
     if (state.popover) positionFloating(popover, state.popover);
     if ((!affordance.hidden || fab.classList.contains("selecting")) && state.selection) placeAffordance(state.selection);
   });

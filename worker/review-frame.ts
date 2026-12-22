@@ -607,6 +607,11 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     post({ type: "pb:active-rect", id: activeId, ...box, visible });
   }
 
+  function announceDraftRect() {
+    const box = marksRect([...document.querySelectorAll("mark[data-pb-draft]")]);
+    if (box) post({ type: "pb:draft-rect", ...box });
+  }
+
   function applyDraft(anchor) {
     quietly(() => {
       const parents = new Set();
@@ -624,6 +629,7 @@ const REVIEW_FRAME_SCRIPT_BODY = `
     if (!anchor) return;
     const sel = document.getSelection();
     if (sel) sel.removeAllRanges();
+    announceDraftRect();
   }
 
   function emphasise(elements) {
@@ -922,6 +928,7 @@ const REVIEW_FRAME_SCRIPT_BODY = `
       const current = currentSelection();
       if (current) post({ type: "pb:selection", ...current });
       announceActiveRect();
+      announceDraftRect();
     });
   }
 

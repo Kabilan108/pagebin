@@ -1597,6 +1597,13 @@ describe.skipIf(!CHROME)("review in a browser", () => {
     await page.waitFor(
       `${cardOf(sarahs.id)}?.querySelector('.pb-reply .body')?.textContent === "Seconded."`,
     );
+
+    // Below the replies, the comment's own Edit button would read as the last reply's.
+    expect(
+      await page.evaluate<boolean>(
+        `${cardOf(sarahs.id)}.querySelector('.meta').getBoundingClientRect().bottom <= ${cardOf(sarahs.id)}.querySelector('.pb-replies').getBoundingClientRect().top`,
+      ),
+    ).toBe(true);
     expect(await page.evaluate<string[]>(visibleActions(sarahs.id))).toEqual([
       "reply",
       "jump",
@@ -1782,6 +1789,169 @@ describe.skipIf(!CHROME)("review in a browser", () => {
     expect(last?.action).toBe("reopened");
     expect(last?.body).toBe("Still unclear.");
     expect(last?.author?.name).toBe("Sarah");
+
+    await page.close();
+  }, 60000);
+
+  test("keeps a growing composer and reply box on screen beside the anchored text", async () => {
+    const lines = Array.from({ length: 12 }, (_, i) => `<p id="p${i}">Paragraph ${i} text.</p>`);
+
+    const published = await publishHtml(
+      served.env,
+      "standard",
+      `<!doctype html><html><head><style>body{margin:0}p{height:60px;margin:0}</style></head><body>${lines.join("")}</body></html>`,
+      "owner",
+    );
+
+    const page = await browser.open(published.url);
+    const frame = await page.frameWorld();
+    const longText = Array.from({ length: 80 }, (_, i) => `Line ${i}`).join("\n");
+
+    const layoutOf = (host: string, field: string): string => `(() => {
+      const box = document.querySelector(${JSON.stringify(host)}).getBoundingClientRect();
+      const area = document.querySelector(${JSON.stringify(field)});
+      const foot = area.parentElement.querySelector("[data-submit]").getBoundingClientRect();
+      return {
+        top: box.top,
+        bottom: box.bottom,
+        submitBottom: foot.bottom,
+        viewport: innerHeight,
+        frameTop: document.querySelector("iframe").getBoundingClientRect().top,
+        areaHeight: area.clientHeight,
+        scrolls: area.scrollHeight > area.clientHeight,
+      };
+    })()`;
+
+    interface Layout {
+      top: number;
+      bottom: number;
+      submitBottom: number;
+      viewport: number;
+      frameTop: number;
+      areaHeight: number;
+      scrolls: boolean;
+    }
+
+    const composerLayout = layoutOf("#pb-composer", "#pb-composer-text");
+
+    for (const index of [0, 6, 11]) {
+      await page.evaluate(
+        `(() => {
+          const range = document.createRange();
+          range.selectNodeContents(document.getElementById("p${index}"));
+          getSelection().removeAllRanges();
+          getSelection().addRange(range);
+          return true;
+        })()`,
+        frame,
+      );
+      await page.waitFor("!document.getElementById('pb-affordance').hidden");
+      await page.evaluate("document.getElementById('pb-affordance').click(); true");
+      await page.evaluate(setInput("#pb-composer-text", longText));
+
+      const layout = await page.evaluate<Layout>(composerLayout);
+
+      const quote = await page.evaluate<{ top: number; bottom: number }>(
+        "(() => { const r = document.querySelector('mark[data-pb-draft]').getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; })()",
+        frame,
+      );
+
+      expect(layout.top).toBeGreaterThanOrEqual(44);
+      expect(layout.bottom).toBeLessThanOrEqual(layout.viewport);
+      expect(layout.submitBottom).toBeLessThanOrEqual(layout.bottom);
+      expect(layout.scrolls).toBe(true);
+      expect(layout.areaHeight).toBeGreaterThan(100);
+      expect(
+        layout.top >= layout.frameTop + quote.bottom ||
+          layout.bottom <= layout.frameTop + quote.top,
+      ).toBe(true);
+
+      if (index < 11) {
+        await page.evaluate("document.getElementById('pb-composer-cancel').click(); true");
+      }
+    }
+
+    await page.evaluate(setInput("#pb-composer-text", "Short note."));
+    await page.evaluate("document.getElementById('pb-composer-save').click(); true");
+    await page.waitFor(`${text(".pb-toast")} === "Comment saved"`);
+    await page.waitFor("!!document.querySelector('mark[data-pb-id]')", frame);
+    await page.evaluate("document.querySelector('mark[data-pb-id]').click(); true", frame);
+    await page.waitFor("!document.getElementById('pb-popover').hidden");
+    await page.evaluate("document.querySelector('#pb-popover [data-act=\"edit\"]').click(); true");
+    await page.evaluate(setInput("#pb-popover .edit textarea", longText));
+
+    const popover = await page.evaluate<{ top: number; bottom: number; viewport: number }>(
+      "(() => { const r = document.getElementById('pb-popover').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, viewport: innerHeight }; })()",
+    );
+
+    expect(popover.top).toBeGreaterThanOrEqual(44);
+    expect(popover.bottom).toBeLessThanOrEqual(popover.viewport);
+
+    await page.close();
+  }, 60000);
+
+  test("moves the composer with its text and holds it at the screen edge when the text leaves", async () => {
+    const lines = Array.from({ length: 60 }, (_, i) => `<p id="p${i}">Paragraph ${i} text.</p>`);
+
+    const published = await publishHtml(
+      served.env,
+      "standard",
+      `<!doctype html><html><head><style>body{margin:0}p{height:60px;margin:0}</style></head><body>${lines.join("")}</body></html>`,
+      "owner",
+    );
+
+    const page = await browser.open(published.url);
+    const frame = await page.frameWorld();
+
+    await page.evaluate(
+      `(() => {
+        scrollTo(0, 1200);
+        const range = document.createRange();
+        range.selectNodeContents(document.getElementById("p25"));
+        getSelection().addRange(range);
+        return true;
+      })()`,
+      frame,
+    );
+    await page.waitFor("!document.getElementById('pb-affordance').hidden");
+    await page.evaluate("document.getElementById('pb-affordance').click(); true");
+    await page.evaluate(setInput("#pb-composer-text", "Half-written"));
+    await page.waitFor("document.getElementById('pb-composer').getAnimations().length === 0");
+
+    const composerBox =
+      "(() => { const r = document.getElementById('pb-composer').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, viewport: innerHeight }; })()";
+
+    const scrollTo = async (
+      y: number,
+    ): Promise<{ top: number; bottom: number; viewport: number }> => {
+      await page.evaluate(
+        `new Promise((resolve) => { scrollTo(0, ${y}); requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 50))); })`,
+        frame,
+      );
+
+      return page.evaluate(composerBox);
+    };
+
+    const start = await scrollTo(1201);
+    const moved = await scrollTo(1301);
+
+    expect(Math.round(start.top - moved.top)).toBe(100);
+
+    const textAbove = await scrollTo(2600);
+
+    expect(textAbove.top).toBe(44);
+
+    const textBelow = await scrollTo(0);
+
+    expect(textBelow.bottom).toBeCloseTo(textBelow.viewport - 12, 0);
+
+    const back = await scrollTo(1301);
+
+    expect(back.top).toBeGreaterThan(44);
+    expect(back.bottom).toBeLessThan(back.viewport - 12);
+    expect(await page.evaluate<string>("document.getElementById('pb-composer-text').value")).toBe(
+      "Half-written",
+    );
 
     await page.close();
   }, 60000);

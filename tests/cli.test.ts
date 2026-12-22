@@ -4153,7 +4153,7 @@ describe("delayed URL rotation", () => {
 
   test("initial watch warns and does not emit the stored receipt URL when validation returns 503", async () => {
     const filePath = await writeTempFile("cli-watch-url-503.html", "<!doctype html><p>w</p>");
-    let updated = false;
+    let leaseStarted = false;
 
     const server = Bun.serve({
       port: 0,
@@ -4165,10 +4165,10 @@ describe("delayed URL rotation", () => {
         }
 
         if (pathname.endsWith("/watch-lease")) {
+          if (request.method === "POST") leaseStarted = true;
+
           return Response.json({ id: "artifact-id-1234", watchLeaseUntil: null });
         }
-
-        updated = true;
 
         return Response.json(updateResponseBody({ revision: 5 }));
       },
@@ -4210,7 +4210,8 @@ describe("delayed URL rotation", () => {
     let stderr = "";
 
     try {
-      await waitFor(() => updated);
+      // The first lease starts after watch prints the URL and installs its signal handlers.
+      await waitFor(() => leaseStarted);
       await waitFor(
         async () => JSON.parse(await readFile(statePath, "utf8")).artifacts[0]?.revision === 5,
       );

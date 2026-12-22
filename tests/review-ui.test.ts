@@ -836,7 +836,7 @@ describe("review revision gate", () => {
 
 const reviewer = (id: string, name: string): ReviewAuthor => ({ kind: "reviewer", id, name });
 
-const publisher: ReviewAuthor = { kind: "publisher", id: "publisher", name: "Author" };
+const publisher: ReviewAuthor = { kind: "publisher", id: "publisher", name: "Agent" };
 
 describe("author colours", () => {
   test("assigns palette slots by first appearance across comments and replies", () => {
@@ -1741,7 +1741,16 @@ describe.skipIf(!CHROME)("review in a browser", () => {
     expect(resolvedTag.trim()).toBe("Resolved · 2 replies");
     expect(
       await page.evaluate<string>(`${cardOf(mikes.id)}.querySelector('.pb-resnote').textContent`),
-    ).toBe("Author: Scoped in v2.");
+    ).toBe("Agent: Scoped in v2.");
+    expect(
+      await page.evaluate<string>(text('#pb-filters [data-filter="a:p:publisher"] .lbl')),
+    ).toBe("Agent");
+    await page.evaluate(`${cardOf(mikes.id)}.querySelector('[data-act="expand"]').click(); true`);
+    expect(
+      await page.evaluate<string>(
+        `${cardOf(mikes.id)}.querySelector('.status-addressed .pb-author').innerText`,
+      ),
+    ).toMatch(/^AG\s*Agent$/);
     expect(await page.evaluate<string>(text("#pb-foot-note"))).toBe("2 open · 3 threads");
     expect(await page.evaluate<string>(text("#pb-count"))).toBe("2");
     expect(

@@ -12,6 +12,7 @@ import {
   type ReviewRecord,
   type ReviewReply,
   type ReviewReplyAction,
+  PUBLISHER_AUTHOR,
   REVIEW_LIMITS,
   reviewCommentForResponse,
   reviewDecisionForResponse,
@@ -103,8 +104,6 @@ const UNSAFE_NAME_PATTERN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const WRITE_PAGE_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 
 const CONTROL_TYPES = new Set(["radio", "checkbox", "range", "select", "text", "textarea"]);
-
-const PUBLISHER_AUTHOR_ID = "publisher";
 
 const ANONYMOUS_REVIEWER_ID = "reviewer";
 
@@ -589,12 +588,10 @@ export function resolvePublisherComments(
     const body = await parseJsonBody(request);
 
     if (
-      !hasOnlyKeys(body, ["commentIds", "status", "reply", "authorName"]) ||
+      !hasOnlyKeys(body, ["commentIds", "status", "reply"]) ||
       !Object.hasOwn(body, "commentIds")
     ) {
-      return badRequest(
-        "Resolve body must contain commentIds and may contain status, reply, and authorName.",
-      );
+      return badRequest("Resolve body must contain commentIds and may contain status and reply.");
     }
 
     const requestedIds = body.commentIds;
@@ -608,7 +605,6 @@ export function resolvePublisherComments(
     }
 
     const replyBody = body.reply === undefined ? "" : parseCommentBody(body.reply).trim();
-    const author = publisherAuthor(parseOptionalAuthorName(body.authorName));
     const commentIds = new Set(requestedIds);
     const status: ReviewCommentStatus = body.status ?? "addressed";
     const action: ReviewReplyAction = status === "addressed" ? "addressed" : "reopened";
@@ -635,7 +631,7 @@ export function resolvePublisherComments(
               {
                 id: randomBase64Url(16),
                 body: replyBody,
-                author,
+                author: PUBLISHER_AUTHOR,
                 action,
                 version: artifact.version,
                 createdAt: now,
@@ -680,11 +676,11 @@ export function replyAsPublisher(
     const body = await parseJsonBody(request);
 
     if (
-      !hasOnlyKeys(body, ["commentId", "body", "authorName"]) ||
+      !hasOnlyKeys(body, ["commentId", "body"]) ||
       !Object.hasOwn(body, "commentId") ||
       !Object.hasOwn(body, "body")
     ) {
-      return badRequest("Reply body must contain commentId and body, and may contain authorName.");
+      return badRequest("Reply body must contain only commentId and body.");
     }
 
     if (!isString(body.commentId) || !COMMENT_ID_PATTERN.test(body.commentId)) {
@@ -698,7 +694,7 @@ export function replyAsPublisher(
     const reply: ReviewReply = {
       id: randomBase64Url(16),
       body: replyBody,
-      author: publisherAuthor(parseOptionalAuthorName(body.authorName)),
+      author: PUBLISHER_AUTHOR,
       version: artifact.version,
       createdAt: now,
       updatedAt: now,
@@ -1006,10 +1002,6 @@ function reviewerAuthor(name: string, authorKeyHash: string | null): ReviewAutho
     id: authorKeyHash === null ? ANONYMOUS_REVIEWER_ID : `r_${authorKeyHash.slice(0, 12)}`,
     name,
   };
-}
-
-function publisherAuthor(name: string | undefined): ReviewAuthor {
-  return { kind: "publisher", id: PUBLISHER_AUTHOR_ID, name: name ?? "Author" };
 }
 
 async function readAuthorKeyHash(request: Request): Promise<string | null> {

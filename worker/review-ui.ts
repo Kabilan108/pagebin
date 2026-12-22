@@ -208,8 +208,7 @@ body:has(.pb-composer:not([hidden]),.pb-popover:not([hidden])) .pb-fab{display:n
 .pb-author .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pb-author .you{font-weight:500;color:var(--pb-faint)}
 .pb-avatar{--a:var(--pb-muted);flex-shrink:0;width:18px;height:18px;border-radius:50%;display:inline-grid;place-items:center;font:650 8.5px/1 ui-sans-serif,system-ui,sans-serif;letter-spacing:.02em;color:var(--a);background:color-mix(in srgb,var(--a) 16%,var(--pb-panel));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--a) 40%,transparent)}
-.pb-author.publisher .pb-avatar{color:var(--pb-panel);background:var(--pb-accent);box-shadow:none}
-.pb-role{font-size:9.5px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--pb-accent);padding:1px 5px;border-radius:4px;background:color-mix(in srgb,var(--pb-accent) 12%,transparent)}
+.pb-avatar.publisher{color:var(--pb-panel);background:var(--pb-accent);box-shadow:none}
 .pb-replies{display:flex;flex-direction:column;gap:9px;padding:2px 0 2px 10px;border-left:2px solid var(--pb-line)}
 .pb-reply{display:flex;flex-direction:column;gap:3px}
 .pb-reply .rhead{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--pb-faint);min-height:20px;flex-wrap:wrap}
@@ -1056,26 +1055,20 @@ const VIEWER_SCRIPT = `
     dot.className = "pb-avatar";
     dot.setAttribute("aria-hidden", "true");
     dot.textContent = initials(author.name);
-    if (author.kind !== "publisher") dot.style.setProperty("--a", "var(--pb-a" + (colors.get(reviewerKey(author)) ?? 0) + ")");
+    if (author.kind === "publisher") dot.classList.add("publisher");
+    else dot.style.setProperty("--a", "var(--pb-a" + (colors.get(reviewerKey(author)) ?? 0) + ")");
     return dot;
   }
 
   function authorBadge(author) {
     const el = document.createElement("span");
     el.className = "pb-author";
-    el.classList.toggle("publisher", author.kind === "publisher");
     el.append(avatar(author));
     const name = document.createElement("span");
     name.className = "nm";
     name.textContent = author.name;
     el.append(name);
-    if (author.kind === "publisher") {
-      const role = document.createElement("span");
-      role.className = "pb-role";
-      role.textContent = "Author";
-      if (author.name.trim().toLowerCase() !== "author") el.append(role);
-      else name.replaceWith(role);
-    } else if (isShared && myAuthorId && author.id === myAuthorId) {
+    if (author.kind === "reviewer" && isShared && myAuthorId && author.id === myAuthorId) {
       const you = document.createElement("span");
       you.className = "you";
       you.textContent = "(you)";
@@ -1804,7 +1797,7 @@ const VIEWER_SCRIPT = `
       };
       chip("all", "All", state.comments.length, null);
       if (mine > 0) chip("mine", "Mine", mine, null);
-      for (const p of people) chip("a:" + p.key, p.author.kind === "publisher" && p.author.name.trim().toLowerCase() === "author" ? "Author" : p.author.name, p.count, p.author);
+      for (const p of people) chip("a:" + p.key, p.author.name, p.count, p.author);
     }
     return before !== state.filter;
   }

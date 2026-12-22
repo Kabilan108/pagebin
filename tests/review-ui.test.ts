@@ -1745,9 +1745,17 @@ describe.skipIf(!CHROME)("review in a browser", () => {
     expect(
       await page.evaluate<string>(text('#pb-filters [data-filter="a:p:publisher"] .lbl')),
     ).toBe("Agent");
+    expect(
+      await page.evaluate<boolean>(
+        `!!document.querySelector('#pb-filters [data-filter="a:p:publisher"] .pb-avatar svg')`,
+      ),
+    ).toBe(true);
     const mikeCard = cardOf(mikes.id);
     const collapse = `${mikeCard}.querySelector('[data-act="collapse"]')`;
 
+    expect(
+      await page.evaluate<string>(`${mikeCard}.querySelector('.pb-by .pb-avatar').textContent`),
+    ).toBe("MI");
     expect(await page.evaluate<boolean>(`${collapse}.hidden`)).toBe(true);
     expect(await page.evaluate<string>(`${mikeCard}.querySelector('.pb-snippet').innerText`)).toBe(
       "Agree, needs scope.",
@@ -1757,7 +1765,12 @@ describe.skipIf(!CHROME)("review in a browser", () => {
       await page.evaluate<string>(
         `${cardOf(mikes.id)}.querySelector('.status-addressed .pb-author').innerText`,
       ),
-    ).toMatch(/^AG\s*Agent$/);
+    ).toBe("Agent");
+    expect(
+      await page.evaluate<boolean>(
+        `!!${mikeCard}.querySelector('.status-addressed .pb-avatar svg')`,
+      ),
+    ).toBe(true);
     expect(await page.evaluate<boolean>(`${collapse}.hidden`)).toBe(false);
     await page.evaluate(`${collapse}.click(); true`);
     expect(await page.evaluate<boolean>(`${mikeCard}.classList.contains('collapsed')`)).toBe(true);

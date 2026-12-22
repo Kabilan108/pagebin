@@ -5280,12 +5280,9 @@ describe("review mode arguments", () => {
     });
 
     expect(
-      parseArgs(
-        ["review", "resolve", "abc1234567890123", "c1", "--reply", "- fixed", "--as", "Tony"],
-        env,
-      ),
+      parseArgs(["review", "resolve", "abc1234567890123", "c1", "--reply", "- fixed"], env),
     ).toMatchObject({
-      options: { action: "resolve", commentIds: ["c1"], text: "- fixed", authorName: "Tony" },
+      options: { action: "resolve", commentIds: ["c1"], text: "- fixed" },
     });
     expect(
       parseArgs(["review", "resolve", "abc1234567890123", "c1", "--reply-file", "-"], env),
@@ -5314,16 +5311,12 @@ describe("review mode arguments", () => {
         error: "Use only one of --reply, --reply-file, and --no-reply.",
       },
       {
-        args: ["resolve", target, "c1", "--reply", "Done", "--as", " "],
-        error: "--as must be a single line of 1 to 64 characters.",
+        args: ["resolve", target, "c1", "--reply", "Done", "--as", "Tony"],
+        error: "Unknown option for review: --as",
       },
       {
-        args: ["resolve", target, "c1", "--reply", "Done", "--as", "Two\nLines"],
-        error: "--as must be a single line of 1 to 64 characters.",
-      },
-      {
-        args: ["resolve", target, "c1", "--as", "Tony"],
-        error: "--as names the author of a reply",
+        args: ["reply", target, "c1", "--body", "Done", "--as", "Tony"],
+        error: "Unknown option for review: --as",
       },
       { args: ["resolve", target, "c1", "--reply", " "], error: "--reply must not be empty." },
       { args: ["resolve", target, "c1", "--reply", "--json"], error: "--reply requires a value." },
@@ -5963,8 +5956,14 @@ describe("shared review commands", () => {
       expect(plain.stdout).toContain("- [general-1] **Ada**: _General comment_");
       expect(plain.stdout).toContain("_(on v1)_");
       expect(plain.stdout).toContain('- [anchored-1] **Grace**: "rollout plan" in `#tab-2`');
-      expect(plain.stdout).toContain("**Author** (publisher) [v2]:");
+      expect(plain.stdout).toContain("**Agent** (publisher) [v2]:");
       expect(plain.stdout).toContain("> Dates are in v3.");
+
+      const agent = await run(["--author", "Agent"]);
+
+      expect(agent.exitCode).toBe(0);
+      expect(agent.stdout).toContain("[anchored-1]");
+      expect(agent.stdout).not.toContain("[anchored-2]");
 
       const filtered = await run(["--author", "ada"]);
 
@@ -6141,7 +6140,7 @@ describe("shared review commands", () => {
       );
       expect(bodies).toEqual([]);
 
-      const inline = await resolveWith(["--reply", "Fixed the dates.", "--as", "Tony"]);
+      const inline = await resolveWith(["--reply", "Fixed the dates."]);
       expect(inline.exitCode).toBe(0);
       expect(inline.stdout).toBe("Addressed 1 comment with a reply.\n");
 
@@ -6161,7 +6160,7 @@ describe("shared review commands", () => {
       expect(reopened.stdout).toBe("Reopened 1 comment.\n");
 
       expect(bodies).toEqual([
-        { commentIds: ["c1"], reply: "Fixed the dates.", authorName: "Tony" },
+        { commentIds: ["c1"], reply: "Fixed the dates." },
         { commentIds: ["c1"], reply: "Rewrote the intro." },
         { commentIds: ["c1"], reply: "Piped reply." },
         { commentIds: ["c1"] },
@@ -6189,13 +6188,13 @@ describe("shared review commands", () => {
 
         expect(Number(request.headers.get("Content-Length"))).toBeGreaterThan(0);
         expect(request.headers.get("Content-Type")).toBe("application/json");
-        const body = (await request.json()) as { body: string; authorName?: string };
+        const body = (await request.json()) as { body: string };
         requests.push({ method: request.method, path, body });
 
         const reply = {
           id: "reply-1",
           body: body.body,
-          author: { kind: "publisher", id: "publisher", name: body.authorName ?? "Author" },
+          author: { kind: "publisher", id: "publisher", name: "Agent" },
           version: 1,
           createdAt: FIXTURE_TIME,
           updatedAt: FIXTURE_TIME,
@@ -6223,8 +6222,6 @@ describe("shared review commands", () => {
         "c1",
         "--body",
         "Can you say more?",
-        "--as",
-        "Tony",
       ]);
 
       expect(replied.exitCode).toBe(0);
@@ -6238,7 +6235,7 @@ describe("shared review commands", () => {
       expect(piped.exitCode).toBe(0);
       expect(JSON.parse(piped.stdout)).toMatchObject({
         schemaVersion: 1,
-        reply: { body: "From stdin.", author: { kind: "publisher", name: "Author" } },
+        reply: { body: "From stdin.", author: { kind: "publisher", name: "Agent" } },
         comment: { id: "c1" },
         rev: 8,
       });
@@ -6259,7 +6256,7 @@ describe("shared review commands", () => {
         {
           method: "POST",
           path: "/api/artifacts/artifact-id-1234/review/reply",
-          body: { commentId: "c1", body: "Can you say more?", authorName: "Tony" },
+          body: { commentId: "c1", body: "Can you say more?" },
         },
         {
           method: "POST",

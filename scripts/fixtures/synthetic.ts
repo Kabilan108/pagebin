@@ -255,8 +255,6 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
     batching,
     "--reply",
     "Dropped the interval to ten seconds.",
-    "--as",
-    "Fixture Publisher",
     "--json",
   ]);
   await reviewApi(threads, "PATCH", `/comments/${batching}`, AUTHOR_KEYS.ada, {
@@ -279,8 +277,6 @@ async function generate(endpoint: string, work: string): Promise<SyntheticArtifa
     general,
     "--body",
     "Planned for the next revision.",
-    "--as",
-    "Fixture Publisher",
     "--json",
   ]);
   await reviewApi(threads, "POST", "/comments", AUTHOR_KEYS.grace, {

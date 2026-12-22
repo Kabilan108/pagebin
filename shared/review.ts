@@ -25,6 +25,8 @@ export interface ReviewAuthor {
   name: string;
 }
 
+export const PUBLISHER_AUTHOR: ReviewAuthor = { kind: "publisher", id: "publisher", name: "Agent" };
+
 export interface ReviewAnchor {
   quote: string;
   prefix: string;
@@ -114,6 +116,9 @@ export function reviewDecisionForResponse(decision: ReviewDecision): ReviewDecis
 
 export function reviewReplyForResponse(reply: ReviewReply): ReviewReply {
   const { authorKeyHash: _authorKeyHash, ...response } = reply;
+
+  // Older publisher replies carry a custom name. Leave stored records and reviewer names intact.
+  if (response.author?.kind === "publisher") response.author = PUBLISHER_AUTHOR;
 
   return response;
 }

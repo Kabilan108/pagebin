@@ -7129,11 +7129,16 @@ describe("shared review API", () => {
 
     const leeReply = ((await lee.json()) as { reply: { id: string } }).reply;
 
-    const resolved = await publisherJson(env, published.id, "resolve", {
-      commentIds: [comment.id],
-      reply: "Fixed in v1",
+    const resolution = { commentIds: [comment.id], reply: "Fixed in v1" };
+
+    const custom = await publisherJson(env, published.id, "resolve", {
+      ...resolution,
       authorName: "Maintainer",
     });
+
+    expect(custom.status).toBe(400);
+
+    const resolved = await publisherJson(env, published.id, "resolve", resolution);
 
     const resolvedPayload = (await resolved.json()) as {
       comments: Array<{
@@ -7147,7 +7152,7 @@ describe("shared review API", () => {
     expect(resolvedPayload.comments[0]).toMatchObject({ status: "addressed" });
     expect(resolvedPayload.comments[0]?.replies.at(-1)).toMatchObject({
       body: "Fixed in v1",
-      author: { kind: "publisher", id: "publisher", name: "Maintainer" },
+      author: { kind: "publisher", id: "publisher", name: "Agent" },
       action: "addressed",
       version: 1,
     });
@@ -7282,6 +7287,15 @@ describe("shared review API", () => {
             id: "legacy-comment",
             anchor: { quote: "old", prefix: "", suffix: "", version: 1 },
             body: "From owner mode",
+            replies: [
+              {
+                id: "legacy-reply",
+                body: "Checking.",
+                author: { kind: "publisher", id: "publisher", name: "Codex (for Jamie)" },
+                createdAt: now,
+                updatedAt: now,
+              },
+            ],
             status: "open",
             createdAt: now,
             updatedAt: now,
@@ -7308,6 +7322,9 @@ describe("shared review API", () => {
     };
 
     expect(viewer.review.decisions).toEqual([]);
+    expect(viewer.review.comments[0]?.replies?.[0]?.author?.name).toBe("Agent");
+    const stored = await readReviewFixture(env, published.id);
+    expect(stored.comments[0]?.replies?.[0]?.author?.name).toBe("Codex (for Jamie)");
 
     expect(
       (
@@ -7355,7 +7372,7 @@ describe("shared review API", () => {
 
     expect(reply.status).toBe(201);
     expect(replyPayload.reply).toMatchObject({
-      author: { kind: "publisher", name: "Author" },
+      author: { kind: "publisher", name: "Agent" },
       version: 1,
     });
     expect(replyPayload.reply.action).toBeUndefined();
@@ -7364,7 +7381,7 @@ describe("shared review API", () => {
     for (const body of [
       { commentId: comment.id, body: "   " },
       { commentId: "missing-comment", body: "x" },
-      { commentId: comment.id, body: "x", authorName: "a\u0007b" },
+      { commentId: comment.id, body: "x", authorName: "Maintainer" },
       { commentId: comment.id, body: "x", extra: true },
     ]) {
       expect([400, 404]).toContain((await publisherJson(env, published.id, "reply", body)).status);
@@ -7374,6 +7391,7 @@ describe("shared review API", () => {
 
     expect(review).toMatchObject({ reviewMode: "shared" });
     expect(review.review.decisions).toHaveLength(1);
+    expect(review.review.comments[0]?.replies?.[0]?.author?.name).toBe("Agent");
     expect(JSON.stringify(review)).not.toContain("authorKeyHash");
     expect(JSON.stringify(review)).not.toContain("lastWrite");
 

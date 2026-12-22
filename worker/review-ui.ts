@@ -157,7 +157,12 @@ button.pb-quote:disabled{cursor:default;color:var(--pb-muted)}
 .pb-card.addressed .body{color:var(--pb-muted)}
 .pb-card.addressed .pb-tag{--c:var(--pb-green)}
 .pb-card.collapsed{gap:5px;padding-bottom:6px}
-.pb-card.collapsed .pb-quote{-webkit-line-clamp:1}
+.pb-summary{display:flex;flex-direction:column;gap:5px;width:100%;padding:0;border:none;background:none;text-align:left;font:inherit;color:var(--pb-text);cursor:pointer}
+.pb-summary .pb-quote{margin:0;-webkit-line-clamp:1}
+.pb-snippet,.pb-resnote{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pb-snippet{font-size:13px;line-height:1.5}
+.pb-resnote{font-size:12px;color:var(--pb-muted)}
+.pb-summary:hover .pb-snippet{color:var(--pb-accent)}
 .pb-card .edit{display:flex;flex-direction:column;gap:8px}
 .pb-card textarea{margin:0}
 .pb-card-editfoot{padding:0}
@@ -222,7 +227,6 @@ body:has(.pb-composer:not([hidden]),.pb-popover:not([hidden])) .pb-fab{display:n
 .pb-pill{--c:var(--pb-muted);font-size:10.5px;font-weight:550;padding:1px 6px;border-radius:4px;color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);white-space:nowrap}
 .pb-pill.addressed{--c:var(--pb-green)}
 .pb-pill.reopened{--c:var(--pb-amber)}
-.pb-resnote{font-size:12px;color:var(--pb-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pb-form{display:flex;flex-direction:column;gap:6px}
 .pb-form .pb-name,.pb-card .pb-form textarea,.pb-card .pb-form input,.pb-general textarea{box-sizing:border-box;width:100%;margin:0;font:13px/1.45 ui-sans-serif,system-ui,sans-serif;padding:6px 8px;border:1px solid var(--pb-line-strong);border-radius:6px;background:var(--pb-bg);color:var(--pb-text)}
 .pb-card .pb-form textarea,.pb-general textarea{resize:none;min-height:2.6em;max-height:30vh;field-sizing:content}
@@ -317,7 +321,7 @@ ${nameInput("pb-composer-name")}
 </div>
 <div class="pb-popover pb-review" id="pb-popover" hidden role="dialog" aria-label="Comment"></div>
 <template id="pb-tpl-decision"><article class="pb-drow" role="listitem" tabindex="-1"><button class="q" type="button" title="Jump to this decision"></button><div class="answer"></div><div class="dnote" hidden></div><div class="meta"><span class="pb-chip"></span><span class="state saving"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="keep" type="button" title="Confirm the recommended answer">Keep recommendation</button><button class="pb-ib" data-act="jump-decision" type="button" title="Jump to this decision" aria-label="Jump to this decision">${arrow}</button></span></div></article></template>
-<template id="pb-tpl-card"><article class="pb-card" role="listitem" tabindex="-1"><div class="pb-by" hidden></div><div class="pb-tag" hidden></div><button class="pb-quote" type="button" title="Jump to this text"></button><div class="body"></div><div class="edit" hidden><textarea rows="2" maxlength="${limit}" aria-label="Edit comment"></textarea><div class="pb-card-editfoot">${modHint}<button class="pb-btn quiet" data-act="edit-cancel" type="button">Cancel</button><button class="pb-btn primary" data-act="edit-save" type="button">Save</button></div></div><div class="pb-resnote" hidden></div><div class="meta"><span class="pb-open-label">Open</span><span class="when"></span><span class="state"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="expand" type="button" hidden>Show</button><button class="pb-ib" data-act="reply" type="button" title="Reply to this comment" aria-label="Reply to this comment" hidden>${REPLY_ICON}</button><button class="pb-ib" data-act="reopen" type="button" title="Reopen comment" aria-label="Reopen comment" hidden>${REOPEN_ICON}</button><button class="pb-ib text" data-act="retry" type="button" title="Save this comment again" hidden>Retry</button><button class="pb-ib text danger" data-act="discard" type="button" title="Drop this unsaved comment" hidden>Discard</button><button class="pb-ib" data-act="jump" type="button" title="Jump to anchor" aria-label="Jump to anchor">${arrow}</button><button class="pb-ib" data-act="edit" type="button" title="Edit comment" aria-label="Edit comment">${EDIT_ICON}</button><button class="pb-ib danger" data-act="delete" type="button" title="Delete comment" aria-label="Delete comment">${DELETE_ICON}</button></span></div><div class="pb-replies" hidden></div><div class="pb-slot"></div></article></template>
+<template id="pb-tpl-card"><article class="pb-card" role="listitem" tabindex="-1"><div class="pb-by" hidden></div><div class="pb-tag" hidden></div><button class="pb-quote" type="button" title="Jump to this text"></button><div class="body"></div><div class="edit" hidden><textarea rows="2" maxlength="${limit}" aria-label="Edit comment"></textarea><div class="pb-card-editfoot">${modHint}<button class="pb-btn quiet" data-act="edit-cancel" type="button">Cancel</button><button class="pb-btn primary" data-act="edit-save" type="button">Save</button></div></div><button class="pb-summary" data-act="expand" type="button" aria-expanded="false" title="Expand thread" hidden><span class="pb-quote" hidden></span><span class="pb-snippet"></span><span class="pb-resnote" hidden></span></button><div class="meta"><span class="pb-open-label">Open</span><span class="when"></span><span class="state"></span><span class="spacer"></span><span class="actions"><button class="pb-ib text" data-act="collapse" type="button" aria-expanded="true" hidden>Collapse</button><button class="pb-ib" data-act="reply" type="button" title="Reply to this comment" aria-label="Reply to this comment" hidden>${REPLY_ICON}</button><button class="pb-ib" data-act="reopen" type="button" title="Reopen comment" aria-label="Reopen comment" hidden>${REOPEN_ICON}</button><button class="pb-ib text" data-act="retry" type="button" title="Save this comment again" hidden>Retry</button><button class="pb-ib text danger" data-act="discard" type="button" title="Drop this unsaved comment" hidden>Discard</button><button class="pb-ib" data-act="jump" type="button" title="Jump to anchor" aria-label="Jump to anchor">${arrow}</button><button class="pb-ib" data-act="edit" type="button" title="Edit comment" aria-label="Edit comment">${EDIT_ICON}</button><button class="pb-ib danger" data-act="delete" type="button" title="Delete comment" aria-label="Delete comment">${DELETE_ICON}</button></span></div><div class="pb-replies" hidden></div><div class="pb-slot"></div></article></template>
 <script type="application/json" id="pb-review-config">${reviewConfigJson(config)}</script>
 <script>${reviewViewerScript()}</script>`;
 }
@@ -2004,9 +2008,9 @@ const VIEWER_SCRIPT = `
       tag.classList.add("neutral");
       tag.innerHTML = ICON_GENERAL + " General";
     }
-    const quote = el.querySelector(".pb-quote");
-    quote.hidden = !inList || isGeneral;
-    if (!isGeneral) quote.textContent = excerpt(c.anchor.quote, 140);
+    const quote = el.querySelector("button.pb-quote");
+    quote.hidden = !inList || isGeneral || collapsed;
+    if (!quote.hidden) quote.textContent = excerpt(c.anchor.quote, 140);
     quote.disabled = detached;
     quote.title = detached ? "Anchor not found in this version" : anchorState === "elsewhere" ? "Go to this text" : "Jump to this text";
     const bodyEl = el.querySelector(".body");
@@ -2017,11 +2021,21 @@ const VIEWER_SCRIPT = `
     const stateEl = el.querySelector(".state");
     stateEl.className = "state " + (c.saving ? "saving" : "saved");
     stateEl.innerHTML = c.saving ? "Saving\\u2026" : addressed || c.failed || isShared ? "" : ICON_CHECK + " Saved";
-    const last = replies[replies.length - 1];
-    const note = el.querySelector(".pb-resnote");
-    if (collapsed && last && last.action === "addressed" && last.body.trim()) {
-      note.hidden = false;
-      note.textContent = (last.author ? last.author.name + ": " : "") + excerpt(singleLine(last.body), 140);
+    if (collapsed) {
+      const summary = el.querySelector(".pb-summary");
+      summary.hidden = false;
+      if (!isGeneral) {
+        const preview = summary.querySelector(".pb-quote");
+        preview.hidden = false;
+        preview.textContent = excerpt(c.anchor.quote, 140);
+      }
+      summary.querySelector(".pb-snippet").textContent = excerpt(singleLine(c.body), 140);
+      const last = replies[replies.length - 1];
+      if (last && last.action === "addressed" && last.body.trim()) {
+        const note = summary.querySelector(".pb-resnote");
+        note.hidden = false;
+        note.textContent = (last.author ? last.author.name + ": " : "") + excerpt(singleLine(last.body), 140);
+      }
     }
     const repliesEl = el.querySelector(".pb-replies");
     repliesEl.hidden = collapsed || allReplies.length === 0;
@@ -2031,9 +2045,7 @@ const VIEWER_SCRIPT = `
     const reopening = !!state.reopening && state.reopening.id === c.id && state.reopening.where === where && addressed;
     if (replying) slot.append(inlineForm("reply", c));
     if (reopening) slot.append(inlineForm("reopen", c));
-    const expand = el.querySelector('[data-act="expand"]');
-    expand.hidden = !addressed || !inList;
-    expand.textContent = collapsed ? "Show" : "Hide";
+    el.querySelector('[data-act="collapse"]').hidden = !addressed || !inList || collapsed;
     const replyButton = el.querySelector('[data-act="reply"]');
     replyButton.hidden = addressed || !!c.local || !!c.failed || replying;
     replyButton.disabled = !!c.saving;
@@ -2569,7 +2581,7 @@ const VIEWER_SCRIPT = `
     const form = target.closest(".pb-form");
     const rid = target.closest("[data-rid]")?.dataset.rid;
     const r = rid ? [...(c.replies || [])].find((x) => x.id === rid) : null;
-    if (target.closest(".pb-quote")) return jumpTo(c.id);
+    if (target.closest("button.pb-quote")) return jumpTo(c.id);
     switch (act) {
       case "jump":
         jumpTo(c.id);
@@ -2648,8 +2660,9 @@ const VIEWER_SCRIPT = `
         render({ bump: true });
         break;
       case "expand":
-        if (state.expanded.has(c.id)) state.expanded.delete(c.id);
-        else state.expanded.add(c.id);
+      case "collapse":
+        if (act === "expand") state.expanded.add(c.id);
+        else state.expanded.delete(c.id);
         render();
         focusCard(c.id);
         break;

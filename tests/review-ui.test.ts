@@ -1745,12 +1745,31 @@ describe.skipIf(!CHROME)("review in a browser", () => {
     expect(
       await page.evaluate<string>(text('#pb-filters [data-filter="a:p:publisher"] .lbl')),
     ).toBe("Agent");
-    await page.evaluate(`${cardOf(mikes.id)}.querySelector('[data-act="expand"]').click(); true`);
+    const mikeCard = cardOf(mikes.id);
+    const collapse = `${mikeCard}.querySelector('[data-act="collapse"]')`;
+
+    expect(await page.evaluate<boolean>(`${collapse}.hidden`)).toBe(true);
+    expect(await page.evaluate<string>(`${mikeCard}.querySelector('.pb-snippet').innerText`)).toBe(
+      "Agree, needs scope.",
+    );
+    await page.evaluate(`${mikeCard}.querySelector('.pb-resnote').click(); true`);
     expect(
       await page.evaluate<string>(
         `${cardOf(mikes.id)}.querySelector('.status-addressed .pb-author').innerText`,
       ),
     ).toMatch(/^AG\s*Agent$/);
+    expect(await page.evaluate<boolean>(`${collapse}.hidden`)).toBe(false);
+    await page.evaluate(`${collapse}.click(); true`);
+    expect(await page.evaluate<boolean>(`${mikeCard}.classList.contains('collapsed')`)).toBe(true);
+    await page.evaluate(`${mikeCard}.querySelector('.pb-summary .pb-quote').click(); true`);
+    expect(
+      await page.evaluate<boolean>(`${mikeCard}.querySelector('button.pb-quote').hidden`),
+    ).toBe(false);
+    await page.evaluate(`${collapse}.click(); true`);
+    await page.evaluate(`${mikeCard}.querySelector('.pb-snippet').click(); true`);
+    expect(await page.evaluate<boolean>(`${mikeCard}.querySelector('.pb-replies').hidden`)).toBe(
+      false,
+    );
     expect(await page.evaluate<string>(text("#pb-foot-note"))).toBe("2 open · 3 threads");
     expect(await page.evaluate<string>(text("#pb-count"))).toBe("2");
     expect(
@@ -1993,6 +2012,25 @@ describe.skipIf(!CHROME)("review in a browser", () => {
 
     await page.evaluate("document.getElementById('pb-count-btn').click(); true");
     await page.waitFor(`!!document.querySelector('#pb-list .pb-drow') && !!${cardOf(legacy.id)}`);
+    // Without a quote or resolution note, the comment itself still opens the thread.
+    const summary = `${cardOf(legacy.id)}.querySelector('button.pb-summary')`;
+
+    expect(await page.evaluate<string>(`${summary}.innerText`)).toBe("Earlier feedback");
+    await page.evaluate(`${summary}.focus(); true`);
+    await page.call("Input.dispatchKeyEvent", {
+      type: "keyDown",
+      key: "Enter",
+      text: "\r",
+      windowsVirtualKeyCode: 13,
+    });
+    await page.call("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key: "Enter",
+      windowsVirtualKeyCode: 13,
+    });
+    expect(await page.evaluate<boolean>(`${cardOf(legacy.id)}.querySelector('.body').hidden`)).toBe(
+      false,
+    );
     expect(
       await page.evaluate<boolean>(
         "!!document.getElementById('pb-copy-response') && !document.getElementById('pb-ident') && !document.getElementById('pb-general-btn')",

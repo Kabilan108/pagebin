@@ -41,6 +41,7 @@ class MemoryR2Bucket {
   readonly objects = new Map<string, StoredObject>();
   failHtmlDelete = false;
   failMetadataPut = false;
+  throwAfterMetadataPut = false;
   failDashboardIndexPut = false;
   invalidateNextConditionalPut = false;
   invalidateConditionalPuts = 0;
@@ -137,6 +138,10 @@ class MemoryR2Bucket {
         etag,
         uploaded: new Date(),
       });
+
+      if (this.throwAfterMetadataPut && key.endsWith("/metadata.json")) {
+        throw new Error("metadata put committed but response was lost");
+      }
 
       return { etag };
     }
@@ -2513,7 +2518,46 @@ describe("worker", () => {
     expect(response.status).toBe(413);
   });
 
-  test("cleans up HTML if metadata persistence fails", async () => {
+  test("keeps published HTML when the metadata put commits and then throws", async () => {
+    const env = createEnv();
+    env.ARTIFACTS.throwAfterMetadataPut = true;
+
+    const response = await withSuppressedConsoleError(() => publishFixtureResponse(env));
+
+    expect(response.status).toBe(500);
+    const key = [...env.ARTIFACTS.objects.keys()].find((key) => key.endsWith("/metadata.json"));
+    const metadata = await readMetadataFixture(env, key!.split("/")[1]!);
+    const html = await env.ARTIFACTS.get(metadata.contentKey);
+    expect(html).not.toBeNull();
+    expect(await html?.text()).toContain("<script>globalThis.ok = true</script>");
+  });
+
+  test("keeps updated HTML when the metadata put commits and then throws", async () => {
+    const env = createEnv();
+    const published = await publishFixture(env);
+    const file = { contents: "<!doctype html><h1>updated</h1>", filename: "plan.html" };
+    env.ARTIFACTS.throwAfterMetadataPut = true;
+
+    const response = await withSuppressedConsoleError(() =>
+      updateFixtureResponse(env, published.id, file),
+    );
+
+    expect(response.status).toBe(500);
+    const rawUrl = published.url.replace("/p/", "/raw/");
+    const raw = await worker.fetch(new Request(rawUrl), env as never);
+    expect(raw.status).toBe(200);
+    expect(await raw.text()).toBe(file.contents);
+
+    env.ARTIFACTS.throwAfterMetadataPut = false;
+    const retry = await updateFixtureResponse(env, published.id, file);
+    expect(retry.status).toBe(200);
+    expect((await readMetadataFixture(env, published.id)).currentVersion).toBe(2);
+    expect(await (await worker.fetch(new Request(rawUrl), env as never)).text()).toBe(
+      file.contents,
+    );
+  });
+
+  test("scheduled cleanup collects unpublished HTML after a failed metadata put", async () => {
     const env = createEnv();
 
     env.ARTIFACTS.failMetadataPut = true;
@@ -2521,12 +2565,15 @@ describe("worker", () => {
     const response = await withSuppressedConsoleError(() => publishFixtureResponse(env));
 
     expect(response.status).toBe(500);
-    expect([...env.ARTIFACTS.objects.keys()].some((key) => key.endsWith("/index.html"))).toBe(
-      false,
-    );
+    const keys = [...env.ARTIFACTS.objects.keys()].filter((key) => key.endsWith("/index.html"));
+    expect(keys).toHaveLength(1);
+
+    for (const object of env.ARTIFACTS.objects.values()) object.uploaded = new Date(0);
+    await worker.scheduled({} as ScheduledController, env as never, {} as ExecutionContext);
+    expect(env.ARTIFACTS.objects.has(keys[0]!)).toBe(false);
   });
 
-  test("rolls back updated HTML if update metadata persistence fails", async () => {
+  test("scheduled cleanup collects only the uncommitted HTML after a failed update", async () => {
     const env = createEnv();
     const published = await publishFixture(env);
 
@@ -2539,12 +2586,19 @@ describe("worker", () => {
       }),
     );
 
+    expect(response.status).toBe(500);
+    const keys = [...env.ARTIFACTS.objects.keys()].filter((key) => key.includes("/content/"));
+    expect(keys).toHaveLength(1);
+
+    for (const object of env.ARTIFACTS.objects.values()) object.uploaded = new Date(0);
+    await worker.scheduled({} as ScheduledController, env as never, {} as ExecutionContext);
+    expect(env.ARTIFACTS.objects.has(keys[0]!)).toBe(false);
+
     const rawResponse = await worker.fetch(
       new Request(published.url.replace("/p/", "/raw/")),
       env as never,
     );
 
-    expect(response.status).toBe(500);
     expect(await rawResponse.text()).toContain("<script>globalThis.ok = true</script>");
   });
 

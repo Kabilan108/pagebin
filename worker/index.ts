@@ -2463,18 +2463,12 @@ async function publish(request: Request, env: Env): Promise<Response> {
     },
   });
 
-  try {
-    await env.ARTIFACTS.put(metadataKey(id), JSON.stringify(metadata), {
-      httpMetadata: {
-        contentType: "application/json; charset=utf-8",
-      },
-    });
-  } catch (error) {
-    await env.ARTIFACTS.delete(htmlKey(id)).catch((cleanupError) => {
-      console.error("Failed to clean up artifact after metadata write failure.", cleanupError);
-    });
-    throw error;
-  }
+  // A thrown put may have committed. Leave unreferenced HTML to scheduled cleanup.
+  await env.ARTIFACTS.put(metadataKey(id), JSON.stringify(metadata), {
+    httpMetadata: {
+      contentType: "application/json; charset=utf-8",
+    },
+  });
 
   await indexDashboardUpdate(env, metadata, undefined);
 
@@ -2652,21 +2646,13 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
     },
   });
 
-  try {
-    const written = await writeMetadataIfMatch(env, id, nextMetadata, stored.etag);
-
-    if (!written) {
-      await env.ARTIFACTS.delete(nextContentKey).catch((cleanupError) => {
-        console.error("Failed to clean up conflicted artifact content.", cleanupError);
-      });
-
-      return conflict();
-    }
-  } catch (error) {
+  // Only a failed precondition rules out a commit. A thrown put may have succeeded.
+  if (!(await writeMetadataIfMatch(env, id, nextMetadata, stored.etag))) {
     await env.ARTIFACTS.delete(nextContentKey).catch((cleanupError) => {
-      console.error("Failed to clean up uncommitted artifact content.", cleanupError);
+      console.error("Failed to clean up conflicted artifact content.", cleanupError);
     });
-    throw error;
+
+    return conflict();
   }
 
   await indexDashboardUpdate(env, nextMetadata, metadata);

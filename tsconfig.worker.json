@@ -1,6 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "skipLibCheck": true,
     "types": ["@cloudflare/workers-types"]
   },
   "include": ["worker/**/*.ts"]

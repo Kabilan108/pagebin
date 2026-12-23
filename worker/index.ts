@@ -2062,8 +2062,10 @@ async function indexDashboardUpdate(
 }
 
 // oxlint-disable-next-line anti-slop/no-unknown-parameters -- A caught storage failure is only logged.
-async function invalidateDashboardIndex(env: Env, error: unknown): Promise<void> {
-  console.error("Failed to maintain the dashboard index after committing metadata.", error);
+async function invalidateDashboardIndex(env: Env, error?: unknown): Promise<void> {
+  if (error !== undefined) {
+    console.error("Failed to maintain the dashboard index after committing metadata.", error);
+  }
 
   await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY).catch((deleteError) => {
     console.error("Failed to invalidate the dashboard index.", deleteError);
@@ -2463,12 +2465,17 @@ async function publish(request: Request, env: Env): Promise<Response> {
     },
   });
 
-  // A thrown put may have committed. Leave unreferenced HTML to scheduled cleanup.
-  await env.ARTIFACTS.put(metadataKey(id), JSON.stringify(metadata), {
-    httpMetadata: {
-      contentType: "application/json; charset=utf-8",
-    },
-  });
+  try {
+    await env.ARTIFACTS.put(metadataKey(id), JSON.stringify(metadata), {
+      httpMetadata: {
+        contentType: "application/json; charset=utf-8",
+      },
+    });
+  } catch (error) {
+    // The put may have committed. Rebuild the index on demand and let scheduled cleanup handle orphans.
+    await invalidateDashboardIndex(env);
+    throw error;
+  }
 
   await indexDashboardUpdate(env, metadata, undefined);
 
@@ -2646,13 +2653,20 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
     },
   });
 
-  // Only a failed precondition rules out a commit. A thrown put may have succeeded.
-  if (!(await writeMetadataIfMatch(env, id, nextMetadata, stored.etag))) {
-    await env.ARTIFACTS.delete(nextContentKey).catch((cleanupError) => {
-      console.error("Failed to clean up conflicted artifact content.", cleanupError);
-    });
+  try {
+    const written = await writeMetadataIfMatch(env, id, nextMetadata, stored.etag);
 
-    return conflict();
+    if (!written) {
+      await env.ARTIFACTS.delete(nextContentKey).catch((cleanupError) => {
+        console.error("Failed to clean up conflicted artifact content.", cleanupError);
+      });
+
+      return conflict();
+    }
+  } catch (error) {
+    // Only a failed precondition rules out a commit. A thrown put may have succeeded.
+    await invalidateDashboardIndex(env);
+    throw error;
   }
 
   await indexDashboardUpdate(env, nextMetadata, metadata);

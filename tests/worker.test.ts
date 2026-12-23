@@ -2520,13 +2520,15 @@ describe("worker", () => {
 
   test("keeps published HTML when the metadata put commits and then throws", async () => {
     const env = createEnv();
+    expect(await readDashboardEntries(env)).toEqual([]);
     env.ARTIFACTS.throwAfterMetadataPut = true;
 
     const response = await withSuppressedConsoleError(() => publishFixtureResponse(env));
 
     expect(response.status).toBe(500);
-    const key = [...env.ARTIFACTS.objects.keys()].find((key) => key.endsWith("/metadata.json"));
-    const metadata = await readMetadataFixture(env, key!.split("/")[1]!);
+    const entries = await readDashboardEntries(env);
+    expect(entries).toHaveLength(1);
+    const metadata = await readMetadataFixture(env, entries[0]!.id);
     const html = await env.ARTIFACTS.get(metadata.contentKey);
     expect(html).not.toBeNull();
     expect(await html?.text()).toContain("<script>globalThis.ok = true</script>");
@@ -2535,6 +2537,7 @@ describe("worker", () => {
   test("keeps updated HTML when the metadata put commits and then throws", async () => {
     const env = createEnv();
     const published = await publishFixture(env);
+    expect((await readDashboardEntries(env))[0]?.version).toBe(1);
     const file = { contents: "<!doctype html><h1>updated</h1>", filename: "plan.html" };
     env.ARTIFACTS.throwAfterMetadataPut = true;
 
@@ -2552,6 +2555,7 @@ describe("worker", () => {
     const retry = await updateFixtureResponse(env, published.id, file);
     expect(retry.status).toBe(200);
     expect((await readMetadataFixture(env, published.id)).currentVersion).toBe(2);
+    expect((await readDashboardEntries(env))[0]?.version).toBe(2);
     expect(await (await worker.fetch(new Request(rawUrl), env as never)).text()).toBe(
       file.contents,
     );

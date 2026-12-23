@@ -2062,8 +2062,10 @@ async function indexDashboardUpdate(
 }
 
 // oxlint-disable-next-line anti-slop/no-unknown-parameters -- A caught storage failure is only logged.
-async function invalidateDashboardIndex(env: Env, error: unknown): Promise<void> {
-  console.error("Failed to maintain the dashboard index after committing metadata.", error);
+async function invalidateDashboardIndex(env: Env, error?: unknown): Promise<void> {
+  if (error !== undefined) {
+    console.error("Failed to maintain the dashboard index after committing metadata.", error);
+  }
 
   await env.ARTIFACTS.delete(DASHBOARD_INDEX_KEY).catch((deleteError) => {
     console.error("Failed to invalidate the dashboard index.", deleteError);
@@ -2470,9 +2472,8 @@ async function publish(request: Request, env: Env): Promise<Response> {
       },
     });
   } catch (error) {
-    await env.ARTIFACTS.delete(htmlKey(id)).catch((cleanupError) => {
-      console.error("Failed to clean up artifact after metadata write failure.", cleanupError);
-    });
+    // The put may have committed. Rebuild the index on demand and let scheduled cleanup handle orphans.
+    await invalidateDashboardIndex(env);
     throw error;
   }
 
@@ -2663,9 +2664,8 @@ async function updateArtifactContent(request: Request, env: Env, id: string): Pr
       return conflict();
     }
   } catch (error) {
-    await env.ARTIFACTS.delete(nextContentKey).catch((cleanupError) => {
-      console.error("Failed to clean up uncommitted artifact content.", cleanupError);
-    });
+    // Only a failed precondition rules out a commit. A thrown put may have succeeded.
+    await invalidateDashboardIndex(env);
     throw error;
   }
 

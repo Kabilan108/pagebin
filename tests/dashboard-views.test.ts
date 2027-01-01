@@ -304,6 +304,8 @@ describe("dashboard script", () => {
 
     expect(cachedRow({ id: "a" }, build)).not.toBe(first);
     expect(script).toMatch(/function renderAll\(\) \{\s*rowCache\.clear\(\);/);
+    expect(script.match(/\bcachedRow\(a, buildRow\)\)/g)).toHaveLength(2);
+    expect(script).not.toContain("(buildRow(a))");
   });
 
   test("wires Archived, visibility, and tag actions through one row menu", () => {

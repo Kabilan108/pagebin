@@ -351,7 +351,7 @@ async function main(): Promise<void> {
     }
 
     const code = await run(
-      [process.execPath, join(ROOT, "src", "cli.ts"), ...request.cliArgs],
+      [process.execPath, "--no-env-file", join(ROOT, "src", "cli.ts"), ...request.cliArgs],
       cliEnvironment(resolved, process.env),
     );
 

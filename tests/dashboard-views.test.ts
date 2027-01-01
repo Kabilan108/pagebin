@@ -279,6 +279,35 @@ describe("dashboard script", () => {
     expect(embedded.tagEditDelta(["a"], ["b"])).toEqual({ addTags: ["b"], removeTags: ["a"] });
   });
 
+  test("reuses rows while typing and rebuilds them on a full render", () => {
+    const start = script.indexOf("const rowCache =");
+    const end = script.indexOf("function renderList()");
+
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+
+    const { cachedRow, rowCache } = new Function(
+      `${script.slice(start, end)}\nreturn { cachedRow, rowCache };`,
+    )() as {
+      cachedRow: (a: { id: string }, build: () => { built: number }) => { built: number };
+      rowCache: Map<string, { built: number }>;
+    };
+
+    let built = 0;
+    const build = () => ({ built: ++built });
+    const first = cachedRow({ id: "a" }, build);
+
+    expect(cachedRow({ id: "a" }, build)).toBe(first);
+    expect(cachedRow({ id: "b" }, build)).not.toBe(first);
+
+    rowCache.clear();
+
+    expect(cachedRow({ id: "a" }, build)).not.toBe(first);
+    expect(script).toMatch(/function renderAll\(\) \{\s*rowCache\.clear\(\);/);
+    expect(script.match(/\bcachedRow\(a, buildRow\)\)/g)).toHaveLength(2);
+    expect(script).not.toContain("(buildRow(a))");
+  });
+
   test("wires Archived, visibility, and tag actions through one row menu", () => {
     for (const id of [
       "rowMenuLink",

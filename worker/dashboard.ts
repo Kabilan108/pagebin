@@ -787,6 +787,8 @@ export function dashboardHtml(): string {
     border-bottom: 1px solid var(--line);
     padding: 10px 6px;
     transition: background-color 100ms ease;
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 64px;
   }
 
   .doc-row:hover {
@@ -2684,6 +2686,8 @@ ${viewHelpers}
     return mm + ":" + s;
   }
 
+  const MONTH_BUCKET_FORMAT = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" });
+
   function dateBucket(iso) {
     const now = new Date();
     const d = new Date(iso);
@@ -2692,7 +2696,7 @@ ${viewHelpers}
     if (t >= startToday) return "Today";
     if (t >= startToday - 86400000) return "Yesterday";
     if (t >= startToday - 6 * 86400000) return "This week";
-    return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    return MONTH_BUCKET_FORMAT.format(d);
   }
 
   // State
@@ -4921,6 +4925,18 @@ ${viewHelpers}
     closeAc();
   }
 
+  // Rows survive between keystrokes; renderAll clears them because it runs after every data, filter or view change.
+  const rowCache = new Map();
+
+  function cachedRow(a, buildRow) {
+    let row = rowCache.get(a.id);
+    if (!row) {
+      row = buildRow(a);
+      rowCache.set(a.id, row);
+    }
+    return row;
+  }
+
   function renderList() {
     closeRowMenu();
     if (state.sessionExpired) {
@@ -4979,7 +4995,7 @@ ${viewHelpers}
 
     if (view.groupBy === "none") {
       const fragment = document.createDocumentFragment();
-      for (const a of items) fragment.append(buildRow(a));
+      for (const a of items) fragment.append(cachedRow(a, buildRow));
       $listRoot.replaceChildren(fragment);
       return;
     }
@@ -5002,7 +5018,7 @@ ${viewHelpers}
           el("span", { class: "bucket-count", text: String(group.length) })
         )
       );
-      for (const a of group) frag.appendChild(buildRow(a));
+      for (const a of group) frag.appendChild(cachedRow(a, buildRow));
     }
     $listRoot.replaceChildren(frag);
   }
@@ -5066,6 +5082,7 @@ ${viewHelpers}
   }
 
   function renderAll() {
+    rowCache.clear();
     renderSidebar();
     renderTokenChips();
     renderSubTabs();

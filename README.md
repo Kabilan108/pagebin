@@ -285,8 +285,9 @@ Use `bun run format` to apply Oxfmt formatting and
 
 `bun run dev` starts the Worker locally on a free port with throwaway credentials
 and writes `.dev/local.env`; point the checkout CLI at it with
-`PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>`. Run `bun run dev --help`
-for options.
+`bun run local <command>`. Run `bun run dev --help` for options. `bun run stage` and
+`bun run prod` run the checkout CLI against a Worker Preview or production;
+`bun run local --help` describes all three.
 
 The generic [anti-slop rules](https://github.com/dmmulroy/anti-slop) are vendored
 under `tools/oxlint/anti-slop`, with their source revision and licenses. PageBin

@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 const MIN_SESSION_SECRET_BYTES = 32;
 
@@ -28,6 +30,16 @@ export const PAGEBIN_SHELL_KEYS = [
   "PAGEBIN_SESSION_SECRET",
   "PAGEBIN_CAPABILITY_KEY",
 ];
+
+export function stagesDir(env: NodeJS.ProcessEnv = process.env): string {
+  const stateHome = env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+
+  return join(stateHome, "pagebin", "stages");
+}
+
+export function stageEnvPath(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  return join(stagesDir(env), `${name}.env`);
+}
 
 export function generateCapabilityKey(): string {
   return randomBytes(CAPABILITY_KEY_BYTES).toString("base64url");

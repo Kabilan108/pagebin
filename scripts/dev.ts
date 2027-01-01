@@ -246,8 +246,8 @@ function printBanner(origin: string, cliEndpoint: string): void {
     `PageBin dev ready at ${origin}`,
     `  dashboard   ${origin}/ (dev hosts skip sign-in)`,
     "  CLI config  .dev/local.env",
-    "  publish     PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts publish page.html",
-    "  login link  PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts auth login-link  (tests the sign-in flow)",
+    "  publish     bun run local publish page.html",
+    "  login link  bun run local auth login-link  (tests the sign-in flow)",
     "  R2 state    .wrangler/state (this checkout only)",
   ];
 
@@ -261,7 +261,7 @@ function printBanner(origin: string, cliEndpoint: string): void {
 
   if (envOverrides.length > 0) {
     lines.push(
-      `  WARNING     ${envOverrides.join(", ")} set in this shell override PAGEBIN_CONFIG; unset them before using .dev/local.env.`,
+      `  WARNING     ${envOverrides.join(", ")} set in this shell override PAGEBIN_CONFIG for direct bun src/cli.ts runs; the wrapper above ignores them.`,
     );
   }
 

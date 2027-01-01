@@ -9,7 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ROOT, WRANGLER_BIN, agentOpPrefix } from "./cloudflare";
@@ -24,6 +24,8 @@ import {
   generateStageSecrets,
   parseStageEnv,
   previewSecrets,
+  stageEnvPath,
+  stagesDir,
 } from "./stage-secrets";
 import { stageName, stageNameRefusal } from "./stage-name";
 
@@ -94,16 +96,6 @@ function fail(message: string): never {
 
 function note(message: string): void {
   console.error(`stage: ${message}`);
-}
-
-function stagesDir(): string {
-  const stateHome = process.env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
-
-  return join(stateHome, "pagebin", "stages");
-}
-
-function stageEnvPath(name: string): string {
-  return join(stagesDir(), `${name}.env`);
 }
 
 function readStageEnv(name: string): ParsedStageEnv | null {
@@ -518,7 +510,7 @@ function shellOverrideWarning(): string[] {
 
   return overrides.length > 0
     ? [
-        `  WARNING     ${overrides.join(", ")} set in this shell override PAGEBIN_CONFIG; unset them before using the env file.`,
+        `  WARNING     ${overrides.join(", ")} set in this shell override PAGEBIN_CONFIG for direct bun src/cli.ts runs; the wrapper above ignores them.`,
       ]
     : [];
 }
@@ -568,7 +560,7 @@ async function up(requested: string | undefined): Promise<void> {
     `  dashboard   ${endpoint}/  (open the login link first)`,
     `  login link  ${loginLink ?? "minting failed; run bun run stage:login"}  (single use, two minutes)`,
     `  CLI config  ${envPath}`,
-    `  publish     PAGEBIN_CONFIG=${envPath} bun src/cli.ts publish page.html`,
+    `  publish     bun run stage --name ${name} publish page.html`,
     `  new link    bun run stage:login ${name}`,
     `  data        ${seed.summary}`,
     ...fixtureLines(endpoint),

@@ -4,12 +4,15 @@ A Cloudflare Worker (`worker/`) serves artifacts from R2; a Bun CLI (`src/cli.ts
 
 ## Targets
 
-The default CLI config (`~/.config/pagebin/env`) and the globally installed `pagebin` point at production. Every CLI run names its target:
+The default CLI config (`~/.config/pagebin/env`) and the globally installed `pagebin` point at production. Every CLI run names its target, preferably through the checkout wrappers:
 
-- Local: `PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>`, or `--endpoint http://127.0.0.1:<port>`.
-- Stage: `PAGEBIN_CONFIG=~/.local/state/pagebin/stages/<name>.env bun src/cli.ts <command>`, the file `bun run stage:up` writes.
+- Local: `bun run local <command>` reads `.dev/local.env`.
+- Stage: `bun run stage [--name <name>] <command>` reads the env file `bun run stage:up` wrote. The name defaults to the current branch.
+- Prod: `bun run prod <command>` reads `~/.config/pagebin/env`.
+- The wrappers drop `PAGEBIN_ENDPOINT`, `PAGEBIN_PUBLISH_TOKEN` and `PAGEBIN_CONFIG` from the shell. They exit 2 without running the CLI when the config is missing, its endpoint belongs to another target, or an argument is `--endpoint` or a URL on another origin.
+- Without the wrappers: `PAGEBIN_CONFIG=.dev/local.env bun src/cli.ts <command>` (local) or `PAGEBIN_CONFIG=~/.local/state/pagebin/stages/<name>.env` (stage).
 - Run the checkout CLI (`bun src/cli.ts`). The global `pagebin` is only for compatibility checks of an older CLI against a new Worker.
-- `PAGEBIN_ENDPOINT` / `PAGEBIN_PUBLISH_TOKEN` exported in the shell beat the `PAGEBIN_CONFIG` file. Unset them before relying on `.dev/local.env`.
+- `PAGEBIN_ENDPOINT` / `PAGEBIN_PUBLISH_TOKEN` exported in the shell beat the `PAGEBIN_CONFIG` file. Unset them before running `bun src/cli.ts` directly.
 - The CLI accepts plain `http` only for localhost endpoints and viewer URLs.
 
 ## Local dev loop

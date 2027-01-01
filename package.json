@@ -29,6 +29,7 @@
     "@oxlint/plugins": "1.87.0",
     "@types/bun": "^1.2.15",
     "@types/js-yaml": "^4.0.9",
+    "effect": "4.2.1",
     "fflate": "0.8.3",
     "oxfmt": "0.72.0",
     "oxlint": "1.87.0",

@@ -1,8 +1,14 @@
+import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as SchemaIssue from "effect/SchemaIssue";
+
+import { ObjectStore, mutateObject, r2ObjectStore, type StoredText } from "./object-store";
+
 export const TOKENS_STORE_KEY = "_auth/tokens.json";
 
 const TOKENS_STORE_VERSION = 1;
-
-const TOKEN_WRITE_ATTEMPTS = 4;
 
 const STORE_CONTENT_TYPE = "application/json; charset=utf-8";
 
@@ -34,36 +40,121 @@ const TOKEN_ROUTE_PREFIX = "/api/dashboard/tokens";
 
 const TOKEN_ID_ROUTE_PATTERN = /^\/api\/dashboard\/tokens\/([^/]+)$/;
 
-export type TokenScope = "publish" | "admin";
+const TokenScopeSchema = Schema.Literals(["publish", "admin"]);
 
-export type TokenKind = "cli" | "device";
+const TokenKindSchema = Schema.Literals(["cli", "device"]);
 
-export interface StoredTokenRecord {
-  id: string;
-  name: string;
-  kind: TokenKind;
-  prefix: string;
-  scopes: TokenScope[];
-  tokenHash: string;
-  createdAt: string;
-  expiresAt: string | null;
-  revokedAt: string | null;
-}
+const IsoDate = Schema.String.check(
+  Schema.makeFilter((value) => {
+    const parsed = Date.parse(value);
+
+    return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+  }),
+);
+
+const StoredTokenRecordSchema = Schema.Struct({
+  id: Schema.NonEmptyString,
+  name: Schema.String,
+  kind: TokenKindSchema,
+  prefix: Schema.String,
+  scopes: Schema.mutable(Schema.Array(TokenScopeSchema)).check(Schema.isMinLength(1)),
+  tokenHash: Schema.String.check(Schema.isPattern(SHA256_HEX_PATTERN)),
+  createdAt: IsoDate,
+  expiresAt: Schema.NullOr(IsoDate),
+  revokedAt: Schema.NullOr(IsoDate),
+});
+
+const TokenStoreSchema = Schema.Struct({
+  version: Schema.Literal(TOKENS_STORE_VERSION),
+  tokens: Schema.mutable(Schema.Array(StoredTokenRecordSchema)),
+});
+
+// A guard, not a decoder: decoding drops keys the schema does not know, and the next write would
+// then erase fields a newer Worker stored.
+const isTokenStore = Schema.is(TokenStoreSchema);
+
+export type TokenScope = typeof TokenScopeSchema.Type;
+
+export type TokenKind = typeof TokenKindSchema.Type;
+
+export type StoredTokenRecord = typeof StoredTokenRecordSchema.Type;
 
 export type PublicTokenRecord = Omit<StoredTokenRecord, "tokenHash">;
 
-export interface TokenStore {
-  version: 1;
-  tokens: StoredTokenRecord[];
-}
+export type TokenStore = typeof TokenStoreSchema.Type;
 
-export interface CreateTokenInput {
-  name: string;
-  kind: TokenKind;
-  scopes: TokenScope[];
-  expiresInDays?: number | null;
-  now?: number;
-}
+const tokenNameField = (field: string) =>
+  Schema.String.annotate({ message: `${field} must be a string.` })
+    .check(
+      Schema.makeFilter((value) => {
+        const trimmed = value.trim();
+
+        return (
+          (trimmed.length > 0 &&
+            trimmed.length <= MAX_TOKEN_NAME_LENGTH &&
+            !UNSAFE_NAME_PATTERN.test(trimmed)) ||
+          `Token name must be 1 to ${MAX_TOKEN_NAME_LENGTH} printable characters without control characters.`
+        );
+      }),
+    )
+    .annotateKey({ messageMissingKey: `${field} must be a string.` });
+
+const SCOPES_MESSAGE = 'scopes must be an array of "publish" and/or "admin".';
+
+const TokenScopes = Schema.mutable(
+  Schema.Array(TokenScopeSchema.annotate({ message: SCOPES_MESSAGE })),
+)
+  .annotate({ message: SCOPES_MESSAGE })
+  .check(
+    Schema.makeFilter((scopes) => scopes.length > 0 || "Token scopes must be a non-empty array."),
+    Schema.makeFilter(
+      (scopes) => new Set(scopes).size === scopes.length || "Token scopes must be unique.",
+    ),
+  )
+  .annotateKey({ messageMissingKey: SCOPES_MESSAGE });
+
+const ExpiresInDays = Schema.NullOr(
+  Schema.Number.check(
+    Schema.makeFilter(
+      (days) =>
+        (Number.isSafeInteger(days) && days >= 1 && days <= MAX_EXPIRY_DAYS) ||
+        `expiresInDays must be null or an integer between 1 and ${MAX_EXPIRY_DAYS}.`,
+    ),
+  ),
+).annotate({ message: "expiresInDays must be a number or null." });
+
+const CreateTokenBody = Schema.Struct({
+  name: tokenNameField("name"),
+  kind: Schema.optionalKey(
+    TokenKindSchema.annotate({ message: 'kind must be "cli" or "device".' }),
+  ),
+  scopes: TokenScopes,
+  expiresInDays: Schema.optionalKey(ExpiresInDays),
+}).annotate({
+  message: "Request body must be a JSON object.",
+  messageUnexpectedKey: "Request body may only contain name, kind, scopes, and expiresInDays.",
+});
+
+const CreateTokenOptions = Schema.Struct({
+  ...CreateTokenBody.fields,
+  kind: TokenKindSchema,
+  now: Schema.optional(Schema.Finite.annotate({ message: "Timestamp must be a finite number." })),
+});
+
+const ID_TOKEN_MESSAGE = "idToken must be a non-empty string.";
+
+const MobileExchangeBody = Schema.Struct({
+  idToken: Schema.String.annotate({ message: ID_TOKEN_MESSAGE })
+    .check(Schema.makeFilter((value) => value.trim().length > 0 || ID_TOKEN_MESSAGE))
+    .annotateKey({ messageMissingKey: ID_TOKEN_MESSAGE }),
+  deviceName: tokenNameField("deviceName"),
+  expiresInDays: Schema.optionalKey(ExpiresInDays),
+}).annotate({
+  message: "Request body must be a JSON object.",
+  messageUnexpectedKey: "Request body may only contain idToken, deviceName, and expiresInDays.",
+});
+
+export type CreateTokenInput = typeof CreateTokenOptions.Type;
 
 export interface CreateTokenResult {
   token: string;
@@ -86,174 +177,165 @@ export interface MobileExchangeDeps {
   isAllowedAdmin: (claims: MobileIdTokenClaims) => boolean;
 }
 
-export class TokenValidationError extends Error {
+export class TokenValidationError extends Data.TaggedError("TokenValidationError")<{
+  readonly message: string;
+}> {
   readonly status = 400;
-
-  constructor(message: string) {
-    super(message);
-    this.name = "TokenValidationError";
-  }
 }
 
-export class TokenStoreConflictError extends Error {
+export class TokenStoreConflictError extends Data.TaggedError("TokenStoreConflictError")<{
+  readonly message: string;
+}> {
   readonly status = 409;
-
-  constructor(message = "Token store changed concurrently. Retry the request.") {
-    super(message);
-    this.name = "TokenStoreConflictError";
-  }
 }
 
-class TokenBodyTooLargeError extends Error {
+class TokenBodyTooLargeError extends Data.TaggedError("TokenBodyTooLargeError")<{
+  readonly message: string;
+}> {
   readonly status = 413;
+}
 
-  constructor(message = "Request body is too large.") {
-    super(message);
-    this.name = "TokenBodyTooLargeError";
+class TokenStoreCorruptError extends Data.TaggedError("TokenStoreCorruptError")<{
+  readonly message: string;
+  readonly cause?: unknown;
+}> {}
+
+interface StoreMutation<Result> {
+  readonly result: Result;
+  /** The next token list, or null when nothing changed. */
+  readonly tokens: StoredTokenRecord[] | null;
+}
+
+const formatSchemaIssue = SchemaIssue.makeFormatterStandardSchemaV1();
+
+const invalid = (message: string): TokenValidationError => new TokenValidationError({ message });
+
+const schemaErrorToValidation = (error: Schema.SchemaError): TokenValidationError =>
+  invalid(formatSchemaIssue(error.issue).issues[0]?.message ?? "Request is invalid.");
+
+const parseTokenStore = Effect.fn("tokens.parseTokenStore")(function* (stored: StoredText | null) {
+  if (!stored) return { version: TOKENS_STORE_VERSION, tokens: [] } satisfies TokenStore;
+
+  const parsed: unknown = yield* Effect.try({
+    try: () => JSON.parse(stored.text),
+    catch: (cause) =>
+      new TokenStoreCorruptError({
+        message: "Stored token file in R2 contains invalid JSON.",
+        cause,
+      }),
+  });
+
+  if (!isTokenStore(parsed)) {
+    return yield* new TokenStoreCorruptError({
+      message: "Stored token file in R2 does not match token store version 1.",
+    });
   }
-}
 
-interface StoredTokenStore {
-  store: TokenStore;
-  etag: string | null;
-}
+  return parsed;
+});
 
-interface StoreMutation<T> {
-  store: TokenStore;
-  result: T;
-  write: boolean;
-}
+const readTokenStore = Effect.fn("tokens.readTokenStore")(function* () {
+  const objects = yield* ObjectStore;
 
-export async function listTokens(bucket: R2Bucket): Promise<PublicTokenRecord[]> {
-  const { store } = await readTokenStore(bucket);
+  return yield* parseTokenStore(yield* objects.get(TOKENS_STORE_KEY));
+});
 
-  return store.tokens.map(toPublicTokenRecord);
-}
+const mutateTokenStore = Effect.fn("tokens.mutateTokenStore")(
+  <Result>(mutate: (store: TokenStore) => StoreMutation<Result>) =>
+    mutateObject(TOKENS_STORE_KEY, STORE_CONTENT_TYPE, (stored) =>
+      Effect.map(parseTokenStore(stored), (store) => {
+        const { result, tokens } = mutate(store);
 
-export async function createToken(
-  bucket: R2Bucket,
-  input: CreateTokenInput,
-): Promise<CreateTokenResult> {
-  const name = validateTokenName(input.name);
-  const kind = validateTokenKind(input.kind);
-  const scopes = validateTokenScopes(input.scopes);
-  const expiresInDays = validateExpiresInDays(input.expiresInDays);
-  const nowMs = validateNow(input.now);
+        return {
+          result,
+          write: tokens && JSON.stringify({ version: TOKENS_STORE_VERSION, tokens }),
+        };
+      }),
+    ).pipe(
+      Effect.catchTag("WriteConflict", () =>
+        Effect.fail(
+          new TokenStoreConflictError({
+            message: "Token store changed concurrently. Retry the request.",
+          }),
+        ),
+      ),
+    ),
+);
 
+const listTokensEffect = Effect.fn("tokens.list")(function* () {
+  const { tokens } = yield* readTokenStore();
+
+  return tokens.map(toPublicTokenRecord);
+});
+
+const createTokenEffect = Effect.fn("tokens.create")(function* (options: CreateTokenInput) {
+  const input = yield* Schema.decodeUnknownEffect(CreateTokenOptions)(options).pipe(
+    Effect.mapError(schemaErrorToValidation),
+  );
+
+  const nowMs = input.now ?? (yield* Clock.currentTimeMillis);
+  const expiresInDays = input.expiresInDays ?? null;
   const secret = randomBase64Url(TOKEN_SECRET_BYTES);
-  const kindPrefix = kind === "cli" ? CLI_TOKEN_PREFIX : DEVICE_TOKEN_PREFIX;
+  const kindPrefix = input.kind === "cli" ? CLI_TOKEN_PREFIX : DEVICE_TOKEN_PREFIX;
   const token = `${kindPrefix}${secret}`;
-  const prefix = `${kindPrefix}${secret.slice(0, TOKEN_PREFIX_VISIBLE_CHARS)}`;
-  const tokenHash = await sha256Hex(token);
-  const createdAt = new Date(nowMs).toISOString();
-
-  const expiresAt =
-    expiresInDays === null ? null : new Date(nowMs + expiresInDays * MS_PER_DAY).toISOString();
 
   const record: StoredTokenRecord = {
     id: randomBase64Url(TOKEN_ID_BYTES),
-    name,
-    kind,
-    prefix,
-    scopes,
-    tokenHash,
-    createdAt,
-    expiresAt,
+    name: input.name.trim(),
+    kind: input.kind,
+    prefix: `${kindPrefix}${secret.slice(0, TOKEN_PREFIX_VISIBLE_CHARS)}`,
+    scopes: input.scopes,
+    tokenHash: yield* sha256Hex(token),
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt:
+      expiresInDays === null ? null : new Date(nowMs + expiresInDays * MS_PER_DAY).toISOString(),
     revokedAt: null,
   };
 
-  await mutateTokenStore(bucket, (store) => ({
-    store: {
-      version: TOKENS_STORE_VERSION,
-      tokens: [...store.tokens, record],
-    },
+  yield* mutateTokenStore((store) => ({
     result: undefined,
-    write: true,
+    tokens: [...store.tokens, record],
   }));
 
-  return {
-    token,
-    record: toPublicTokenRecord(record),
-  };
-}
+  return { token, record: toPublicTokenRecord(record) } satisfies CreateTokenResult;
+});
 
-export async function revokeToken(
-  bucket: R2Bucket,
-  id: string,
-  now?: number,
-): Promise<RevokeTokenResult> {
-  const nowMs = validateNow(now);
+const revokeTokenEffect = Effect.fn("tokens.revoke")(function* (id: string, now?: number) {
+  const revokedAt = new Date(now ?? (yield* Clock.currentTimeMillis)).toISOString();
 
-  if (!id) {
-    return { revoked: false };
-  }
+  return yield* mutateTokenStore((store): StoreMutation<RevokeTokenResult> => {
+    const existing = store.tokens.find((entry) => entry.id === id);
 
-  return mutateTokenStore<RevokeTokenResult>(bucket, (store) => {
-    const index = store.tokens.findIndex((entry) => entry.id === id);
-
-    if (index === -1) {
-      return {
-        store,
-        result: { revoked: false },
-        write: false,
-      };
-    }
-
-    const existing = store.tokens[index];
-
-    if (!existing) {
-      return {
-        store,
-        result: { revoked: false },
-        write: false,
-      };
-    }
+    if (!existing) return { result: { revoked: false }, tokens: null };
 
     if (existing.revokedAt !== null) {
-      return {
-        store,
-        result: { revoked: true, record: toPublicTokenRecord(existing) },
-        write: false,
-      };
+      return { result: { revoked: true, record: toPublicTokenRecord(existing) }, tokens: null };
     }
 
-    const updated: StoredTokenRecord = {
-      ...existing,
-      revokedAt: new Date(nowMs).toISOString(),
-    };
-
-    const nextTokens = [...store.tokens];
-
-    nextTokens[index] = updated;
+    const updated: StoredTokenRecord = { ...existing, revokedAt };
 
     return {
-      store: {
-        version: TOKENS_STORE_VERSION,
-        tokens: nextTokens,
-      },
       result: { revoked: true, record: toPublicTokenRecord(updated) },
-      write: true,
+      tokens: store.tokens.map((entry) => (entry === existing ? updated : entry)),
     };
   });
-}
+});
 
-export async function verifyBearerToken(
-  bucket: R2Bucket,
+const verifyBearerTokenEffect = Effect.fn("tokens.verifyBearer")(function* (
   rawToken: string,
   requiredScope: TokenScope,
   now?: number,
-): Promise<PublicTokenRecord | null> {
+) {
   if (!rawToken.startsWith(CLI_TOKEN_PREFIX) && !rawToken.startsWith(DEVICE_TOKEN_PREFIX)) {
     return null;
   }
 
-  const nowMs = validateNow(now);
-  const candidateHash = await sha256Hex(rawToken);
-  const { store } = await readTokenStore(bucket);
-
+  const nowMs = now ?? (yield* Clock.currentTimeMillis);
+  const candidateHash = yield* sha256Hex(rawToken);
+  const { tokens } = yield* readTokenStore();
   let matched: StoredTokenRecord | null = null;
 
-  for (const record of store.tokens) {
+  for (const record of tokens) {
     const hashMatches = timingSafeEqualHex(candidateHash, record.tokenHash);
 
     if (
@@ -267,6 +349,112 @@ export async function verifyBearerToken(
   }
 
   return matched ? toPublicTokenRecord(matched) : null;
+});
+
+const readJsonBody = Effect.fn("tokens.readJsonBody")(function* <S extends Schema.Decoder<unknown>>(
+  request: Request,
+  schema: S,
+) {
+  const raw = yield* Effect.promise(() => request.text());
+
+  if (new TextEncoder().encode(raw).byteLength > MAX_JSON_BODY_BYTES) {
+    return yield* new TokenBodyTooLargeError({ message: "Request body is too large." });
+  }
+
+  const parsed: unknown = yield* Effect.try({
+    try: () => JSON.parse(raw),
+    catch: () => invalid("Request body must be valid JSON."),
+  });
+
+  return yield* Schema.decodeUnknownEffect(schema, { onExcessProperty: "error" })(parsed).pipe(
+    Effect.mapError(schemaErrorToValidation),
+  );
+});
+
+const decodeTokenIdSegment = Effect.fn("tokens.decodeTokenIdSegment")((segment: string) =>
+  Effect.try({
+    try: () => decodeURIComponent(segment),
+    catch: () => invalid("Token id is not valid URL encoding."),
+  }),
+);
+
+const requestErrorToResponse = (
+  error: TokenValidationError | TokenStoreConflictError | TokenBodyTooLargeError,
+): Effect.Effect<Response> => Effect.succeed(tokenJson({ error: error.message }, error.status));
+
+const answerRequestErrors = Effect.catchTags({
+  TokenValidationError: requestErrorToResponse,
+  TokenStoreConflictError: requestErrorToResponse,
+  TokenBodyTooLargeError: requestErrorToResponse,
+});
+
+const createTokenRoute = Effect.fn("tokens.createRoute")(function* (request: Request) {
+  const body = yield* readJsonBody(request, CreateTokenBody);
+  const created = yield* createTokenEffect({ ...body, kind: body.kind ?? "cli" });
+
+  return tokenJson(created, 201);
+}, answerRequestErrors);
+
+const revokeTokenRoute = Effect.fn("tokens.revokeRoute")(function* (segment: string) {
+  const result = yield* revokeTokenEffect(yield* decodeTokenIdSegment(segment));
+
+  return result.record
+    ? tokenJson({ revoked: true, record: result.record }, 200)
+    : tokenJson({ error: "Token not found." }, 404);
+}, answerRequestErrors);
+
+const mobileExchangeRoute = Effect.fn("tokens.mobileExchangeRoute")(function* (
+  request: Request,
+  deps: MobileExchangeDeps,
+) {
+  const body = yield* readJsonBody(request, MobileExchangeBody);
+  const claims = yield* Effect.promise(() => deps.verifyIdToken(body.idToken.trim()));
+
+  if (!claims) return tokenJson({ error: "Invalid ID token." }, 401);
+
+  if (!deps.isAllowedAdmin(claims)) {
+    return tokenJson({ error: "Account is not authorized for admin access." }, 403);
+  }
+
+  const created = yield* createTokenEffect({
+    name: body.deviceName,
+    kind: "device",
+    scopes: ["admin", "publish"],
+    expiresInDays:
+      body.expiresInDays === undefined ? DEFAULT_MOBILE_EXPIRY_DAYS : body.expiresInDays,
+  });
+
+  return tokenJson(created, 201);
+}, answerRequestErrors);
+
+// The rest of the Worker is still Promise-based, so these run each effect against its bucket.
+function run<A, E>(bucket: R2Bucket, effect: Effect.Effect<A, E, ObjectStore>): Promise<A> {
+  return Effect.runPromise(Effect.provideService(effect, ObjectStore, r2ObjectStore(bucket)));
+}
+
+export function listTokens(bucket: R2Bucket): Promise<PublicTokenRecord[]> {
+  return run(bucket, listTokensEffect());
+}
+
+export function createToken(bucket: R2Bucket, input: CreateTokenInput): Promise<CreateTokenResult> {
+  return run(bucket, createTokenEffect(input));
+}
+
+export function revokeToken(
+  bucket: R2Bucket,
+  id: string,
+  now?: number,
+): Promise<RevokeTokenResult> {
+  return run(bucket, revokeTokenEffect(id, now));
+}
+
+export function verifyBearerToken(
+  bucket: R2Bucket,
+  rawToken: string,
+  requiredScope: TokenScope,
+  now?: number,
+): Promise<PublicTokenRecord | null> {
+  return run(bucket, verifyBearerTokenEffect(rawToken, requiredScope, now));
 }
 
 export async function handleTokenManagementRoute(
@@ -275,44 +463,20 @@ export async function handleTokenManagementRoute(
   pathname: string,
 ): Promise<Response | null> {
   if (pathname === TOKEN_ROUTE_PREFIX) {
-    if (request.method === "GET") {
-      const tokens = await listTokens(bucket);
+    if (request.method === "GET") return tokenJson({ tokens: await listTokens(bucket) }, 200);
 
-      return tokenJson({ tokens }, 200);
-    }
-
-    if (request.method === "POST") {
-      return handleTokenErrors(async () => {
-        const input = parseCreateTokenRequest(await readJsonObject(request));
-        const created = await createToken(bucket, input);
-
-        return tokenJson(created, 201);
-      });
-    }
+    if (request.method === "POST") return run(bucket, createTokenRoute(request));
 
     return methodNotAllowed("GET, POST");
   }
 
-  const deleteMatch = TOKEN_ID_ROUTE_PATTERN.exec(pathname);
+  const segment = TOKEN_ID_ROUTE_PATTERN.exec(pathname)?.[1];
 
-  if (deleteMatch?.[1]) {
-    if (request.method !== "DELETE") {
-      return methodNotAllowed("DELETE");
-    }
+  if (!segment) return null;
 
-    return handleTokenErrors(async () => {
-      const id = decodeTokenIdSegment(deleteMatch[1]!);
-      const result = await revokeToken(bucket, id);
+  if (request.method !== "DELETE") return methodNotAllowed("DELETE");
 
-      if (!result.revoked || !result.record) {
-        return tokenJson({ error: "Token not found." }, 404);
-      }
-
-      return tokenJson({ revoked: true, record: result.record }, 200);
-    });
-  }
-
-  return null;
+  return run(bucket, revokeTokenRoute(segment));
 }
 
 export async function handleMobileExchange(
@@ -320,109 +484,9 @@ export async function handleMobileExchange(
   bucket: R2Bucket,
   deps: MobileExchangeDeps,
 ): Promise<Response> {
-  if (request.method !== "POST") {
-    return methodNotAllowed("POST");
-  }
+  if (request.method !== "POST") return methodNotAllowed("POST");
 
-  return handleTokenErrors(async () => {
-    const parsed = parseMobileExchangeRequest(await readJsonObject(request));
-    const claims = await deps.verifyIdToken(parsed.idToken);
-
-    if (!claims) {
-      return tokenJson({ error: "Invalid ID token." }, 401);
-    }
-
-    if (!deps.isAllowedAdmin(claims)) {
-      return tokenJson({ error: "Account is not authorized for admin access." }, 403);
-    }
-
-    const created = await createToken(bucket, {
-      name: parsed.deviceName,
-      kind: "device",
-      scopes: ["admin", "publish"],
-      expiresInDays: parsed.expiresInDays,
-    });
-
-    return tokenJson(created, 201);
-  });
-}
-
-async function handleTokenErrors(action: () => Promise<Response>): Promise<Response> {
-  try {
-    return await action();
-  } catch (error) {
-    if (
-      error instanceof TokenValidationError ||
-      error instanceof TokenStoreConflictError ||
-      error instanceof TokenBodyTooLargeError
-    ) {
-      return tokenJson({ error: error.message }, error.status);
-    }
-
-    throw error;
-  }
-}
-
-function decodeTokenIdSegment(segment: string): string {
-  try {
-    const decoded = decodeURIComponent(segment);
-
-    if (!decoded) {
-      throw new TokenValidationError("Token id must not be empty.");
-    }
-
-    return decoded;
-  } catch (error) {
-    if (error instanceof TokenValidationError) {
-      throw error;
-    }
-
-    throw new TokenValidationError("Token id is not valid URL encoding.");
-  }
-}
-
-async function mutateTokenStore<T>(
-  bucket: R2Bucket,
-  mutator: (store: TokenStore) => StoreMutation<T>,
-): Promise<T> {
-  for (let attempt = 0; attempt < TOKEN_WRITE_ATTEMPTS; attempt += 1) {
-    const { store, etag } = await readTokenStore(bucket);
-    const mutation = mutator(store);
-
-    if (!mutation.write) {
-      return mutation.result;
-    }
-
-    const written = await bucket.put(TOKENS_STORE_KEY, JSON.stringify(mutation.store), {
-      httpMetadata: { contentType: STORE_CONTENT_TYPE },
-      onlyIf: etag !== null ? { etagMatches: etag } : { etagDoesNotMatch: "*" },
-    });
-
-    if (written !== null) {
-      return mutation.result;
-    }
-  }
-
-  throw new TokenStoreConflictError();
-}
-
-async function readTokenStore(bucket: R2Bucket): Promise<StoredTokenStore> {
-  const stored = await bucket.get(TOKENS_STORE_KEY);
-
-  if (!stored) {
-    return {
-      store: { version: TOKENS_STORE_VERSION, tokens: [] },
-      etag: null,
-    };
-  }
-
-  const serialized = await stored.text();
-  const parsed = parseStoredTokenStore(serialized);
-
-  return {
-    store: parsed,
-    etag: stored.etag,
-  };
+  return run(bucket, mobileExchangeRoute(request, deps));
 }
 
 function toPublicTokenRecord(record: StoredTokenRecord): PublicTokenRecord {
@@ -438,80 +502,6 @@ function toPublicTokenRecord(record: StoredTokenRecord): PublicTokenRecord {
   };
 }
 
-function validateTokenName(value: string): string {
-  const trimmed = value.trim();
-
-  if (
-    trimmed.length === 0 ||
-    trimmed.length > MAX_TOKEN_NAME_LENGTH ||
-    UNSAFE_NAME_PATTERN.test(trimmed)
-  ) {
-    throw new TokenValidationError(
-      `Token name must be 1 to ${MAX_TOKEN_NAME_LENGTH} printable characters without control characters.`,
-    );
-  }
-
-  return trimmed;
-}
-
-function validateTokenKind(value: TokenKind): TokenKind {
-  if (value !== "cli" && value !== "device") {
-    throw new TokenValidationError('Token kind must be "cli" or "device".');
-  }
-
-  return value;
-}
-
-function validateTokenScopes(scopes: TokenScope[]): TokenScope[] {
-  if (!Array.isArray(scopes) || scopes.length === 0) {
-    throw new TokenValidationError("Token scopes must be a non-empty array.");
-  }
-
-  const seen = new Set<TokenScope>();
-  const validated: TokenScope[] = [];
-
-  for (const scope of scopes) {
-    if (scope !== "publish" && scope !== "admin") {
-      throw new TokenValidationError('Token scopes may only contain "publish" or "admin".');
-    }
-
-    if (seen.has(scope)) {
-      throw new TokenValidationError("Token scopes must be unique.");
-    }
-
-    seen.add(scope);
-    validated.push(scope);
-  }
-
-  return validated;
-}
-
-function validateExpiresInDays(value: number | null | undefined): number | null {
-  if (value === undefined || value === null) {
-    return null;
-  }
-
-  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_EXPIRY_DAYS) {
-    throw new TokenValidationError(
-      `expiresInDays must be null or an integer between 1 and ${MAX_EXPIRY_DAYS}.`,
-    );
-  }
-
-  return value;
-}
-
-function validateNow(now: number | undefined): number {
-  if (now === undefined) {
-    return Date.now();
-  }
-
-  if (!Number.isFinite(now)) {
-    throw new TokenValidationError("Timestamp must be a finite number.");
-  }
-
-  return now;
-}
-
 function randomBase64Url(byteLength: number): string {
   const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
   let binary = "";
@@ -523,11 +513,13 @@ function randomBase64Url(byteLength: number): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+const sha256Hex = Effect.fn("tokens.sha256Hex")(function* (value: string) {
+  const digest = yield* Effect.promise(() =>
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)),
+  );
 
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
+});
 
 function timingSafeEqualHex(left: string, right: string): boolean {
   if (left.length !== right.length) {
@@ -568,180 +560,3 @@ function tokenJson<T>(payload: T, status = 200, extra: Record<string, string> = 
 function methodNotAllowed(allow: string): Response {
   return tokenJson({ error: "Method not allowed." }, 405, { Allow: allow });
 }
-
-// These helpers validate untrusted JSON request bodies and stored token payloads.
-// oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).every((key) => keys.includes(key));
-}
-
-function isTokenScope(value: unknown): value is TokenScope {
-  return value === "publish" || value === "admin";
-}
-
-function isTokenKind(value: unknown): value is TokenKind {
-  return value === "cli" || value === "device";
-}
-
-function isIsoDate(value: unknown): value is string {
-  if (typeof value !== "string") {
-    return false;
-  }
-
-  const parsed = Date.parse(value);
-
-  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
-}
-
-function isStoredTokenRecord(value: unknown): value is StoredTokenRecord {
-  return (
-    isPlainObject(value) &&
-    typeof value.id === "string" &&
-    value.id.length > 0 &&
-    typeof value.name === "string" &&
-    isTokenKind(value.kind) &&
-    typeof value.prefix === "string" &&
-    Array.isArray(value.scopes) &&
-    value.scopes.length > 0 &&
-    value.scopes.every(isTokenScope) &&
-    typeof value.tokenHash === "string" &&
-    SHA256_HEX_PATTERN.test(value.tokenHash) &&
-    isIsoDate(value.createdAt) &&
-    (value.expiresAt === null || isIsoDate(value.expiresAt)) &&
-    (value.revokedAt === null || isIsoDate(value.revokedAt))
-  );
-}
-
-function isTokenStore(value: unknown): value is TokenStore {
-  return (
-    isPlainObject(value) &&
-    value.version === TOKENS_STORE_VERSION &&
-    Array.isArray(value.tokens) &&
-    value.tokens.every(isStoredTokenRecord)
-  );
-}
-
-function parseStoredTokenStore(serialized: string): TokenStore {
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(serialized);
-  } catch (error) {
-    throw new SyntaxError("Stored token file in R2 contains invalid JSON.", { cause: error });
-  }
-
-  if (!isTokenStore(parsed)) {
-    throw new Error("Stored token file in R2 does not match token store version 1.");
-  }
-
-  return parsed;
-}
-
-async function readJsonObject(request: Request): Promise<Record<string, unknown>> {
-  const raw = await request.text();
-
-  if (new TextEncoder().encode(raw).byteLength > MAX_JSON_BODY_BYTES) {
-    throw new TokenBodyTooLargeError();
-  }
-
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new TokenValidationError("Request body must be valid JSON.");
-  }
-
-  if (!isPlainObject(parsed)) {
-    throw new TokenValidationError("Request body must be a JSON object.");
-  }
-
-  return parsed;
-}
-
-function parseCreateTokenRequest(body: Record<string, unknown>): CreateTokenInput {
-  if (!hasOnlyKeys(body, ["name", "kind", "scopes", "expiresInDays"])) {
-    throw new TokenValidationError(
-      "Request body may only contain name, kind, scopes, and expiresInDays.",
-    );
-  }
-
-  if (typeof body.name !== "string") {
-    throw new TokenValidationError("name must be a string.");
-  }
-
-  let kind: TokenKind = "cli";
-
-  if (Object.hasOwn(body, "kind") && body.kind !== undefined) {
-    if (!isTokenKind(body.kind)) {
-      throw new TokenValidationError('kind must be "cli" or "device".');
-    }
-
-    kind = body.kind;
-  }
-
-  if (!Array.isArray(body.scopes) || !body.scopes.every(isTokenScope)) {
-    throw new TokenValidationError('scopes must be an array of "publish" and/or "admin".');
-  }
-
-  let expiresInDays: number | null | undefined;
-
-  if (Object.hasOwn(body, "expiresInDays") && body.expiresInDays !== undefined) {
-    if (body.expiresInDays !== null && typeof body.expiresInDays !== "number") {
-      throw new TokenValidationError("expiresInDays must be a number or null.");
-    }
-
-    expiresInDays = body.expiresInDays;
-  }
-
-  return {
-    name: validateTokenName(body.name),
-    kind,
-    scopes: validateTokenScopes(body.scopes),
-    ...(expiresInDays === undefined ? {} : { expiresInDays: validateExpiresInDays(expiresInDays) }),
-  };
-}
-
-interface ParsedMobileExchangeRequest {
-  idToken: string;
-  deviceName: string;
-  expiresInDays: number | null;
-}
-
-function parseMobileExchangeRequest(body: Record<string, unknown>): ParsedMobileExchangeRequest {
-  if (!hasOnlyKeys(body, ["idToken", "deviceName", "expiresInDays"])) {
-    throw new TokenValidationError(
-      "Request body may only contain idToken, deviceName, and expiresInDays.",
-    );
-  }
-
-  if (typeof body.idToken !== "string" || body.idToken.trim().length === 0) {
-    throw new TokenValidationError("idToken must be a non-empty string.");
-  }
-
-  if (typeof body.deviceName !== "string") {
-    throw new TokenValidationError("deviceName must be a string.");
-  }
-
-  const deviceName = validateTokenName(body.deviceName);
-  let expiresInDays: number | null = DEFAULT_MOBILE_EXPIRY_DAYS;
-
-  if (Object.hasOwn(body, "expiresInDays") && body.expiresInDays !== undefined) {
-    if (body.expiresInDays !== null && typeof body.expiresInDays !== "number") {
-      throw new TokenValidationError("expiresInDays must be a number or null.");
-    }
-
-    expiresInDays = validateExpiresInDays(body.expiresInDays);
-  }
-
-  return {
-    idToken: body.idToken.trim(),
-    deviceName,
-    expiresInDays,
-  };
-}
-// oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type

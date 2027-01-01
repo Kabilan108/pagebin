@@ -411,6 +411,60 @@ describe("worker/tokens core operations", () => {
     expect(fakeBucket.putCount).toBe(4);
   });
 
+  test("does not retry a put that throws, because it may have committed", async () => {
+    const fakeBucket = new FakeR2Bucket();
+    const put = fakeBucket.put.bind(fakeBucket);
+
+    fakeBucket.put = async (...args) => {
+      await put(...args);
+
+      throw new Error("connection lost");
+    };
+
+    await expect(
+      createToken(fakeBucket.asR2Bucket(), {
+        name: "Ambiguous",
+        kind: "cli",
+        scopes: ["publish"],
+      }),
+    ).rejects.toThrow(`Failed to write ${TOKENS_STORE_KEY} to R2.`);
+    expect(fakeBucket.putCount).toBe(1);
+    expect(fakeBucket.readRawStore().tokens).toHaveLength(1);
+  });
+
+  test("keeps stored token fields this version does not know", async () => {
+    const fakeBucket = new FakeR2Bucket();
+    const bucket = fakeBucket.asR2Bucket();
+    const { record } = await createToken(bucket, { name: "A", kind: "cli", scopes: ["publish"] });
+    const store = fakeBucket.readRawStore();
+
+    await fakeBucket.put(
+      TOKENS_STORE_KEY,
+      JSON.stringify({
+        ...store,
+        tokens: store.tokens.map((token) => ({ ...token, lastUsedAt: "2026-12-01T00:00:00.000Z" })),
+      }),
+    );
+    await revokeToken(bucket, record.id);
+
+    expect(fakeBucket.readRawStore().tokens[0]).toMatchObject({
+      id: record.id,
+      lastUsedAt: "2026-12-01T00:00:00.000Z",
+    });
+  });
+
+  test("refuses to overwrite a corrupt token store", async () => {
+    for (const text of ["{bad", '{"version":2,"tokens":[]}', '{"version":1,"tokens":[{}]}']) {
+      const fakeBucket = new FakeR2Bucket();
+
+      await fakeBucket.put(TOKENS_STORE_KEY, text);
+      await expect(
+        createToken(fakeBucket.asR2Bucket(), { name: "A", kind: "cli", scopes: ["publish"] }),
+      ).rejects.toThrow("Stored token file in R2");
+      expect(fakeBucket.objects.get(TOKENS_STORE_KEY)?.text).toBe(text);
+    }
+  });
+
   test("validates name, scopes, and expiresInDays", async () => {
     const bucket = new FakeR2Bucket().asR2Bucket();
 
@@ -539,6 +593,44 @@ describe("handleTokenManagementRoute", () => {
     );
 
     expect(badCreate?.status).toBe(400);
+  });
+
+  test("names the invalid field when creating a token", async () => {
+    const valid = { name: "Token", scopes: ["publish"] };
+
+    const cases: [body: unknown, message: string][] = [
+      [[], "Request body must be a JSON object."],
+      [{ scopes: ["publish"] }, "name must be a string."],
+      [{ ...valid, name: 1 }, "name must be a string."],
+      [{ ...valid, kind: "browser" }, 'kind must be "cli" or "device".'],
+      [{ name: "Token" }, 'scopes must be an array of "publish" and/or "admin".'],
+      [{ ...valid, scopes: ["root"] }, 'scopes must be an array of "publish" and/or "admin".'],
+      [{ ...valid, scopes: [] }, "Token scopes must be a non-empty array."],
+      [{ ...valid, scopes: ["admin", "admin"] }, "Token scopes must be unique."],
+      [{ ...valid, expiresInDays: "5" }, "expiresInDays must be a number or null."],
+      [
+        { ...valid, expiresInDays: 0 },
+        "expiresInDays must be null or an integer between 1 and 3650.",
+      ],
+      [
+        { ...valid, extra: true },
+        "Request body may only contain name, kind, scopes, and expiresInDays.",
+      ],
+    ];
+
+    for (const [body, message] of cases) {
+      const response = await handleTokenManagementRoute(
+        new Request("https://admin.page-bin.com/api/dashboard/tokens", {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        new FakeR2Bucket().asR2Bucket(),
+        "/api/dashboard/tokens",
+      );
+
+      expect(response?.status).toBe(400);
+      expect(await response?.json()).toEqual({ error: message });
+    }
   });
 });
 
